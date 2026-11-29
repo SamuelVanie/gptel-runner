@@ -84,7 +84,8 @@
                      (list gptel-runner-launchctl-program gptel-runner-launchctl-arguments
                            gptel-runner-launchd-startup-timeout))))
     (dolist (operation '("scheduled-run" "worker"))
-      (should-not (member "--eval" (append (gptel-runner-launchd--arguments job operation) nil))))))
+      (should-not (seq-some (lambda (arg) (string-search "gptel-runner-launchctl-program" arg))
+                            (gptel-runner-launchd--arguments job operation))))))
 
 (ert-deftest gptel-runner-launchd-plist-preserves-arguments-and-escapes-values ()
   (gptel-runner-launchd-test--fixture

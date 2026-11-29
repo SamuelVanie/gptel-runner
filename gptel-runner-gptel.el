@@ -22,6 +22,17 @@
 (declare-function gptel-prompt-prefix-string "gptel-request")
 (declare-function gptel--save-state "gptel")
 (declare-function gptel--restore-state "gptel")
+(declare-function gptel--get-buffer-bounds "gptel")
+(declare-function gptel--restore-props "gptel")
+(declare-function gptel-backend-name "gptel-request")
+(declare-function gptel--make-backend "gptel-request")
+(declare-function org-entry-get "org")
+(defvar gptel--backend-name)
+(defvar gptel--preset)
+(declare-function gptel-get-tool "gptel-request")
+(declare-function gptel-tool-p "gptel-request")
+(defvar gptel--known-backends)
+(defvar gptel-backend)
 (declare-function gptel--handle-post-insert "gptel")
 (autoload 'gptel-runner-node-buffer "gptel-runner-store")
 (autoload 'gptel-runner-call-chat-buffer "gptel-runner-store")
@@ -71,13 +82,16 @@
 (defvar gptel--schema)
 (defvar gptel-agent-child-buffer-functions)
 (defvar gptel-agent-session-managed-externally)
+(defvar gptel-agent-session--excluded)
 (defvar gptel-agent-instructions-context-paths)
+(defvar gptel-agent-policy--inherited)
 ;; gptel ignores unknown preset keys.  Retain an explicitly selected policy
 ;; even in a plain runner process so it cannot dispatch without enforcement.
 (defvar gptel-agent-tool-policy nil)
 ;; Set before gptel enables its major and minor modes, including when
 ;; gptel-agent is loaded later during an existing workflow.
 (put 'gptel-agent-session-managed-externally 'permanent-local t)
+(put 'gptel-agent-session--excluded 'permanent-local t)
 (defvar gptel--fsm-last)
 (defvar gptel-response-separator)
 (defvar-local gptel-runner-gptel--submitted-end nil
@@ -440,19 +454,56 @@ created by these tools are never included.  Every execution rechecks liveness."
                  "gptel-runner-gptel.el for this gptel version")
          missing))
 
+(defun gptel-runner-gptel-supervised-tool-p (tool)
+  "Whether TOOL needs agent supervision in a workflow request.
+Accept a live gptel tool, a (CATEGORY NAME) reference or a legacy NAME."
+  (let ((name (cond
+               ((stringp tool) tool)
+               ((consp tool) (and (equal (car tool) "gptel-agent") (cadr tool)))
+               ((equal (gptel-tool-category tool) "gptel-agent")
+                (gptel-tool-name tool)))))
+    (member name '("Agent" "AgentControl" "Discussion" "DiscussionControl"
+                   "DiscussionReport" "MainChat" "AskUserQuestion"))))
+
+(defun gptel-runner-gptel-require-policy ()
+  "Load agent policy enforcement or signal an actionable error."
+  (unless (and (require 'gptel-agent-policy-request nil t)
+               (cl-every #'fboundp '(gptel-agent-policy-buffer-ceiling
+                                     gptel-agent-policy-inherit
+                                     gptel-agent-policy-request-ceiling
+                                     gptel-agent-policy-request-trust-tool)))
+    (user-error "Install gptel-agent with tool policy support for this protected chat"))
+  t)
+
+(defun gptel-runner-gptel--check-request-policy (fsm buffer)
+  "Check that FSM captured the constraints selected or inherited by BUFFER."
+  (with-current-buffer buffer
+    (let ((inherited (bound-and-true-p gptel-agent-policy--inherited)))
+      (when (or gptel-agent-tool-policy inherited)
+        (gptel-runner-gptel-require-policy)
+        ;; Loading enforcement during realization is too late to capture a
+        ;; policy introduced by a prompt transform.  Verify its actual ceiling.
+        (let ((captured (gptel-agent-policy-request-ceiling fsm)))
+          (unless (and (cl-subsetp inherited captured :test #'equal)
+                       (or (null gptel-agent-tool-policy)
+                           (assq gptel-agent-tool-policy captured)))
+            (user-error "Tool policy was not captured for this request")))))))
+
 (defun gptel-runner-gptel--start-supervision (call)
   "Return the gptel-agent supervisor for CALL, attaching one if available."
-  (when (featurep 'gptel-agent-tools)
-    (dolist (function '(gptel-agent-supervise gptel-agent-supervision-stop
-                        gptel-agent-supervision-retry
-                        gptel-agent-supervision-request-live-p))
-      (unless (fboundp function)
-        (error "Update gptel-agent: runner integration requires %s" function)))
+  ;; Attach early so transforms can register descendants with the supervisor.
+  ;; Some hosts load older tools for unrelated chats.  Check whether this
+  ;; request actually needs supervision once its transforms have run.
+  (when (and (featurep 'gptel-agent-tools)
+             (cl-every #'fboundp '(gptel-agent-supervise gptel-agent-supervision-stop
+                                   gptel-agent-supervision-retry
+                                   gptel-agent-supervision-request-live-p)))
     (unless (plist-get (gptel-runner-call-driver-data call) :agent-supervision)
       (let* ((generation (gptel-runner-call-generation call))
              (questions
               (when (and gptel-runner-headless
-                         (fboundp 'gptel-agent-supervision-answer-questions))
+                         (fboundp 'gptel-agent-supervision-answer-questions)
+                         (fboundp 'gptel-agent-supervision-question-live-p))
                 (lambda (scope fsm items batch)
                   (when (and (= generation (gptel-runner-call-generation call))
                              (not (gptel-runner--call-terminal-p call)))
@@ -586,16 +637,23 @@ created by these tools are never included.  Every execution rechecks liveness."
          (id (gptel-runner-node-id (gptel-runner-call-node call))))
     (format "*gptel:%s%s*" (if name (format "%s/" name) "") id)))
 
+(defun gptel-runner-gptel-release-chat-ownership ()
+  "Release the current chat for independent gptel-agent session tracking."
+  (setq-local gptel-agent-session-managed-externally nil)
+  (when (eq (bound-and-true-p gptel-agent-session--excluded) 'gptel-runner)
+    (kill-local-variable 'gptel-agent-session--excluded)))
+
 (defun gptel-runner-gptel--new-chat (name &optional text call)
   "Create a workflow-owned gptel chat with base NAME and initial TEXT.
 When CALL is given, apply its agent preset in its workspace before returning."
-  (when (and (featurep 'gptel-agent-session)
-             (not (default-boundp 'gptel-agent-session-managed-externally)))
-    (user-error "Update gptel-agent to keep runner chats in their pipeline session"))
   (let ((buffer (generate-new-buffer name)) initialized)
     (unwind-protect
         (with-current-buffer buffer
           (setq-local gptel-agent-session-managed-externally t)
+          ;; Older session catalogs honor this exclusion, including when
+          ;; session mode discovers existing chats long after their creation.
+          (unless (default-boundp 'gptel-agent-session-managed-externally)
+            (setq-local gptel-agent-session--excluded 'gptel-runner))
           (gptel (buffer-name buffer) nil text)
           (when call
             (setq-local default-directory (gptel-runner-call-workspace call))
@@ -643,61 +701,268 @@ When CALL is given, apply its agent preset in its workspace before returning."
               ((gptel-agent-policy-request-ceiling fsm)))
     fsm))
 
+(defconst gptel-runner-gptel--chat-settings
+  '(gptel--preset gptel-model gptel-system-prompt gptel-stream gptel-use-tools
+    gptel-temperature gptel-max-tokens gptel--num-messages-to-send
+    gptel-include-reasoning gptel-cache gptel-use-curl gptel-confirm-tool-calls
+    gptel-org-convert-response gptel-track-media gptel--request-params
+    gptel-prompt-prefix-alist gptel-response-prefix-alist gptel-response-separator
+    gptel-agent-use-project-instructions gptel-agent-instructions-context-paths)
+  "Conversation settings that can be transported as data between hosts.")
+
+(defun gptel-runner-gptel--chat-data (value &optional depth)
+  "Copy portable VALUE without runtime objects or text properties.
+DEPTH limits recursion in malformed data."
+  (when (> (or depth 0) 100) (error "Chat data is too deeply nested"))
+  (let ((next (1+ (or depth 0))))
+    (cond
+     ((stringp value) (substring-no-properties value))
+     ((or (symbolp value) (numberp value)) value)
+     ((and (consp value) (not (memq (car value) '(lambda closure))))
+      (if (proper-list-p value)
+          (mapcar (lambda (item) (gptel-runner-gptel--chat-data item next)) value)
+        (cons (gptel-runner-gptel--chat-data (car value) next)
+              (gptel-runner-gptel--chat-data (cdr value) next))))
+     ((and (vectorp value) (not (recordp value)) (not (byte-code-function-p value)))
+      (vconcat (mapcar (lambda (item) (gptel-runner-gptel--chat-data item next)) value)))
+     (t (error "Unsupported value in saved chat")))))
+
+(defun gptel-runner-gptel--setting-p (key value)
+  "Whether VALUE is a supported data value for saved setting KEY."
+  (pcase key
+    ('gptel--preset (or (symbolp value) (stringp value)))
+    ('gptel-model (symbolp value))
+    ('gptel-system-prompt (or (string-or-null-p value)
+                              (and (proper-list-p value) (cl-every #'string-or-null-p value))))
+    ((or 'gptel-use-curl 'gptel-stream 'gptel-track-media 'gptel-org-convert-response
+         'gptel-agent-use-project-instructions) (booleanp value))
+    ('gptel-use-tools (memq value '(nil t force)))
+    ('gptel-confirm-tool-calls (memq value '(nil t auto)))
+    ('gptel-include-reasoning (or (memq value '(t nil ignore)) (stringp value)))
+    ('gptel-cache (or (booleanp value) (and (proper-list-p value) (cl-every #'symbolp value))))
+    ('gptel-temperature (or (null value) (numberp value)))
+    ((or 'gptel-max-tokens 'gptel--num-messages-to-send) (or (null value) (natnump value)))
+    ('gptel--request-params (plistp value))
+    ((or 'gptel-prompt-prefix-alist 'gptel-response-prefix-alist)
+     (and (proper-list-p value)
+          (cl-every (lambda (x) (and (consp x) (symbolp (car x)) (stringp (cdr x)))) value)))
+    ('gptel-response-separator (stringp value))
+    ('gptel-agent-instructions-context-paths (and (proper-list-p value) (cl-every #'stringp value)))
+    ;; Earlier agent versions also recorded their unused optional features.
+    ((or 'gptel-agent-tool-policy 'gptel-agent-policy--inherited 'gptel-agent--current-agent
+         'gptel-agent--enabled-agents 'gptel-agent--enabled-skills 'gptel-agent--todos)
+     (null value))))
+
+(defun gptel-runner-gptel--chat-bounds ()
+  "Capture role boundaries, including a tool block with a nil call ID."
+  (let ((bounds (gptel--get-buffer-bounds)))
+    (save-restriction
+      (widen)
+      (dolist (role bounds)
+        (dolist (range (cdr role))
+          ;; gptel's reader distinguishes (BEG END nil) from (BEG END).
+          (when (and (null (cddr range)) (consp (get-char-property (car range) 'gptel)))
+            (setcdr (cdr range) (list nil))))))
+    bounds))
+
+(defun gptel-runner-gptel--chat-metadata ()
+  "Capture the current conversation's settings, view and role boundaries."
+  (let ((settings
+         (cl-loop for key in gptel-runner-gptel--chat-settings
+                  for value = (and (boundp key) (symbol-value key))
+                  ;; Executable paths are installation-specific.
+                  when (and (boundp key) (not (and (eq key 'gptel-use-curl) (stringp value))))
+                  collect (cons key (if (and (eq key 'gptel-system-prompt) (functionp value))
+                                        (let ((parts (gptel--parse-directive value 'raw)))
+                                          (if (cdr parts) parts (car parts)))
+                                      value)))))
+    (gptel-runner-gptel--chat-data
+     (list :version 1 :name (buffer-name)
+           :mode (cond ((derived-mode-p 'org-mode) 'org-mode)
+                       ((derived-mode-p 'markdown-mode) 'markdown-mode)
+                       (t 'text-mode))
+           :point (point) :narrow (and (buffer-narrowed-p) (cons (point-min) (point-max)))
+           :directory default-directory :bounds (gptel-runner-gptel--chat-bounds)
+           :backend (if gptel-backend (gptel-backend-name gptel-backend) gptel--backend-name)
+           :tools (mapcar (lambda (tool)
+                            (list (or (gptel-tool-category tool) "misc") (gptel-tool-name tool)))
+                          gptel-tools)
+           :settings settings))))
+
 (defun gptel-runner-gptel-chat-text (buffer)
   "Return BUFFER as a native gptel chat file, leaving its live text untouched."
   (with-current-buffer buffer
-    (save-restriction
-      (widen)
-      (let ((mode (cond ((derived-mode-p 'org-mode) 'org)
-                        ((derived-mode-p 'markdown-mode) 'markdown)
-                        (t 'text)))
-            (submitted (gptel-runner-gptel-submitted-end buffer))
-            (rendered (gptel-runner-gptel-rendered-end buffer))
-            (workspace default-directory)
-            (context-paths (bound-and-true-p gptel-agent-instructions-context-paths))
-            (confirmation gptel-confirm-tool-calls)
-            (ceiling (and (fboundp 'gptel-agent-policy-buffer-ceiling)
-                          (cl-union (gptel-agent-policy-buffer-ceiling buffer)
-                                    (when-let* ((fsm (gptel-runner-gptel-protected-request buffer)))
-                                      (gptel-agent-policy-request-ceiling fsm))
-                                    :test #'equal))))
+    (let* ((record (gptel-runner-gptel--chat-metadata))
+           (mode (plist-get record :mode))
+           (submitted (gptel-runner-gptel-submitted-end buffer))
+           (rendered (gptel-runner-gptel-rendered-end buffer))
+           (settings (plist-get record :settings))
+           (fsm (gptel-runner-gptel-protected-request buffer))
+           (ceiling
+            (when (or fsm gptel-agent-tool-policy (bound-and-true-p gptel-agent-policy--inherited))
+              (gptel-runner-gptel-require-policy)
+              (cl-union (gptel-agent-policy-buffer-ceiling buffer)
+                        (and fsm (gptel-agent-policy-request-ceiling fsm))
+                        :test #'equal))))
+      (save-restriction
+        (widen)
         (with-temp-buffer
-          (if (eq mode 'org) (org-mode) (text-mode))
-          (dolist (setting '(gptel--preset gptel-backend gptel-model
-                             gptel-system-prompt gptel-tools gptel-max-tokens
-                             gptel-temperature gptel--num-messages-to-send))
-            (set (make-local-variable setting) (buffer-local-value setting buffer)))
-          (insert-buffer-substring buffer)
-          (when submitted (setq submitted (copy-marker submitted)))
-          (when rendered (setq rendered (copy-marker rendered)))
-          ;; Start a separate locals block even when the user's draft itself
-          ;; contains an example of Emacs file-local variables.
-          (when (eq mode 'org) (gptel--save-state))
-          (goto-char (point-max))
-          (let ((footer (point)) (print-escape-newlines t))
-            (insert "\n;; Local Variables:\n;; mode: " (symbol-name mode) "\n;; End:\n")
-            (add-file-local-variable 'gptel-runner-directory workspace)
-            (when context-paths
-              (add-file-local-variable 'gptel-agent-instructions-context-paths
-                                       (mapcar #'substring-no-properties context-paths))
-              (when (local-variable-p 'gptel-agent-use-project-instructions buffer)
-                (add-file-local-variable
-                 'gptel-agent-use-project-instructions
-                 (and (buffer-local-value 'gptel-agent-use-project-instructions buffer) t))))
-            (add-file-local-variable 'gptel-confirm-tool-calls confirmation)
-            (when ceiling
-              (add-file-local-variable 'gptel-runner-tool-policy-ceiling ceiling))
-            (when submitted
-              (add-file-local-variable 'gptel-runner-submitted-end
-                                       (marker-position submitted)))
-            (when rendered
-              (add-file-local-variable 'gptel-runner-rendered-end
-                                       (marker-position rendered)))
-            (unless (eq mode 'org)
-              (save-restriction
-                (narrow-to-region footer (point-max))
-                (gptel--save-state))))
-          (buffer-substring-no-properties (point-min) (point-max)))))))
+          (if (eq mode 'org-mode) (org-mode) (text-mode))
+          (dolist (entry settings) (set (make-local-variable (car entry)) (cdr entry)))
+          ;; Keep known local presets in the native representation.  Project
+          ;; markers are discovered from disk by agent advice and never needed
+          ;; to capture effective settings in the portable record.
+          (setq-local gptel--known-presets (buffer-local-value 'gptel--known-presets buffer))
+          (let ((spec (cdr (assoc gptel--preset gptel--known-presets))))
+            (unless (and spec (not (plist-get spec :gptel-agent-project-preset))
+                         (buffer-local-value 'gptel-backend buffer))
+              (setq-local gptel--preset nil)))
+          (setq-local gptel-tools (buffer-local-value 'gptel-tools buffer)
+                      gptel-backend (or (buffer-local-value 'gptel-backend buffer)
+                                        ;; The native writer needs a backend name even
+                                        ;; before this host has configured the provider.
+                                        (gptel--make-backend :name (or (plist-get record :backend) ""))))
+          ;; Native files store only the first string of a directive.  Keep
+          ;; the full example conversation in the portable record below.
+          (when (consp gptel-system-prompt) (setq-local gptel-system-prompt (car gptel-system-prompt)))
+          ;; Keep the generated Org property drawer separate from the user's
+          ;; own text.  Its length can change when gptel writes role offsets.
+          (when (eq mode 'org-mode) (insert "#\n"))
+          (let ((body-start (point-marker))
+                (print-length nil) (print-level nil) (print-escape-newlines t))
+            (insert-buffer-substring buffer)
+            (when (eq mode 'org-mode) (gptel--save-state))
+            (goto-char (point-max))
+            (let ((footer (point)))
+              (insert "\n;; Local Variables:\n;; mode: "
+                      (pcase mode ('org-mode "org") ('markdown-mode "markdown") (_ "text"))
+                      "\n;; End:\n")
+              (unless (eq mode 'org-mode)
+                (save-restriction
+                  (narrow-to-region footer (point-max))
+                  (gptel--save-state))))
+            ;; Native gptel saves a subset of settings, and Org inserts a
+            ;; drawer before the conversation.  Runner restores the original
+            ;; text coordinates and effective settings without applying presets.
+            (goto-char (point-max))
+            (search-backward ";; End:")
+            ;; Earlier runner readers operate on the native body, which in
+            ;; Org includes the generated drawer before the original text.
+            (let ((offset (1- (marker-position body-start))))
+              (dolist (entry (append
+                              (list (cons 'gptel-runner-directory (plist-get record :directory)))
+                              (cl-loop for key in '(gptel-confirm-tool-calls
+                                                    gptel-agent-instructions-context-paths
+                                                    gptel-agent-use-project-instructions)
+                                       for value = (assq key settings) when value collect value)
+                              (when ceiling (list (cons 'gptel-runner-tool-policy-ceiling ceiling)))
+                              (when submitted (list (cons 'gptel-runner-submitted-end (+ submitted offset))))
+                              (when rendered (list (cons 'gptel-runner-rendered-end (+ rendered offset))))))
+                (insert ";; " (symbol-name (car entry)) ": " (prin1-to-string (cdr entry)) "\n")))
+            (insert ";; gptel-runner-chat: "
+                    (prin1-to-string
+                     (append record (list :body-start (marker-position body-start)
+                                          :submitted-end submitted :rendered-end rendered)))
+                    "\n")
+            (buffer-substring-no-properties (point-min) (point-max))))))))
+
+(defun gptel-runner-gptel--resolve-chat-tool (reference enabled)
+  "Resolve saved REFERENCE in the local registry.
+When ENABLED, require an explicitly selected supervision tool to be available."
+  (let* ((supervised (and enabled (gptel-runner-gptel-supervised-tool-p reference)))
+         (path (if (and supervised (stringp reference)) (list "gptel-agent" reference) reference))
+         (tool (ignore-errors (gptel-get-tool path))))
+    (when (and supervised (not (gptel-tool-p tool)))
+      (when (require 'gptel-agent nil t)
+        (setq tool (ignore-errors (gptel-get-tool path))))
+      (unless (gptel-tool-p tool)
+        (user-error "Install gptel-agent with the saved workflow tool %S" reference)))
+    (if (gptel-tool-p tool) tool
+      (display-warning 'gptel-runner (format "Missing saved tool %S" reference))
+      nil)))
+
+(defun gptel-runner-gptel-chat-from-record (record &optional external submitted rendered preset)
+  "Open an ordinary v1 chat RECORD as editable gptel text.
+EXTERNAL assigns persistence to the caller.  SUBMITTED and RENDERED are
+runner turn boundaries.  PRESET identifies the local workflow directive
+for older records that omitted a function-valued prompt."
+  (gptel-runner-gptel--check-api)
+  (let* ((text (plist-get record :text))
+         (end (and (stringp text) (1+ (length text))))
+         (settings (gptel-runner-gptel--chat-data (plist-get record :settings)))
+         (bounds (gptel-runner-gptel--chat-data (plist-get record :bounds)))
+         (mode (plist-get record :mode))
+         (tools (plist-get record :tools))
+         (workspace (plist-get record :directory))
+         (narrow (plist-get record :narrow))
+         (position (plist-get record :point))
+         (ceiling (plist-get record :policy-ceiling)))
+    (cl-flet ((posp (x) (and (integerp x) (<= 1 x end))))
+      (unless (and (equal (plist-get record :version) 1) end
+                   (memq mode '(text-mode markdown-mode org-mode))
+                   (stringp workspace) (file-name-absolute-p workspace)
+                   (stringp (plist-get record :name))
+                   (string-or-null-p (plist-get record :backend))
+                   (posp position)
+                   (or (null narrow) (and (consp narrow) (posp (car narrow))
+                                          (posp (cdr narrow)) (<= (car narrow) (cdr narrow))))
+                   (cl-every (lambda (x) (or (null x) (posp x)))
+                             (list submitted rendered (plist-get record :sent-end)))
+                   (proper-list-p tools)
+                   (cl-every (lambda (ref)
+                               (or (stringp ref) (and (equal (proper-list-p ref) 2)
+                                                      (cl-every #'stringp ref)))) tools)
+                   (proper-list-p settings)
+                   (cl-every (lambda (entry) (and (consp entry)
+                                                  (gptel-runner-gptel--setting-p
+                                                   (car entry) (cdr entry)))) settings)
+                   (proper-list-p bounds)
+                   (cl-every (lambda (role)
+                               (and (consp role) (symbolp (car role)) (proper-list-p (cdr role))
+                                    (cl-every
+                                     (lambda (range)
+                                       (and (memq (proper-list-p range) '(2 3))
+                                            (posp (car range)) (posp (cadr range))
+                                            (<= (car range) (cadr range)))) (cdr role))))
+                             bounds))
+        (user-error "Invalid or unsupported ordinary gptel chat record")))
+    (when ceiling (gptel-runner-gptel-require-policy))
+    (let* ((gptel-default-mode (if (and (eq mode 'markdown-mode)
+                                        (not (require 'markdown-mode nil t))) 'text-mode mode))
+           (buffer (gptel-runner-gptel--new-chat
+                    (plist-get record :name) (substring-no-properties text))))
+      (condition-case err
+          (with-current-buffer buffer
+            (dolist (entry settings)
+              (when (memq (car entry) gptel-runner-gptel--chat-settings)
+                (set (make-local-variable (car entry)) (cdr entry))))
+            (setq-local default-directory (file-name-as-directory workspace)
+                        gptel--backend-name (plist-get record :backend)
+                        gptel-backend (cdr (assoc gptel--backend-name gptel--known-backends))
+                        gptel-tools (delq nil (mapcar (lambda (ref)
+                                                        (gptel-runner-gptel--resolve-chat-tool
+                                                         ref gptel-use-tools))
+                                                      tools)))
+            (when (and gptel--backend-name (not gptel-backend))
+              (display-warning 'gptel-runner (format "Configure the saved backend %S before sending"
+                                                     gptel--backend-name)))
+            (when ceiling (gptel-agent-policy-inherit ceiling))
+            (gptel--restore-props bounds)
+            (gptel-runner-gptel-restore-submitted-end
+             buffer (or submitted (plist-get record :sent-end)) rendered)
+            (gptel-runner-gptel-restore-preset-directive buffer preset settings)
+            (when narrow (narrow-to-region (car narrow) (cdr narrow)))
+            (goto-char position)
+            (unless external
+              (gptel-runner-gptel-release-chat-ownership)
+              (when (fboundp 'gptel-agent-session--track) (gptel-agent-session--track buffer)))
+            buffer)
+        ((error quit)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (setq-local gptel-agent-session-managed-externally t)
+             (kill-buffer buffer)))
+         (signal (car err) (cdr err)))))))
 
 (defun gptel-runner-gptel-chat-from-text (text &optional external)
   "Open native chat TEXT in an independent, editable gptel buffer.
@@ -718,7 +983,7 @@ When EXTERNAL is non-nil, the caller owns the restored chat's persistence."
       (let ((read-circle nil))
         (while (re-search-forward "^;; \\([^ :\n]+\\):[ \t]*" nil t)
           (let ((key (intern-soft (match-string 1))))
-            (when (memq key '(mode gptel-runner-submitted-end gptel-runner-rendered-end
+            (when (memq key '(mode gptel-runner-chat gptel-runner-submitted-end gptel-runner-rendered-end
                               gptel-runner-directory gptel-runner-tool-policy-ceiling
                               gptel-agent-instructions-context-paths
                               gptel-agent-use-project-instructions
@@ -727,60 +992,84 @@ When EXTERNAL is non-nil, the caller owns the restored chat's persistence."
                               gptel--tool-names gptel--bounds gptel-max-tokens
                               gptel--num-messages-to-send gptel-temperature))
               (push (cons key (read (current-buffer))) settings))))))
-    (let* ((gptel-default-mode
-            (pcase (alist-get 'mode settings)
-              ('org 'org-mode)
-              ('markdown (if (fboundp 'markdown-mode) 'markdown-mode 'text-mode))
-              (_ 'text-mode)))
-           ;; Keep even independent imports externally owned while restoring:
-           ;; mode hooks and failed-import cleanup must not autosave partial
-           ;; settings or a transcript whose tool policy was rejected.
-           (buffer (gptel-runner-gptel--new-chat "*gptel-runner chat*" body)))
-      (condition-case err
-          (with-current-buffer buffer
-            (dolist (entry settings)
-              (when (pcase (car entry)
-                      ((or 'gptel-model 'gptel--preset) (symbolp (cdr entry)))
-                      ((or 'gptel--backend-name 'gptel-system-prompt) (stringp (cdr entry)))
-                      ('gptel--tool-names (and (proper-list-p (cdr entry))
-                                               (cl-every #'stringp (cdr entry))))
-                      ('gptel-agent-instructions-context-paths
-                       (and (proper-list-p (cdr entry)) (cl-every #'stringp (cdr entry))))
-                      ('gptel-agent-use-project-instructions (booleanp (cdr entry)))
-                      ('gptel--bounds (proper-list-p (cdr entry)))
-                      ((or 'gptel-max-tokens 'gptel--num-messages-to-send) (natnump (cdr entry)))
-                      ('gptel-temperature (numberp (cdr entry))))
-                (set (make-local-variable (car entry)) (cdr entry))))
-            ;; The native restorer checks for a visited file.  This chat
-            ;; stays independent of the snapshot after restoration.
-            (let ((buffer-file-name "gptel chat")) (gptel--restore-state))
-            (when-let* ((workspace (alist-get 'gptel-runner-directory settings))
-                        ((stringp workspace)) ((file-name-absolute-p workspace)))
-              (setq-local default-directory (file-name-as-directory workspace)))
-            (when-let* ((ceiling (alist-get 'gptel-runner-tool-policy-ceiling settings)))
-              (unless (require 'gptel-agent-policy-request nil t)
-                (user-error "Install gptel-agent with tool policy support to restore this chat"))
-              (gptel-agent-policy-inherit ceiling))
-            (when-let* ((entry (assq 'gptel-confirm-tool-calls settings))
-                        ((memq (cdr entry) '(auto t nil))))
-              (setq-local gptel-confirm-tool-calls (cdr entry)))
-            (gptel-runner-gptel-restore-submitted-end
-             buffer (alist-get 'gptel-runner-submitted-end settings)
-             (alist-get 'gptel-runner-rendered-end settings))
-            (goto-char (point-max))
-            (unless external
-              (setq-local gptel-agent-session-managed-externally nil)
-              ;; Match the agent's standalone importer without rerunning
-              ;; user mode hooks.  Late-loaded session mode discovers it too.
-              (when (fboundp 'gptel-agent-session--track)
-                (gptel-agent-session--track buffer)))
-            buffer)
-        ((error quit)
-         (when (buffer-live-p buffer)
-           (with-current-buffer buffer
-             (setq-local gptel-agent-session-managed-externally t)
-             (kill-buffer buffer)))
-         (signal (car err) (cdr err)))))))
+    (if-let* ((entry (assq 'gptel-runner-chat settings)))
+        (let* ((record (cdr entry)) (start (plist-get record :body-start)))
+          (unless (and (integerp start) (<= 1 start (1+ (length body))))
+            (user-error "Invalid saved gptel conversation start"))
+          (gptel-runner-gptel-chat-from-record
+           (append (list :text (substring body (1- start))
+                         :policy-ceiling (alist-get 'gptel-runner-tool-policy-ceiling settings))
+                   record)
+           external
+           (plist-get record :submitted-end) (plist-get record :rendered-end)))
+      (gptel-runner-gptel--legacy-chat-from-text settings body external))))
+
+(defun gptel-runner-gptel--legacy-chat-from-text (settings body external)
+  "Open a legacy native chat using SETTINGS, BODY and EXTERNAL ownership."
+  (let* ((gptel-default-mode
+          (pcase (alist-get 'mode settings)
+            ('org 'org-mode)
+            ('markdown (if (fboundp 'markdown-mode) 'markdown-mode 'text-mode))
+            (_ 'text-mode)))
+         ;; Keep even independent imports externally owned while restoring:
+         ;; mode hooks and failed-import cleanup must not autosave partial
+         ;; settings or a transcript whose tool policy was rejected.
+         (buffer (gptel-runner-gptel--new-chat "*gptel-runner chat*" body)))
+    (condition-case err
+        (with-current-buffer buffer
+          (dolist (entry settings)
+            (when (pcase (car entry)
+                    ((or 'gptel-model 'gptel--preset) (symbolp (cdr entry)))
+                    ((or 'gptel--backend-name 'gptel-system-prompt) (stringp (cdr entry)))
+                    ('gptel--tool-names (and (proper-list-p (cdr entry))
+                                             (cl-every #'stringp (cdr entry))))
+                    ('gptel-agent-instructions-context-paths
+                     (and (proper-list-p (cdr entry)) (cl-every #'stringp (cdr entry))))
+                    ('gptel-agent-use-project-instructions (booleanp (cdr entry)))
+                    ('gptel--bounds (proper-list-p (cdr entry)))
+                    ((or 'gptel-max-tokens 'gptel--num-messages-to-send) (natnump (cdr entry)))
+                    ('gptel-temperature (numberp (cdr entry))))
+              (set (make-local-variable (car entry)) (cdr entry))))
+          ;; The native restorer checks for a visited file.  This chat
+          ;; stays independent of the snapshot after restoration.
+          (let ((buffer-file-name "gptel chat")) (gptel--restore-state))
+          (when gptel-use-tools
+            ;; Native gptel skips missing tools.  An enabled delegated tool
+            ;; still needs its original implementation when a chat reopens.
+            (dolist (ref (if (derived-mode-p 'org-mode)
+                             (split-string (or (org-entry-get (point-min) "GPTEL_TOOLS") ""))
+                           (alist-get 'gptel--tool-names settings)))
+              (when (gptel-runner-gptel-supervised-tool-p ref)
+                (let ((tool (gptel-runner-gptel--resolve-chat-tool ref t)))
+                  (setq-local gptel-tools (cons tool (cl-remove ref gptel-tools
+                                                              :key #'gptel-tool-name
+                                                              :test #'equal)))))))
+          (when-let* ((workspace (alist-get 'gptel-runner-directory settings))
+                      ((stringp workspace)) ((file-name-absolute-p workspace)))
+            (setq-local default-directory (file-name-as-directory workspace)))
+          (when-let* ((ceiling (alist-get 'gptel-runner-tool-policy-ceiling settings)))
+            (gptel-runner-gptel-require-policy)
+            (gptel-agent-policy-inherit ceiling))
+          (when-let* ((entry (assq 'gptel-confirm-tool-calls settings))
+                      ((memq (cdr entry) '(auto t nil))))
+            (setq-local gptel-confirm-tool-calls (cdr entry)))
+          (gptel-runner-gptel-restore-submitted-end
+           buffer (alist-get 'gptel-runner-submitted-end settings)
+           (alist-get 'gptel-runner-rendered-end settings))
+          (goto-char (point-max))
+          (unless external
+            (gptel-runner-gptel-release-chat-ownership)
+            ;; Match the agent's standalone importer without rerunning
+            ;; user mode hooks.  Late-loaded session mode discovers it too.
+            (when (fboundp 'gptel-agent-session--track)
+              (gptel-agent-session--track buffer)))
+          buffer)
+      ((error quit)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (setq-local gptel-agent-session-managed-externally t)
+           (kill-buffer buffer)))
+       (signal (car err) (cdr err))))))
 
 (defun gptel-runner-gptel-save-chat (source file)
   "Atomically save a native gptel chat from SOURCE to FILE.
@@ -847,9 +1136,8 @@ preset setter is private and has changed across releases."
       (gptel-runner-gptel--compatibility-error 'gptel--apply-preset))
     (gptel--apply-preset
      preset (lambda (symbol value)
-              (when (and (eq symbol 'gptel-agent-tool-policy) value
-                         (not (require 'gptel-agent-policy-request nil t)))
-                (user-error "This preset requires gptel-agent tool policy support"))
+              (when (and (eq symbol 'gptel-agent-tool-policy) value)
+                (gptel-runner-gptel-require-policy))
               (set (make-local-variable symbol) value))))
    (t (gptel-runner-gptel--compatibility-error 'preset-shape))))
 
@@ -867,6 +1155,7 @@ preset setter is private and has changed across releases."
                                 (string-to-number retry-after)
                               retry-after))
           :retryable (plist-get info :runner-incomplete-tool-call)
+          :permanent (plist-get info :runner-setup-error)
           :stop-reason (plist-get info :stop-reason)
           :status (plist-get info :status)
           :error (plist-get info :error))))
@@ -961,16 +1250,47 @@ preset setter is private and has changed across releases."
                 (cons (string-join (delq nil (list (car directive) instructions)) "\n\n")
                       (cdr directive)))))
 
+(defun gptel-runner-gptel--admit-agent-request (fsm)
+  "Check the agent capabilities required by FSM's final prompt.
+Reject an unsupported workflow request through its terminal handler, including
+when an asynchronous transform added a policy or a delegated tool."
+  (let* ((info (gptel-fsm-info fsm))
+         (call (plist-get info :context))
+         (workflow (gptel-runner-call-p call))
+         (source (plist-get info :buffer))
+         (prompt (plist-get info :data)))
+    (or (not (or workflow (gptel-runner--buffer-call source)))
+        (condition-case err
+            (with-current-buffer prompt
+              (gptel-runner-gptel--check-request-policy fsm source)
+              (gptel-runner-gptel--check-request-policy fsm prompt)
+              (when (and workflow gptel-use-tools)
+                (dolist (tool gptel-tools)
+                  (when (gptel-runner-gptel-supervised-tool-p tool)
+                    (unless (plist-get (gptel-runner-call-driver-data call) :agent-supervision)
+                      (user-error "Update gptel-agent with runner supervision support for %s"
+                                  (gptel-tool-name tool)))
+                    (when (and gptel-runner-headless
+                               (equal (gptel-tool-name tool) "AskUserQuestion")
+                               (not (and (fboundp 'gptel-agent-supervision-answer-questions)
+                                         (fboundp 'gptel-agent-supervision-question-live-p))))
+                      (user-error "Update gptel-agent with headless question supervision")))))
+              t)
+          (error
+           (plist-put info :runner-setup-error t)
+           (plist-put info :error (error-message-string err))
+           ;; Native send terminal handlers expect serialized request data.
+           (plist-put info :data nil)
+           (unwind-protect (gptel--fsm-transition fsm 'ERRS)
+             (when (buffer-live-p prompt) (kill-buffer prompt)))
+           (unless workflow (signal (car err) (cdr err)))
+           nil)))))
+
 (defun gptel-runner-gptel--before-realize-query (fsm)
   "Apply the workflow's tool policy to FSM after all prompt transforms."
   (let* ((info (gptel-fsm-info fsm))
          (call (plist-get info :context))
          (source (plist-get info :buffer)))
-    (when (and (gptel-runner-call-p call)
-               (not (featurep 'gptel-agent-policy-request))
-               (or (buffer-local-value 'gptel-agent-tool-policy source)
-                   (buffer-local-value 'gptel-agent-tool-policy (plist-get info :data))))
-      (user-error "Load gptel-agent tool policy support for this protected request"))
     ;; Presets can replace the transform that normally registers the request
     ;; with gptel-agent.  Attach the finalized root request in either case.
     (when-let* (((gptel-runner-call-p call))
@@ -1187,8 +1507,9 @@ RAW is gptel's internal flag for already formatted transcript content."
      'error)
     (unless retryable (gptel-runner-gptel--post-once call fsm))
     (funcall (gptel-runner-gptel--complete-function call)
-             (if (or retryable (plist-get metadata :retryable) (null status)
-                     (memq status gptel-runner--retryable-statuses))
+             (if (and (not (plist-get metadata :permanent))
+                      (or retryable (plist-get metadata :retryable) (null status)
+                          (memq status gptel-runner--retryable-statuses)))
                  'transient
                'permanent)
              (plist-get info :error) metadata)))
@@ -1899,6 +2220,10 @@ RESPONSE and OVERLAY are the arguments accepted by
       (advice-add handler :around #'gptel-runner-gptel--handle-at-marker)))
   (unless (advice-member-p #'gptel-runner-gptel--before-realize-query 'gptel--realize-query)
     (advice-add 'gptel--realize-query :before #'gptel-runner-gptel--before-realize-query))
+  (unless (advice-member-p #'gptel-runner-gptel--admit-agent-request 'gptel--realize-query)
+    ;; After agent policy capture (-90), before runner communication tools.
+    (advice-add 'gptel--realize-query :before-while #'gptel-runner-gptel--admit-agent-request
+                '((depth . -50))))
   (unless (advice-member-p #'gptel-runner-gptel--around-send 'gptel-send)
     (advice-add 'gptel-send :around #'gptel-runner-gptel--around-send))
   (unless (advice-member-p #'gptel-runner-gptel--track-send 'gptel-request)

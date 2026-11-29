@@ -1513,6 +1513,158 @@
           (kill-buffer chat)
           (when (buffer-live-p restored) (kill-buffer restored)))))))
 
+(ert-deftest gptel-runner-gptel-ordinary-record-and-native-chat-keep-effective-state ()
+  ;; Start with the shape written by the agent v1 writer.  Recapture each
+  ;; restored chat natively, then check both restores against the source.
+  (gptel-runner-gptel-test--with-transport
+    (let* ((gptel--known-tools nil)
+           (chosen (gptel-make-tool :category "saved" :name "lookup" :description "Saved."
+                                    :function #'ignore))
+           (_other (gptel-make-tool :category "other" :name "lookup" :description "Other."
+                                    :function #'ignore))
+           (text "Q✓answer |tool| think |draft")
+           (settings '((gptel--preset . saved) (gptel-model . runner-test)
+                       (gptel-system-prompt "System" "Example?" "Example!")
+                       (gptel-use-tools) (gptel-stream) (gptel-temperature . 0.4)
+                       (gptel--request-params :stop ["---" "end"])
+                       (gptel-confirm-tool-calls . auto)
+                       (gptel-response-separator . "\n--\n")
+                       (gptel-agent--current-agent) (gptel-agent--enabled-skills)))
+           ;; Ensure nil values actively override the current host.
+           (gptel-stream t) (gptel-use-tools t)
+           (gptel--known-presets '((saved . (:pre error :system "Host replacement"))))
+           (bounds '((response (3 9)) (tool (11 15 "call-1")) (ignore (15 17))
+                     (reasoning (17 22)) (tool (22 23 nil))))
+           (modes (append '(text-mode org-mode)
+                          (and (require 'markdown-mode nil t) '(markdown-mode)))))
+      (dolist (mode modes)
+        (let* ((record (list :version 1 :name "*runner saved*" :mode mode
+                             :directory temporary-file-directory :point 4 :narrow '(2 . 26)
+                             :sent-end 9 :text text :bounds bounds :backend "runner-test"
+                             :tools '(("saved" "lookup")) :settings settings))
+               (legacy (gptel-runner-gptel-chat-from-record record t 3 24))
+               native)
+          (unwind-protect
+              (progn
+                (with-current-buffer legacy
+                  (setq-local gptel-system-prompt
+                              (lambda ()
+                                (should (eq legacy (current-buffer)))
+                                '("System" "Example?" "Example!"))))
+                (setq native (gptel-runner-gptel-chat-from-text
+                              (gptel-runner-gptel-chat-text legacy) t))
+                (dolist (chat (list legacy native))
+                  (with-current-buffer chat
+                    (should (eq major-mode mode))
+                    (should (equal (list (point) (point-min) (point-max)) '(4 2 26)))
+                    (save-restriction
+                      (widen)
+                      (should (equal text (buffer-substring-no-properties (point-min) (point-max))))
+                      (dolist (sample '((2 nil) (3 response) (11 (tool . "call-1"))
+                                        (15 ignore) (17 reasoning) (22 (tool)) (25 nil)))
+                        (should (equal (cadr sample) (get-text-property (car sample) 'gptel))))
+                      (should (= 3 (gptel-runner-gptel-submitted-end chat)))
+                      (should (= 24 (gptel-runner-gptel-rendered-end chat))))
+                    (should (eq gptel--preset 'saved))
+                    (should (equal (gptel--parse-directive gptel-system-prompt 'raw)
+                                   '("System" "Example?" "Example!")))
+                    (should (eq gptel-model 'runner-test))
+                    (should (equal (gptel-backend-name gptel-backend) "runner-test"))
+                    (should (equal gptel-tools (list chosen)))
+                    (should-not gptel-use-tools)
+                    (should-not gptel-stream)
+                    (should (equal gptel--request-params '(:stop ["---" "end"])))
+                    (should (= 0.4 gptel-temperature))
+                    (should (eq 'auto gptel-confirm-tool-calls))
+                    (should (equal gptel-response-separator "\n--\n")))))
+            (kill-buffer legacy)
+            (when (buffer-live-p native) (kill-buffer native))))))))
+
+(ert-deftest gptel-runner-gptel-ordinary-record-rejects-unsafe-settings-or-boundaries ()
+  (let ((base (list :version 1 :name "*runner invalid record*" :directory "/"
+                    :mode 'text-mode :point 1 :text "text")))
+    (dolist (fields '((:settings ((gptel-system-prompt . ignore)))
+                      (:settings ((gptel-use-curl . "/host/executable")))
+                      (:settings ((gptel-agent-policy--inherited (restricted . "/"))))
+                      (:settings ((gptel-agent--enabled-agents worker)))
+                      (:settings ((gptel-mode-hook . ignore)))
+                      (:bounds ((response (1 8))))
+                      (:sent-end 8)))
+      (should-error (gptel-runner-gptel-chat-from-record (append fields base) t)
+                    :type 'user-error))))
+
+(ert-deftest gptel-runner-gptel-native-chat-retains-legacy-footer ()
+  (gptel-runner-gptel-test--with-transport
+    (dolist (mode '(text-mode org-mode))
+      (let* ((gptel-default-mode mode)
+             (gptel--known-presets '((portable . (:description "Local preset"))))
+             (chat (gptel-runner-gptel--new-chat "*runner legacy footer*" "Question"))
+             restored)
+        (unwind-protect
+            (with-current-buffer chat
+              (setq-local gptel--preset 'portable
+                          gptel-confirm-tool-calls t
+                          gptel-agent-instructions-context-paths '("/instructions")
+                          gptel-agent-use-project-instructions nil
+                          default-directory temporary-file-directory)
+              (insert "\n" (propertize "Answer" 'gptel 'response) " private")
+              (gptel-runner-gptel-restore-submitted-end chat 9 16)
+              ;; A previous reader ignores the new portable metadata line.
+              (setq restored (gptel-runner-gptel-chat-from-text
+                              (replace-regexp-in-string "^;; gptel-runner-chat: .*\n" ""
+                                                        (gptel-runner-gptel-chat-text chat))
+                              t))
+              (with-current-buffer restored
+                (should (equal default-directory (file-name-as-directory temporary-file-directory)))
+                (should (eq gptel--preset 'portable))
+                (should gptel-confirm-tool-calls)
+                (should (equal gptel-agent-instructions-context-paths '("/instructions")))
+                (should (local-variable-p 'gptel-agent-use-project-instructions))
+                (should-not gptel-agent-use-project-instructions)
+                (should (equal (gptel-runner-gptel--last-response restored) "Answer"))
+                (goto-char (gptel-runner-gptel-submitted-end restored))
+                (should (looking-back "Question" (point-min)))
+                (goto-char (gptel-runner-gptel-rendered-end restored))
+                (should (looking-at " private"))))
+          (kill-buffer chat)
+          (when restored (kill-buffer restored)))))))
+
+(ert-deftest gptel-runner-gptel-restore-requires-enabled-delegation-tool ()
+  (gptel-runner-gptel-test--with-transport
+    (let* ((gptel--known-tools nil)
+           (base (list :version 1 :name "*runner tool import*" :mode 'text-mode
+                       :point 1 :text "Draft" :directory temporary-file-directory))
+           (original-require (symbol-function 'require)))
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feature &rest args)
+                   (unless (eq feature 'gptel-agent) (apply original-require feature args)))))
+        (dolist (ref '("Agent" ("gptel-agent" "Discussion")))
+          (let ((record (append (list :tools (list ref)) base)))
+            (should-error (gptel-runner-gptel-chat-from-record record t) :type 'user-error)
+            (let ((chat (gptel-runner-gptel-chat-from-record
+                         (append '(:settings ((gptel-use-tools))) record) t)))
+              (unwind-protect
+                  (should-not (buffer-local-value 'gptel-use-tools chat))
+                (kill-buffer chat)))))))))
+
+(ert-deftest gptel-runner-gptel-ordinary-chat-retains-unconfigured-backend-name ()
+  (gptel-runner-gptel-test--with-transport
+    (let* ((record (list :version 1 :name "*runner remote provider*" :mode 'org-mode
+                         :point 1 :text "Archived chat" :directory temporary-file-directory
+                         :settings '((gptel--preset . "My preset")) :backend "missing provider"))
+           (chat (gptel-runner-gptel-chat-from-record record t))
+           copy)
+      (unwind-protect
+          (progn
+            (setq copy (gptel-runner-gptel-chat-from-text (gptel-runner-gptel-chat-text chat) t))
+            (with-current-buffer copy
+              (should (equal gptel--preset "My preset"))
+              (should-not gptel-backend)
+              (should (equal gptel--backend-name "missing provider"))
+              (should (equal (buffer-string) "Archived chat"))))
+        (kill-buffer chat)
+        (when copy (kill-buffer copy))))))
+
 (ert-deftest gptel-runner-gptel-direct-worker-abort-cancels-runner-only ()
   (let ((gptel-runner--agents (make-hash-table :test #'eq))
         (gptel-runner--runs (make-hash-table :test #'equal))
@@ -2071,6 +2223,110 @@
       (should-not (buffer-live-p (gptel-runner-call-buffer call)))
       (should (zerop (gptel-runner-budget-requests
                      (gptel-runner-run-budget run)))))))
+
+(ert-deftest gptel-runner-gptel-ordinary-node-with-partial-agent ()
+  (gptel-runner-gptel-test--with-transport
+    (let ((gptel-default-mode 'text-mode)
+          (gptel-tools (list (gptel--make-tool :category "project" :name "Agent"
+                                               :description "Report the project's agent."
+                                               :function #'ignore))))
+      (cl-letf (((symbol-function 'gptel-agent-supervision-retry) nil))
+        (cl-progv '(features gptel-agent-session-managed-externally)
+            (list (append '(gptel-agent-session gptel-agent-tools) features) nil)
+          (makunbound 'gptel-agent-session-managed-externally)
+          (gptel-runner-register-agent 'reader)
+          (let* ((run (gptel-runner-start
+                       (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Inspect")))
+                 (call (car (gptel-runner-run-calls run)))
+                 (fsm (pop requests)))
+            (should fsm)
+            (should-not (plist-get (gptel-runner-call-driver-data call) :agent-supervision))
+            (with-current-buffer (gptel-runner-call-buffer call)
+              (should (eq gptel-agent-session--excluded 'gptel-runner))
+              (should (buffer-local-value 'gptel-agent-session-managed-externally (current-buffer))))
+            (should (member "Agent" (mapcar #'gptel-tool-name
+                                            (plist-get (gptel-fsm-info fsm) :tools))))
+            (gptel-runner-gptel-test--handoff fsm "Reviewed")
+            (should (eq (gptel-runner-run-state run) 'succeeded))))))))
+
+(ert-deftest gptel-runner-gptel-delegation-added-by-transform-needs-supervision ()
+  (gptel-runner-gptel-test--with-transport
+    (let* (prompt resume
+           (gptel-prompt-transform-functions
+            (list (lambda (continue fsm)
+                    (setq prompt (plist-get (gptel-fsm-info fsm) :data)
+                          resume continue)))))
+      (cl-letf (((symbol-function 'gptel-agent-supervision-stop) nil))
+        (gptel-runner-register-agent 'reader)
+        (let* ((run (gptel-runner-start
+                     (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Inspect")))
+               (call (car (gptel-runner-run-calls run))))
+          (with-current-buffer prompt
+            (setq-local gptel-tools (list (gptel--make-tool :category "gptel-agent"
+                                                            :name "Discussion"))))
+          (funcall resume)
+          (should-not requests)
+          (should (zerop (gptel-runner-budget-requests (gptel-runner-run-budget run))))
+          (should (eq (gptel-runner-call-state call) 'failed))
+          (should (string-search "supervision" (plist-get (gptel-runner-call-error call) :value)))
+          (should-not (buffer-live-p prompt)))))))
+
+(ert-deftest gptel-runner-gptel-policy-needs-complete-enforcement ()
+  (gptel-runner-gptel-test--with-transport
+    (cl-progv '(features) (list (cons 'gptel-agent-policy-request features))
+      (cl-letf (((symbol-function 'gptel-agent-policy-request-ceiling) nil))
+        (gptel-runner-register-agent 'reader :preset '(:agent-tool-policy review))
+        (let* ((run (gptel-runner-start
+                     (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Inspect")))
+               (call (car (gptel-runner-run-calls run))))
+          (should-not requests)
+          (should (eq (gptel-runner-call-state call) 'failed))
+          (should (string-search "tool policy support"
+                                 (error-message-string
+                                  (plist-get (gptel-runner-call-error call) :value)))))))))
+
+(ert-deftest gptel-runner-gptel-inherited-policy-needs-complete-enforcement ()
+  (gptel-runner-gptel-test--with-transport
+    (let ((gptel-prompt-transform-functions
+           (list (lambda ()
+                   (setq-local gptel-agent-policy--inherited
+                               (list (cons 'review default-directory)))))))
+      (cl-progv '(features) (list (cons 'gptel-agent-policy-request features))
+        (cl-letf (((symbol-function 'gptel-agent-policy-request-trust-tool) nil))
+          (gptel-runner-register-agent 'reader)
+          (let* ((run (gptel-runner-start
+                       (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Inspect")))
+                 (call (car (gptel-runner-run-calls run))))
+            (should-not requests)
+            (should (eq (gptel-runner-call-state call) 'failed))
+            (should (string-search "tool policy support"
+                                   (plist-get (gptel-runner-call-error call) :value)))))))))
+
+(ert-deftest gptel-runner-gptel-manual-node-send-needs-policy-enforcement ()
+  (gptel-runner-gptel-test--with-transport
+    (gptel-runner-register-agent 'reader)
+    (let* ((run (gptel-runner-start
+                 (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Inspect"
+                                          :pause-after t :completion 'response)))
+           (call (car (gptel-runner-run-calls run))))
+      (gptel-runner-gptel-test--reply (pop requests) "Initial" "stop")
+      (with-current-buffer (gptel-runner-call-buffer call)
+        (goto-char (point-max))
+        (insert "Please elaborate")
+        (cl-progv '(features) (list (cons 'gptel-agent-policy-request features))
+          (cl-letf (((symbol-function 'gptel-agent-policy-request-trust-tool) nil))
+            (setq-local gptel-agent-tool-policy 'review)
+            (unwind-protect
+                (should-error (gptel-send) :type 'user-error)
+              (setq-local gptel-agent-tool-policy nil))))
+        (should-not requests)
+        (should-not gptel-runner-gptel--manual-requests)
+        (should (eq 'waiting-feedback (gptel-runner-call-state call)))
+        (gptel-send)
+        (should (= 1 (length requests)))
+        (let ((fsm (pop requests)))
+          (setf (plist-get (gptel-fsm-info fsm) :callback) #'gptel--insert-response)
+          (gptel-runner-gptel-test--reply fsm "Clarification" "stop"))))))
 
 (provide 'gptel-runner-gptel-test)
 ;;; gptel-runner-gptel-test.el ends here

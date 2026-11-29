@@ -78,7 +78,7 @@ List order is ignored; columns always use the canonical dashboard order."
   :group 'gptel-runner)
 
 (defcustom gptel-runner-dashboard-refresh-interval 2.0
-  "Seconds between automatic dashboard refreshes.
+  "Seconds between automatic refreshes of a visible dashboard.
 Set this to nil to disable automatic refresh.  Changes take effect the next
 time the dashboard refreshes or its mode is activated."
   :type '(choice
@@ -363,8 +363,8 @@ An elided value retains its complete unpropertized text as hover help."
         gptel-runner-dashboard--timer-interval nil))
 
 (defun gptel-runner-dashboard--refresh-buffer (buffer)
-  "Refresh dashboard BUFFER when it is still live and in dashboard mode."
-  (when (buffer-live-p buffer)
+  "Refresh dashboard BUFFER when displayed on a visible frame."
+  (when (and (buffer-live-p buffer) (get-buffer-window buffer 'visible))
     (with-current-buffer buffer
       (when (derived-mode-p 'gptel-runner-dashboard-mode)
         (gptel-runner-dashboard-refresh)))))

@@ -103,6 +103,7 @@
       (gptel-runner-forget-run run)
       (should-not (buffer-live-p original))
       (setq run (gptel-runner-load-run file nil driver))
+      (should (eq 'gptel (car (gethash 'draft (gptel-runner-run-chats run)))))
       (should (eq (gptel-runner-run-state run) 'paused))
       (should-not requests)
       (with-current-buffer (gptel-runner-node-buffer run 'draft)
@@ -115,9 +116,12 @@
         ;; Send the restored draft with the ordinary interactive chat command.
         (gptel-send)
         (let* ((fsm (pop requests))
-               (payload (prin1-to-string (plist-get (gptel-fsm-info fsm) :data))))
-          (should (string-match-p "Proposed plan" payload))
-          (should (string-match-p "Could you revise step two?" payload))
+               (messages (append (map-nested-elt (gptel-fsm-info fsm) '(:data :messages)) nil)))
+          (dolist (turn '(("assistant" . "Proposed plan") ("user" . "Could you revise step two?")))
+            (should (cl-some (lambda (message)
+                               (and (equal (plist-get message :role) (car turn))
+                                    (equal (plist-get message :content) (cdr turn))))
+                             messages)))
           ;; The real curl transport supplies this default for ordinary sends.
           (unless (plist-get (gptel-fsm-info fsm) :callback)
             (setf (plist-get (gptel-fsm-info fsm) :callback) #'gptel--insert-response))
@@ -147,6 +151,48 @@
 (defun gptel-runner-session-test--report-directive ()
   "Return the report instructions and example conversation."
   '("Use the audit style." "Example finding?" "An audit finding."))
+
+(defun gptel-runner-session-test--legacy-file ()
+  "Return the fixture written by gptel-agent before it saved computed directives."
+  (expand-file-name "fixtures/legacy-agent-directive.eld"
+                    (file-name-directory (locate-library "gptel-runner-session-test"))))
+
+(ert-deftest gptel-runner-session-legacy-standalone-portable ()
+  (gptel-runner-session-test--with-run
+    (let* ((snapshot (gptel-runner-store--read-file (gptel-runner-session-test--legacy-file)))
+           (archive (alist-get 'draft (map-nested-elt snapshot '(:run :chats))))
+           (record (cdr archive))
+           (file (expand-file-name "copy.chat" gptel-runner-snapshot-directory))
+           buffer)
+      (cl-letf (((symbol-function 'gptel-runner-store--require-agent-sessions)
+                 (lambda () (ert-fail "Ordinary export requested agent sessions"))))
+        (should (eq (gptel-runner-store-export-chat archive file) 'gptel-agent))
+        (should (equal record (gptel-runner-store--read-agent-export file)))
+        (unwind-protect
+            (with-current-buffer (setq buffer (gptel-runner-store-open-chat file 'gptel-agent))
+              (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                             (plist-get record :text)))
+              (should (equal (gptel--get-buffer-bounds) (plist-get record :bounds)))
+              (should (equal (mapcar #'gptel-tool-name gptel-tools) '("runner_read")))
+              (should (eq gptel--preset 'report-style))
+              (should-not gptel-agent-session-managed-externally)
+              (should-not requests))
+          (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+
+(ert-deftest gptel-runner-session-legacy-agent-state-requires-agent ()
+  (let* ((snapshot (gptel-runner-store--read-file (gptel-runner-session-test--legacy-file)))
+         (record (cdr (alist-get 'draft (map-nested-elt snapshot '(:run :chats))))))
+    (cl-letf (((symbol-function 'gptel-runner-store--require-agent-sessions)
+               (lambda () (user-error "Agent sessions unavailable")))
+              ((symbol-function 'gptel-runner-gptel-chat-from-record)
+               (lambda (&rest _) (ert-fail "Opened agent state as a plain chat"))))
+      (dolist (field '((:settings (gptel-agent-tool-policy . restrict))
+                       (:settings (gptel-agent-policy--inherited (restrict . "/")))
+                       (:settings (gptel-agent--enabled-agents . none))
+                       (:tools ("gptel-agent" "Discussion"))))
+        (should-error (gptel-runner-store--open-agent-record
+                       (plist-put (copy-sequence record) (car field) (cdr field)))
+                      :type 'user-error)))))
 
 (ert-deftest gptel-runner-session-agent-checkpoint-preserves-preset-directive ()
   (skip-unless (and (require 'gptel-agent nil t)
@@ -178,16 +224,11 @@
           (should (eq 'succeeded (gptel-runner-run-state run))))))))
 
 (ert-deftest gptel-runner-session-legacy-preset-directive ()
-  (skip-unless (and (require 'gptel-agent nil t)
-                    (gptel-runner-store--agent-sessions-p)))
   (gptel-runner-session-test--with-run
     ;; Written by the pre-fix Agent (0e91a54) after the first model response.
-    (let* ((fixture (expand-file-name
-                     "fixtures/legacy-agent-directive.eld"
-                     (file-name-directory (locate-library "gptel-runner-session-test"))))
-           (file (expand-file-name "report.snapshot.el" gptel-runner-snapshot-directory))
+    (let* ((file (expand-file-name "report.snapshot.el" gptel-runner-snapshot-directory))
            (gptel--known-presets (copy-tree gptel--known-presets)))
-      (copy-file fixture file)
+      (copy-file (gptel-runner-session-test--legacy-file) file)
       (gptel-make-preset 'report-style :system #'gptel-runner-session-test--report-directive
                          :model 'replacement
                          :pre (lambda () (ert-fail "Ran a preset hook")))
@@ -201,7 +242,13 @@
         (should (eq 'report-style (alist-get 'gptel--preset settings)))
         (should-not (assq 'gptel-system-prompt settings))
         (should-not requests)
-        (gptel-runner-gptel-feedback call "Use November.")
+        (cl-letf (((symbol-function 'gptel-runner-store--require-agent-sessions)
+                   (lambda () (ert-fail "Ordinary legacy chat requested agent sessions"))))
+          (with-current-buffer (gptel-runner-call-chat-buffer call)
+            (should (equal (gptel--get-buffer-bounds) '((response (21 35)))))
+            (should (= 19 (gptel-runner-gptel-submitted-end (current-buffer))))
+            (should (= 35 (gptel-runner-gptel-rendered-end (current-buffer)))))
+          (gptel-runner-gptel-feedback call "Use November."))
         (let* ((next (pop requests))
                (data (plist-get (gptel-fsm-info next) :data))
                (messages (plist-get data :messages)))
@@ -209,6 +256,9 @@
           (should (string-search "Use the audit style." (plist-get (aref messages 0) :content)))
           (should (equal "Example finding?" (plist-get (aref messages 1) :content)))
           (should (equal "An audit finding." (plist-get (aref messages 2) :content)))
+          (should (equal '("assistant" "Which dataset?")
+                         (mapcar (lambda (key) (plist-get (aref messages 4) key))
+                                 '(:role :content))))
           (gptel-runner-gptel-test--handoff next "November report")
           (should (eq 'succeeded (gptel-runner-run-state run))))))))
 
@@ -544,10 +594,10 @@
                     (list :id "copy-session" :epoch 1
                           :directory gptel-runner-snapshot-directory))
                    (gptel-runner-jobs--exports (make-hash-table :test #'equal)))
+              (when (eq format 'gptel-agent)
+                (with-current-buffer source (setq-local gptel-agent--enabled-agents 'none)))
               (gptel-runner-gptel-test--reply (pop requests) "Checked" "stop")
-              (cl-letf (((symbol-function 'gptel-runner-store--agent-sessions-p)
-                         (lambda () (eq format 'gptel-agent))))
-                (gptel-runner-jobs--publish))
+              (gptel-runner-jobs--publish)
               (save-window-excursion
                 (let* ((call (car (plist-get gptel-runner-jobs--invocation :calls)))
                        (target (list 'background-call "copy-session" 1 (plist-get call :id)))
@@ -630,9 +680,9 @@
                                                   :completion 'response)))
                    (source (gptel-runner-node-buffer run 'check)))
               (gptel-runner-gptel-test--reply (pop requests) "Checked" "stop")
-              (cl-letf (((symbol-function 'gptel-runner-store--agent-sessions-p)
-                         (lambda () (eq format 'gptel-agent))))
-                (should (kill-buffer source)))
+              (when (eq format 'gptel-agent)
+                (with-current-buffer source (setq-local gptel-agent--enabled-agents 'none)))
+              (should (kill-buffer source))
               (let ((archive (gethash 'check (gptel-runner-run-chats run)))
                     (initialized 0)
                     restored)

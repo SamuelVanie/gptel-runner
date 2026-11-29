@@ -140,13 +140,14 @@
              (first (pop requests)))
         (should (string-search "ARCHIVED-RULE"
                                (gptel-runner-instructions-test--messages first "system")))
+        (when (eq format 'gptel-agent)
+          (with-current-buffer (gptel-runner-node-buffer gptel-runner-jobs--run 'read)
+            (setq-local gptel-agent--enabled-agents 'none)))
         (gptel-runner-gptel-test--reply first "Reviewed" "stop")
         (when opt-out
           (with-current-buffer (gptel-runner-node-buffer gptel-runner-jobs--run 'read)
             (setq-local gptel-agent-use-project-instructions nil)))
-        (cl-letf (((symbol-function 'gptel-runner-store--agent-sessions-p)
-                   (lambda () (eq format 'gptel-agent))))
-          (gptel-runner-jobs--publish))
+        (gptel-runner-jobs--publish)
         (let* ((manifest (gptel-runner-jobs--read
                           (gptel-runner-jobs--manifest-file gptel-runner-jobs--invocation)))
                (call (car (plist-get manifest :calls)))

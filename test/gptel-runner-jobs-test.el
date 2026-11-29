@@ -6,6 +6,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'package)
 (require 'gptel-runner)
 (require 'gptel-runner-launchd)
 
@@ -18,11 +19,7 @@
           :name (concat "runner-test-" (plist-get invocation :id))
           :buffer (generate-new-buffer " *runner worker test*")
           :connection-type 'pipe :noquery t
-          :command (list gptel-runner-job-emacs-program "-Q" "--batch"
-                         "-L" gptel-runner-jobs--package-directory
-                         "-l" "gptel-runner-jobs"
-                         "-f" "gptel-runner-jobs-batch-main"
-                         "--" "worker" (plist-get invocation :directory)))))
+          :command (gptel-runner-job-worker-command invocation))))
     (push process gptel-runner-jobs-test--processes)
     process))
 
@@ -1118,17 +1115,246 @@
                    (buffer-string))
                  "partial findings"))))))
 
+(defmacro gptel-runner-jobs-test--bootstrap-isolated (&rest body)
+  "Run BODY in a fixture with its own editor libraries and worker HOME."
+  (declare (indent 0) (debug t))
+  `(gptel-runner-jobs-test--isolated
+     (let* ((process-environment (copy-sequence process-environment))
+            (default-directory (expand-file-name default-directory))
+            (user-emacs-directory (expand-file-name ".emacs.d/" gptel-runner-job-directory))
+            (package-user-dir (expand-file-name "elpa" user-emacs-directory))
+            (package-directory-list nil)
+            (package-load-list '(all))
+            (gptel-runner-job-load-path nil)
+            ;; Keep real parent packages out of the synthetic editor's
+            ;; captured paths, including when running the integration suite.
+            (load-path
+             (cons gptel-runner-jobs--package-directory
+                   (seq-filter
+                    (lambda (path)
+                      (and path (string-prefix-p (file-name-as-directory lisp-directory)
+                                                 (file-name-as-directory (expand-file-name path)))))
+                    load-path))))
+       (setenv "HOME" gptel-runner-job-directory)
+       ,@body)))
+
+(cl-defun gptel-runner-jobs-test--install-package
+    (root name version body &key requires (subdirectory ".") vc)
+  "Install NAME at VERSION under ROOT, placing BODY under SUBDIRECTORY.
+Write REQUIRES as the descriptor's declared dependencies.
+For VC installs, forward autoloads to the checkout's Lisp subdirectory."
+  (let* ((directory (expand-file-name (format "%s-%s/" name version) root))
+         (base (expand-file-name (symbol-name name) directory))
+         (sources (expand-file-name subdirectory directory))
+         (autoloads (format "%s-autoloads.el" name)))
+    (gptel-runner-jobs--write (concat base "-pkg.el")
+                              `(define-package ,(symbol-name name) ,version "Test package"
+                                 ',requires ,@(when vc '(:kind vc))))
+    (gptel-runner-jobs--write
+     (expand-file-name autoloads (if vc sources directory))
+     `(add-to-list 'load-path (expand-file-name ,(if vc "." subdirectory)
+                                               (file-name-directory load-file-name))))
+    (when vc
+      ;; package-vc--unpack-1 emits this forwarding file for :lisp-dir.
+      (with-temp-file (expand-file-name autoloads directory)
+        (insert ";; Autoload indirection for package-vc -*- lexical-binding: t -*-\n\n")
+        (prin1 `(load (expand-file-name
+                       ,(file-relative-name (expand-file-name autoloads sources) directory)
+                       (or (and load-file-name (file-name-directory load-file-name))
+                           (car load-path))))
+               (current-buffer))))
+    (gptel-runner-jobs--write (expand-file-name (format "%s.el" name) sources)
+                              `(progn ,body (provide ',name)))
+    directory))
+
+(defun gptel-runner-jobs-test--package-probe ()
+  "Write and return the workflow file for inspecting the loaded test package."
+  (let ((init (expand-file-name "workflow.el" gptel-runner-job-directory)))
+    (gptel-runner-jobs--write
+     init '(gptel-runner-defworkflow package-probe ()
+             (gptel-runner-elisp-step
+              :id 'inspect :save-as 'version
+              :function (lambda (_run _node) (bound-and-true-p runner-test-version)))))
+    init))
+
+(defun gptel-runner-jobs-test--check-package (id expected)
+  "Run job ID in its worker and check the loaded package's EXPECTED version."
+  (ert-info ((format "Worker for job %s" id))
+    (let ((run (gptel-runner-jobs-test--finished (gptel-runner-job-run id))))
+      (should (eq (plist-get run :state) 'succeeded))
+      (should (equal (gptel-runner-get run 'version) expected)))))
+
+(ert-deftest gptel-runner-jobs-bootstrap-upgrades-nested-package-path ()
+  (gptel-runner-jobs-test--bootstrap-isolated
+    (let* ((gptel-runner-job-preload-features 'auto)
+           (old (gptel-runner-jobs-test--install-package
+                 package-user-dir 'gptel "1.9" '(setq runner-test-version "1.9")
+                 :subdirectory "lisp"))
+           (load-path (cons (expand-file-name "lisp" old) load-path))
+           (init (gptel-runner-jobs-test--package-probe)))
+      (gptel-runner-register-job "nested" :workflow 'package-probe :init-file init)
+      (gptel-runner-jobs-test--install-package
+       package-user-dir 'gptel "1.10" '(setq runner-test-version "1.10")
+       :subdirectory "lisp")
+      (dolist (remove-old '(nil t))
+        (when remove-old (delete-directory old t))
+        (gptel-runner-jobs-test--check-package "nested" "1.10")))))
+
+(ert-deftest gptel-runner-jobs-bootstrap-discovers-unactivated-vc-packages ()
+  (gptel-runner-jobs-test--bootstrap-isolated
+    (let* ((init (gptel-runner-jobs-test--package-probe))
+           (marker (expand-file-name "unrelated-activated" gptel-runner-job-directory))
+           (helper-marker (expand-file-name "helper-activated" gptel-runner-job-directory))
+           (helper (gptel-runner-jobs-test--install-package
+                    package-user-dir 'runner-vc-helper "1.0" '(setq runner-test-version "vc")
+                    :subdirectory "support/libraries" :vc t))
+           (helper-autoloads (expand-file-name "support/libraries/runner-vc-helper-autoloads.el"
+                                               helper))
+           (gptel (gptel-runner-jobs-test--install-package
+                   package-user-dir 'gptel "1.0" '(require 'runner-vc-helper)
+                   :requires '((runner-vc-helper "1.0")) :subdirectory "vendor/el" :vc t))
+           (checkout (expand-file-name "checkout" gptel-runner-job-directory))
+           (unrelated (gptel-runner-jobs-test--install-package
+                       package-user-dir 'unrelated "1.0" nil)))
+      (gptel-runner-jobs--write (expand-file-name "unrelated-autoloads.el" unrelated)
+                                `(with-temp-file ,marker (insert "unexpected")))
+      (gptel-runner-jobs--write helper-autoloads
+                                `(progn ,(gptel-runner-jobs--read helper-autoloads)
+                                        (with-temp-file ,helper-marker (insert "activated"))))
+      (gptel-runner-jobs--write (expand-file-name "gptel.el" checkout)
+                                '(progn (setq runner-test-version "checkout") (provide 'gptel)))
+      (let ((load-path (cons checkout load-path)))
+        (gptel-runner-register-job "checkout" :workflow 'package-probe :init-file init
+                                   :preload-features '(gptel)))
+      (gptel-runner-jobs-test--check-package "checkout" "checkout")
+      (should-not (file-exists-p helper-marker))
+      ;; A visible managed gptel still needs its previously unseen helper.
+      (let ((load-path (cons (expand-file-name "vendor/el" gptel) load-path)))
+        (gptel-runner-register-job "visible" :workflow 'package-probe :init-file init
+                                   :preload-features '(gptel)))
+      (gptel-runner-jobs-test--check-package "visible" "vc")
+      ;; Register before any package has contributed a path to the editor.
+      (with-temp-buffer
+        (let ((status
+               (call-process
+                gptel-runner-job-emacs-program nil t nil "-Q" "--batch" "-L"
+                gptel-runner-jobs--package-directory "--eval" "(setq load-prefer-newer t)"
+                "-l" "gptel-runner-jobs" "--eval"
+                (prin1-to-string
+                 `(let ((gptel-runner-job-directory ,gptel-runner-job-directory)
+                        (package-user-dir ,package-user-dir) (package-directory-list nil))
+                    (gptel-runner-register-job "vc" :workflow 'package-probe
+                                               :init-file ,init))))))
+          (ert-info ((buffer-string)) (should (equal status 0)))))
+      (gptel-runner-jobs-test--check-package "vc" "vc")
+      (should-not (file-exists-p marker)))))
+
+(ert-deftest gptel-runner-jobs-bootstrap-preserves-editor-path-order ()
+  (gptel-runner-jobs-test--bootstrap-isolated
+    (let* ((gptel-runner-job-preload-features 'auto)
+           (old (gptel-runner-jobs-test--install-package
+                 package-user-dir 'gptel "1.9" '(setq runner-test-version "old")))
+           (alias (expand-file-name "alias" gptel-runner-job-directory))
+           (managed (condition-case nil
+                        (progn (make-symbolic-link package-user-dir alias)
+                               (expand-file-name "gptel-1.9/" alias))
+                      (file-error old)))
+           (checkout (expand-file-name "checkout" gptel-runner-job-directory))
+           (override (expand-file-name "override" gptel-runner-job-directory))
+           (init (gptel-runner-jobs-test--package-probe)))
+      (dolist (dir (list checkout override))
+        (gptel-runner-jobs--write
+         (expand-file-name "gptel.el" dir)
+         `(progn (setq runner-test-version ,(file-name-nondirectory dir))
+                 (provide 'gptel))))
+      (dolist (entry `(("managed" ,managed ,checkout)
+                       ("checkout" ,checkout ,managed)
+                       ("override" ,managed ,checkout)))
+        (let ((load-path (append (cdr entry) load-path))
+              (gptel-runner-job-load-path (when (equal (car entry) "override")
+                                            (list override))))
+          (gptel-runner-register-job (car entry) :workflow 'package-probe :init-file init)))
+      (gptel-runner-jobs-test--install-package
+       package-user-dir 'gptel "1.10" '(setq runner-test-version "managed"))
+      (dolist (id '("managed" "checkout" "override"))
+        (gptel-runner-jobs-test--check-package id id)))))
+
+(ert-deftest gptel-runner-jobs-bootstrap-tolerates-unrelated-malformed-descriptor ()
+  (gptel-runner-jobs-test--bootstrap-isolated
+    (let ((init (gptel-runner-jobs-test--package-probe)))
+      (gptel-runner-jobs--write (expand-file-name "broken-1.0/broken-pkg.el" package-user-dir)
+                                '(bad-descriptor))
+      (gptel-runner-jobs-test--install-package
+       package-user-dir 'gptel "1.0" '(setq runner-test-version "1.0"))
+      (gptel-runner-register-job "standalone" :workflow 'package-probe :init-file init
+                                 :preload-features nil)
+      (gptel-runner-register-job "plain" :workflow 'package-probe :init-file init
+                                 :preload-features '(gptel))
+      (gptel-runner-jobs-test--check-package "standalone" nil)
+      (gptel-runner-jobs-test--check-package "plain" "1.0"))))
+
+(ert-deftest gptel-runner-jobs-bootstrap-honors-package-load-list ()
+  (gptel-runner-jobs-test--bootstrap-isolated
+    (let ((init (gptel-runner-jobs-test--package-probe)))
+      (gptel-runner-jobs-test--install-package
+       package-user-dir 'gptel "1.9"
+       '(setq runner-test-version (list "held" (locate-library "runner-disabled"))))
+      (gptel-runner-jobs-test--install-package
+       package-user-dir 'gptel "1.10" '(setq runner-test-version "latest"))
+      (gptel-runner-jobs-test--install-package package-user-dir 'runner-disabled "1.0" nil)
+      (let ((package-load-list '((gptel "1.9") (runner-disabled nil) all)))
+        (gptel-runner-register-job "held" :workflow 'package-probe :init-file init
+                                   :preload-features '(gptel)))
+      (gptel-runner-jobs-test--check-package "held" '("held" nil)))))
+
+(ert-deftest gptel-runner-jobs-bootstrap-uses-current-package-install ()
+  (gptel-runner-jobs-test--bootstrap-isolated
+    (let* ((gptel-runner-job-preload-features 'auto)
+           (package-user-dir (expand-file-name "custom elpa" gptel-runner-job-directory))
+           (second-root (expand-file-name "shared elpa" gptel-runner-job-directory))
+           (package-directory-list (list second-root))
+           (old (gptel-runner-jobs-test--install-package
+                 package-user-dir 'gptel "1.9" '(setq runner-test-version "1.9")))
+           (load-path (cons old load-path))
+           (init (gptel-runner-jobs-test--package-probe))
+           (marker (expand-file-name "personal-init-ran" gptel-runner-job-directory)))
+      (dolist (file '("init.el" "early-init.el"))
+        (gptel-runner-jobs--write (expand-file-name file user-emacs-directory)
+                                  `(with-temp-file ,marker (insert "unexpected"))))
+      (gptel-runner-register-job "current" :workflow 'package-probe :init-file init)
+      (gptel-runner-register-job "pinned" :workflow 'package-probe :init-file init
+                                 :load-path (list old))
+      ;; The new release introduces a dependency the saving editor never saw.
+      (gptel-runner-jobs-test--install-package second-root 'runner-bootstrap-helper
+                                               "1.0" '(setq runner-test-version "1.10"))
+      (gptel-runner-jobs-test--install-package package-user-dir 'gptel "1.10"
+                                               '(require 'runner-bootstrap-helper))
+      ;; Native scheduler updates also save a complete, existing definition.
+      (gptel-runner-job-save (plist-put (gptel-runner-job-get "current") :name "Renamed"))
+      (gptel-runner-jobs-test--check-package "pinned" "1.9")
+      (gptel-runner-jobs-test--check-package "current" "1.10")
+      (delete-directory old t)
+      (let ((run (gptel-runner-jobs-test--finished (gptel-runner-job-run "pinned"))))
+        (should (eq (plist-get run :state) 'startup-error))
+        (should (string-match-p "Could not preload gptel" (plist-get run :error))))
+      (gptel-runner-jobs-test--check-package "current" "1.10")
+      (gptel-runner-register-job "current" :load-path nil)
+      (let ((run (gptel-runner-jobs-test--finished (gptel-runner-job-run "current"))))
+        (should (eq (plist-get run :state) 'startup-error))
+        (should (string-match-p "Could not preload gptel" (plist-get run :error))))
+      (gptel-runner-register-job "current" :load-path 'auto)
+      (gptel-runner-jobs-test--check-package "current" "1.10")
+      (should-not (file-exists-p marker)))))
+
 (ert-deftest gptel-runner-jobs-bootstrap-default-needs-only-gptel ()
-  (gptel-runner-jobs-test--isolated
+  (gptel-runner-jobs-test--bootstrap-isolated
     (let* ((gptel-runner-job-preload-features
             (eval (car (get 'gptel-runner-job-preload-features 'standard-value)) t))
            (libraries (expand-file-name "libraries" gptel-runner-job-directory))
-           (editor (expand-file-name "editor-only" gptel-runner-job-directory))
-           (load-path (cons editor load-path))
            (init (expand-file-name "init.el" gptel-runner-job-directory)))
-      ;; The worker's explicit library paths exclude this editor-only package.
-      (gptel-runner-jobs--write (expand-file-name "gptel-agent.el" editor)
-                                '(provide 'gptel-agent))
+      ;; The companion is on the worker's search path, but broken.
+      (gptel-runner-jobs--write (expand-file-name "gptel-agent.el" libraries)
+                                '(error "Missing companion dependency"))
       (gptel-runner-jobs--write (expand-file-name "gptel.el" libraries)
                                 '(provide 'gptel))
       (gptel-runner-jobs--write
@@ -1153,10 +1379,11 @@
       (gptel-runner-register-job "plain-job" :preload-features '(gptel gptel-agent))
       (let ((run (gptel-runner-jobs-test--finished (gptel-runner-job-run "plain-job"))))
         (should (eq (plist-get run :state) 'startup-error))
-        (should (string-match-p "Could not preload gptel-agent" (plist-get run :error)))))))
+        (should (string-match-p "Could not preload gptel-agent" (plist-get run :error)))
+        (should (string-match-p "Missing companion dependency" (plist-get run :error)))))))
 
 (ert-deftest gptel-runner-jobs-bootstrap-captures-and-preserves-library-paths ()
-  (gptel-runner-jobs-test--isolated
+  (gptel-runner-jobs-test--bootstrap-isolated
    (let* ((default-directory (file-name-as-directory gptel-runner-job-directory))
           (extra (expand-file-name "extra-libs" default-directory))
           (editor (expand-file-name "editor-libs" default-directory))
@@ -1200,12 +1427,11 @@
        (should-not (plist-get job :load-path))))))
 
 (ert-deftest gptel-runner-jobs-bootstrap-loads-packages-before-every-init ()
-  (gptel-runner-jobs-test--isolated
+  (gptel-runner-jobs-test--bootstrap-isolated
    (let* ((libraries (expand-file-name "libraries" gptel-runner-job-directory))
           (dependencies (expand-file-name "dependencies" gptel-runner-job-directory))
           (gptel-runner-job-load-path (list libraries))
-          (gptel-runner-job-preload-features
-           (eval (car (get 'gptel-runner-job-preload-features 'standard-value)) t))
+          (gptel-runner-job-preload-features '(gptel gptel-agent))
           (load-path (cons dependencies load-path))
           (parent-features (mapcar #'featurep '(gptel gptel-agent)))
           invocations)
@@ -1227,7 +1453,7 @@
            (setq runner-test-bootstrap-update
                  (list gptel-agent-dirs (emacs-pid))))
          (provide 'gptel-agent)))
-     ;; A user's list (including nil) overrides automatic companion discovery.
+     ;; A user's list (including nil) controls the required features.
      (dolist (choice '(nil (gptel)))
        (let ((gptel-runner-job-preload-features choice))
          (should (equal (plist-get (gptel-runner-jobs-test--job) :preload-features)
@@ -1275,7 +1501,7 @@
      (should-not (boundp 'runner-test-bootstrap-update)))))
 
 (ert-deftest gptel-runner-jobs-bootstrap-legacy-invocation-keeps-init-loading ()
-  (gptel-runner-jobs-test--isolated
+  (gptel-runner-jobs-test--bootstrap-isolated
    (let* ((gptel-runner-job-preload-features '(gptel gptel-agent))
           (init (expand-file-name "legacy-init.el" gptel-runner-job-directory))
           job invocation)
@@ -1297,6 +1523,7 @@
      ;; Model a stored invocation predating bootstrap metadata.
      (let ((legacy-job (copy-sequence (plist-get invocation :job))))
        (cl-remf legacy-job :load-path)
+       (cl-remf legacy-job :package-roots)
        (cl-remf legacy-job :preload-features)
        (setq invocation (plist-put invocation :job legacy-job)))
      (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file invocation) invocation)
@@ -1306,8 +1533,34 @@
      (should (equal (alist-get 'report (gptel-runner-invocation-outputs invocation))
                     "legacy init controlled loading")))))
 
+(ert-deftest gptel-runner-jobs-bootstrap-recovers-legacy-package-path ()
+  (gptel-runner-jobs-test--bootstrap-isolated
+    (let* ((old (gptel-runner-jobs-test--install-package
+                 package-user-dir 'gptel "1.9" '(setq runner-test-version "1.9")))
+           (init (gptel-runner-jobs-test--package-probe))
+           ;; Older definitions stored both automatically chosen and explicitly
+           ;; selected companions as precisely this same preload list.
+           (legacy (list :format 'runner-job :version 1 :revision 1 :id "legacy"
+                         :name "Legacy" :workflow 'package-probe :init-file init
+                         :base-directory gptel-runner-job-directory
+                         :root gptel-runner-job-directory :emacs gptel-runner-job-emacs-program
+                         :load-path (list old) :preload-features '(gptel gptel-agent))))
+      (gptel-runner-jobs--write (gptel-runner-jobs--definition-file "legacy") legacy)
+      (delete-directory old t)
+      ;; This dependency was absent when the old definition was captured.
+      (gptel-runner-jobs-test--install-package package-user-dir 'runner-bootstrap-helper
+                                               "1.0" '(setq runner-test-version "1.10"))
+      (gptel-runner-jobs-test--install-package
+       package-user-dir 'gptel "1.10" '(require 'runner-bootstrap-helper)
+       :requires '((runner-bootstrap-helper "1.0")))
+      (let ((run (gptel-runner-jobs-test--finished (gptel-runner-job-run "legacy"))))
+        (should (eq (plist-get run :state) 'startup-error))
+        (should (string-match-p "Could not preload gptel-agent" (plist-get run :error))))
+      (gptel-runner-register-job "legacy" :preload-features '(gptel))
+      (gptel-runner-jobs-test--check-package "legacy" "1.10"))))
+
 (ert-deftest gptel-runner-jobs-bootstrap-missing-package-fails-before-init ()
-  (gptel-runner-jobs-test--isolated
+  (gptel-runner-jobs-test--bootstrap-isolated
    (let* ((gptel-runner-job-preload-features '(runner-test-missing-bootstrap-package))
           (init (expand-file-name "must-not-run.el" gptel-runner-job-directory))
           (marker (expand-file-name "init-ran" gptel-runner-job-directory))

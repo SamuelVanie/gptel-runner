@@ -73,6 +73,91 @@
       (ert-info ((plist-get result :output)) (should (eq 0 (plist-get result :exit))))
       (should (equal "--" (plist-get (car (gptel-runner-invocation-list)) :job-id))))))
 
+(ert-deftest gptel-runner-command-scheduled-run-finds-upgraded-runner ()
+  (gptel-runner-command-test--job
+    (let* ((root (expand-file-name "50% ELPA" gptel-runner-job-directory))
+           (old (expand-file-name "gptel-runner-1.9" root))
+           (new (expand-file-name "gptel-runner-1.10" root))
+           (sources (directory-files gptel-runner-jobs--package-directory t
+                                     "\\`gptel-runner.*\\.el\\'"))
+           (package-load-list '(all))
+           (default-directory (file-name-as-directory gptel-runner-job-directory))
+           (process-environment (copy-sequence process-environment)))
+      (setenv "HOME" gptel-runner-job-directory)
+      (gptel-runner-jobs--write
+       (expand-file-name ".emacs.d/init.el" gptel-runner-job-directory)
+       '(error "The worker loaded the personal init"))
+      (gptel-runner-jobs--write
+       (expand-file-name "gptel-runner-pkg.el" old)
+       '(define-package "gptel-runner" "1.9" "Old Runner" nil))
+      (dolist (file sources)
+        (copy-file file (expand-file-name (file-name-nondirectory file) old)))
+      (gptel-runner-jobs--write
+       init '(gptel-runner-defworkflow custom-scheduled ()
+               (gptel-runner-elisp-step
+                :id 'done :save-as 'value
+                :function (lambda (_run _node)
+                            (list (file-name-nondirectory
+                                   (directory-file-name gptel-runner-jobs--package-directory))
+                                  (cadr (assq 'gptel-runner package-load-list))
+                                  (file-equal-p
+                                   (file-name-directory (locate-library "gptel-runner-jobs-panel"))
+                                   gptel-runner-jobs--package-directory))))))
+      ;; Generate the scheduled action with only version 1.9 installed.
+      (let* ((gptel-runner-jobs--package-directory old)
+             (package-user-dir root)
+             (package-directory-list nil)
+             (gptel-runner-job-load-path nil)
+             (load-path (cons old (seq-filter
+                                   (lambda (path) (and path (file-in-directory-p path lisp-directory)))
+                                   load-path)))
+             (action (gptel-runner-job-scheduled-command
+                      (gptel-runner-register-job "custom" :load-path 'auto)))
+             (held (let ((package-load-list '((gptel-runner "1.9") (unrelated-package nil))))
+                     (gptel-runner-job-scheduled-command job))))
+        (should-not (seq-some (lambda (arg) (string-search "unrelated-package" arg)) held))
+        ;; A single literal percent must survive the Windows action builder.
+        (should (gptel-runner-windows-scheduler-arguments 'install job action))
+        (gptel-runner-jobs--write
+         (expand-file-name "gptel-runner-pkg.el" new)
+         '(define-package "gptel-runner" "1.10" "Updated Runner" nil))
+        (dolist (file sources)
+          (copy-file file (expand-file-name (file-name-nondirectory file) new)))
+        ;; Ignore a broken descriptor and a partially removed installation.
+        (gptel-runner-jobs--write
+         (expand-file-name "gptel-runner-2.0/gptel-runner-pkg.el" root) 'malformed)
+        (gptel-runner-jobs--write
+         (expand-file-name "gptel-runner-2.0/gptel-runner-jobs.el" root)
+         '(error "Selected a malformed installation"))
+        (gptel-runner-jobs--write
+         (expand-file-name "gptel-runner-3.0/gptel-runner-pkg.el" root)
+         '(define-package "gptel-runner" "3.0" "Partial Runner" nil))
+        (gptel-runner-jobs--write
+         (expand-file-name "gptel-runner-3.0/gptel-runner-jobs-panel.el" root)
+         '(error "Mixed Runner installations"))
+        (let ((result (apply #'gptel-runner-job-call-process held)))
+          (ert-info ((plist-get result :output))
+            (should (eq 0 (plist-get result :exit)))))
+        (let ((run (car (gptel-runner-invocation-list))))
+          (should (equal (alist-get 'value (gptel-runner-invocation-outputs run))
+                         '("gptel-runner-1.9" "1.9" t))))
+        (dolist (clean-old '(nil t))
+          (when clean-old
+            (delete-directory old t)
+            ;; The editor may still have the removed version loaded.
+            (should (equal (gptel-runner-job-scheduled-command job) action)))
+          (let ((result (apply #'gptel-runner-job-call-process action)))
+            (ert-info ((plist-get result :output))
+              (should (eq 0 (plist-get result :exit)))))
+          (let ((run (car (gptel-runner-invocation-list))))
+            (should (eq (plist-get run :state) 'succeeded))
+            (should (equal (alist-get 'value (gptel-runner-invocation-outputs run))
+                           '("gptel-runner-1.10" nil t)))))
+        (let ((missing (apply #'gptel-runner-job-call-process held)))
+          (should-not (zerop (plist-get missing :exit)))
+          (should (string-search "Cannot find a readable gptel-runner installation at version 1.9"
+                                 (plist-get missing :output))))))))
+
 (ert-deftest gptel-runner-command-validates-before-running-or-changing-a-job ()
   (gptel-runner-command-test--job
     (cl-letf (((symbol-function 'gptel-runner-job-call-process)

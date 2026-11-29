@@ -17,7 +17,7 @@
 (declare-function gptel-runner-invocation-outputs "gptel-runner-jobs")
 (declare-function gptel-runner-invocation-call "gptel-runner-jobs")
 (declare-function gptel-runner-invocation-commands "gptel-runner-jobs")
-(declare-function gptel-runner-invocation-list "gptel-runner-jobs")
+(declare-function gptel-runner-invocation-list "gptel-runner-jobs" (&optional cache))
 (declare-function gptel-runner-invocation-get "gptel-runner-jobs")
 (declare-function gptel-runner-job-list "gptel-runner-jobs")
 (declare-function gptel-runner-job-get "gptel-runner-jobs")
@@ -41,6 +41,9 @@
 (defvar-local gptel-runner-jobs-ui--chat-revision nil
   "Source call, file and publication time of this local chat copy.")
 
+(defvar-local gptel-runner-jobs-ui--history-cache nil
+  "Invocation manifests reused between refreshes of this dashboard.")
+
 (defun gptel-runner-jobs-ui--elapsed (record)
   "Format elapsed time from an invocation or call RECORD."
   (let ((start (plist-get record :started-at)))
@@ -51,8 +54,11 @@
 
 (defun gptel-runner-jobs-ui--visible-invocations ()
   "Return background history that has not been forgotten."
+  (when (and (derived-mode-p 'gptel-runner-dashboard-mode)
+             (null gptel-runner-jobs-ui--history-cache))
+    (setq gptel-runner-jobs-ui--history-cache (make-hash-table :test #'equal)))
   (cl-remove-if #'gptel-runner-invocation-forgotten-p
-                (gptel-runner-invocation-list)))
+                (gptel-runner-invocation-list gptel-runner-jobs-ui--history-cache)))
 
 (defun gptel-runner-jobs-ui--call-interactions (run call)
   "Return pending requests for CALL's exact epoch in RUN."
@@ -664,9 +670,8 @@ No timer is installed: cleanup is requested only when the jobs view refreshes."
                 (make-process
                  :name "gptel-runner-cleanup" :buffer buffer :noquery t
                  :connection-type 'pipe
-                 :command (append (list gptel-runner-job-emacs-program "-Q" "--batch"
-                                        "-L" gptel-runner-jobs--package-directory
-                                        "-l" "gptel-runner-jobs")
+                 :command (append (gptel-runner-jobs--batch-bootstrap
+                                   gptel-runner-job-emacs-program)
                                   (gptel-runner-jobs--native-settings-arguments)
                                   (list "--eval" (prin1-to-string form)))
                  :sentinel #'gptel-runner-jobs-ui--reap-sentinel))

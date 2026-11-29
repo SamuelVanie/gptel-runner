@@ -3132,6 +3132,12 @@
         (cl-letf (((symbol-function 'gptel-runner-dashboard-refresh)
                    (lambda () (cl-incf refreshes))))
           (funcall (nth 2 scheduled) (nth 3 scheduled))
+          (should (zerop refreshes))
+          (save-window-excursion
+            (set-window-buffer (selected-window) (current-buffer))
+            (funcall (nth 2 scheduled) (nth 3 scheduled))
+            (should (= refreshes 1)))
+          (funcall (nth 2 scheduled) (nth 3 scheduled))
           (should (= refreshes 1)))
         (fundamental-mode)
         (should (eq cancelled timer))

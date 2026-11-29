@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'package)
 (require 'subr-x)
 (require 'gptel-runner-core)
 (require 'gptel-runner-flow)
@@ -47,23 +48,22 @@
   :type 'file)
 
 (defcustom gptel-runner-job-preload-features 'auto
-  "Packages loaded in new job workers before their initialization file.
-With `auto', saving a new job selects gptel and includes gptel-agent when
-its library is on the worker's search path.  A list selects the required
-features explicitly, including nil for standalone jobs.  The job captures
-the selected list as :preload-features.  An explicit job value overrides it.
-When gptel-agent is included, its definitions are refreshed before the
-initialization file, so that file has final authority over presets."
-  :type '(choice (const :tag "Detect gptel-agent when saving a job" auto)
+  "Features loaded in new job workers before the job initialization file.
+With `auto', preload only gptel.  Specify (gptel gptel-agent) for jobs
+that need the companion package and its preset discovery, or nil for
+standalone jobs.  An explicit job :preload-features overrides this
+default.  Workers refresh explicitly preloaded gptel-agent definitions
+before loading the init file, so it can override presets."
+  :type '(choice (const :tag "Preload gptel" auto)
                  (repeat symbol)))
 
 (defcustom gptel-runner-job-load-path nil
-  "Extra Lisp library directories captured when saving a new job.
-These precede the editor's current `load-path'.  The resulting absolute
-paths are saved as :load-path, excluding Emacs's bundled Lisp directories.
-Set this once for packages in local checkouts that are not on `load-path'.
-An explicit job :load-path overrides automatic capture.  Re-saving a job
-preserves its saved paths unless a replacement :load-path is supplied."
+  "Extra Lisp library directories to search first in new job workers.
+Automatic capture saves these paths and the editor's non-package Lisp
+directories.  Workers discover installed package versions afresh from
+the saved package.el roots.  An explicit job :load-path list overrides
+both mechanisms, including nil for the batch Emacs's initial path.
+Use the symbol `auto' for :load-path to recapture paths in the editor."
   :type '(repeat directory))
 
 (defcustom gptel-runner-job-launch-function #'gptel-runner-job-launch-native-worker
@@ -265,24 +265,81 @@ workers do not search a different workspace for packages."
                       (member absolute result))
             (push absolute result)))))))
 
-(defun gptel-runner-jobs--default-preloads (paths)
-  "Return new job preloads for the external library PATHS saved for a worker."
-  (cond ((not (eq gptel-runner-job-preload-features 'auto))
-         (copy-tree gptel-runner-job-preload-features))
-        ((locate-library "gptel-agent" nil
-                         (append paths (list gptel-runner-jobs--package-directory)))
-         (list 'gptel 'gptel-agent))
-        (t (list 'gptel))))
+(defun gptel-runner-jobs--package-roots ()
+  "Return the local package.el roots configured in the saving Emacs."
+  (gptel-runner-jobs--library-paths (cons package-user-dir package-directory-list)))
+
+(defun gptel-runner-jobs--package-path (path roots)
+  "Describe PATH as (PATH NAME SUBDIRECTORY) if it belongs to a package.
+ROOTS includes both configured package roots and their true names."
+  (let* ((directory path)
+         (root (seq-find (lambda (candidate) (string-prefix-p candidate path))
+                         roots)))
+    (unless root
+      (setq directory (file-truename path)
+            root (seq-find (lambda (candidate) (string-prefix-p candidate directory))
+                           roots)))
+    (when-let* ((root)
+                (relative (substring directory (length root)))
+                (slash (string-search "/" relative)))
+      (let* ((leaf (substring relative 0 slash))
+             (subdir (substring relative (1+ slash)))
+             (package-dir (expand-file-name leaf root))
+             (descriptor (package--description-file package-dir))
+             (name (string-remove-suffix "-pkg.el" descriptor)))
+        ;; The editor may still have paths from a version already cleaned up.
+        (when (or (file-exists-p (expand-file-name descriptor package-dir))
+                  (and (not (equal leaf name)) (not (file-exists-p package-dir))))
+          (list path (intern name) subdir))))))
+
+(defun gptel-runner-jobs--save-library-paths (job old base)
+  "Set JOB's worker search paths, preserving settings from OLD.
+Resolve explicitly supplied relative paths against BASE."
+  (let ((entry (plist-member job :load-path)))
+    (cond
+     ((and (null entry) (plist-member old :load-path))
+      (dolist (key '(:load-path :package-roots :package-paths :package-load-list))
+        (when (plist-member old key)
+          (setq job (plist-put job key (plist-get old key))))))
+     ((or (null entry) (eq (cadr entry) 'auto))
+      (let* ((roots (gptel-runner-jobs--package-roots))
+             (aliases (cl-sort (append roots (mapcar #'file-truename roots))
+                               #'> :key #'length))
+             (extras (gptel-runner-jobs--library-paths gptel-runner-job-load-path))
+             (paths (gptel-runner-jobs--library-paths load-path))
+             (packages (cl-loop for path in paths
+                                unless (member path extras)
+                                when (gptel-runner-jobs--package-path path aliases)
+                                collect it)))
+        (setq job (plist-put job :package-roots roots)
+              job (plist-put job :package-paths packages)
+              job (plist-put job :package-load-list (copy-tree package-load-list))
+              job (plist-put job :load-path (append extras paths)))))
+     ;; A round-tripped record carries its original discovery settings.
+     ;; Legacy lists have no provenance; keep that distinction on updates.
+     ((and (eq (plist-get job :format) 'runner-job)
+           (equal (cadr entry) (plist-get old :load-path))))
+     (t (setq job (plist-put job :package-roots nil))))
+    (unless (plist-get job :package-roots)
+      (cl-remf job :package-paths)
+      (cl-remf job :package-load-list))
+    (plist-put job :load-path
+               (gptel-runner-jobs--library-paths (plist-get job :load-path) base))))
+
+(defun gptel-runner-jobs--preload-list (value)
+  "Resolve a saved or configured preload VALUE, preserving explicit lists."
+  (if (eq value 'auto) '(gptel) value))
 
 (defun gptel-runner-job-save (job)
   "Validate and save JOB, a plist, and return its saved definition.
 Required keys are :name, :workflow, and :init-file.  Optional keys are
 :id, :arguments (runner start arguments), :schedule, :environment,
 :emacs, :base-directory, :enabled, :load-path, and :preload-features.
-New jobs capture external library paths and default preload features;
-updates preserve them unless explicitly replaced.  Saving captures the
-base directory; the worker resolves the workflow's workspace default after
-loading the initialization file."
+New jobs capture external library paths, package.el roots, and default
+preload features.  Updates preserve them unless explicitly replaced.
+Use the symbol `auto' for :load-path to recapture current settings.
+Saving captures the base directory.  The worker resolves the workflow's
+workspace default after loading the initialization file."
   (setq job (copy-tree job))
   (gptel-runner-jobs--mkdir (gptel-runner-jobs--root))
   (unless (and (stringp (plist-get job :name))
@@ -307,13 +364,10 @@ loading the initialization file."
          ;; Explicit bootstrap fields take precedence over saved ones,
          ;; including when their value is nil.
          (bootstrap (append job old))
-         (paths (if-let* ((entry (plist-member bootstrap :load-path)))
-                    (gptel-runner-jobs--library-paths (cadr entry) base)
-                  (gptel-runner-jobs--library-paths
-                   (append gptel-runner-job-load-path load-path))))
-         (preloads (if-let* ((entry (plist-member bootstrap :preload-features)))
-                       (copy-tree (cadr entry))
-                     (gptel-runner-jobs--default-preloads paths))))
+         (preloads (gptel-runner-jobs--preload-list
+                    (if-let* ((entry (plist-member bootstrap :preload-features)))
+                        (cadr entry)
+                      gptel-runner-job-preload-features))))
     (unless (and (stringp init) (file-readable-p init)
                  (not (file-directory-p init)))
       (error "Job initialization file is not readable: %S" init))
@@ -323,7 +377,7 @@ loading the initialization file."
                  (cl-every (lambda (feature)
                              (and feature (symbolp feature) (not (keywordp feature))))
                            preloads))
-      (error "Job :preload-features must be a list of feature symbols"))
+      (error "Job :preload-features must be auto or a list of feature symbols"))
     (cl-loop for (key _value) on arguments by #'cddr
              unless (memq key '(:goal :workspace :inputs :max-requests :max-calls
 				      :max-concurrency :max-duration :allow-writes
@@ -347,9 +401,9 @@ loading the initialization file."
         (unless (file-directory-p workspace)
           (error "Job workspace is not a directory: %s" workspace))
         (setq arguments (plist-put arguments :workspace workspace))))
-    (setq job (plist-put job :arguments arguments)
-          job (plist-put job :load-path paths)
-          job (plist-put job :preload-features preloads)
+    (setq job (gptel-runner-jobs--save-library-paths job old base)
+          job (plist-put job :arguments arguments)
+          job (plist-put job :preload-features (copy-sequence preloads))
           job (plist-put job :base-directory base)
           job (plist-put job :id id)
           job (plist-put job :launchd-id launchd-id)
@@ -407,6 +461,9 @@ to launch it or `gptel-runner-job-schedule' to install its schedule."
                    do (when (memq key seen) (error "Duplicate job property: %S" key))
                    do (push key seen)
                    do (setq job (plist-put job key value))))
+        ;; Even the same path list supplied explicitly replaces discovery.
+        (when (plist-member properties :load-path)
+          (setq job (plist-put job :package-roots nil)))
         (gptel-runner-job-save job))
    t))
 
@@ -509,19 +566,69 @@ PROGRAM can be an absolute filename or a command found via variable `exec-path'.
       (list "--eval" (string-trim-right
                       (gptel-runner-jobs--data-string (cons 'setq settings)))))))
 
+(defun gptel-runner-jobs--runner-library-arguments ()
+  "Return batch arguments for finding Runner when the command executes."
+  (let* ((directory (directory-file-name
+                     (expand-file-name gptel-runner-jobs--package-directory)))
+         (name (file-name-nondirectory directory))
+         (root (file-name-directory directory))
+         (requested (cadr (assq 'gptel-runner package-load-list)))
+         (pattern "\\`gptel-runner\\(?:-[0-9].*\\)?\\'"))
+    (if (and (string-match-p pattern name)
+             (or (seq-some (lambda (candidate) (file-equal-p root candidate))
+                           (gptel-runner-jobs--package-roots))
+                 ;; A fresh scheduler trigger may itself be running out
+                 ;; of a versioned installation in a custom package root.
+                 (and (not (equal name "gptel-runner"))
+                      (file-exists-p (expand-file-name "gptel-runner-pkg.el" directory)))))
+        ;; An installed schedule must survive removal of the version that
+        ;; created it.  Read only Runner's descriptors; package.el sorts
+        ;; them newest first without loading any package's autoloads.
+        (list "--eval"
+              (string-trim-right
+               (gptel-runner-jobs--data-string
+                `(progn
+                   (require 'package)
+                   ;; A trigger builds the detached worker's command in
+                   ;; this fresh process; carry the same Runner hold.
+                   ,@(when (stringp requested)
+                       `((push '(gptel-runner ,requested) package-load-list)))
+                   (let ((root ,root) package-alist)
+                     (dolist (dir (directory-files root t ,pattern))
+                       (when (locate-library "gptel-runner-jobs" nil (list dir))
+                         ;; An upgrade or cleanup can leave a partial
+                         ;; install beside the current usable version.
+                         (ignore-errors (package-load-descriptor dir))))
+                     (let ((runner (seq-find
+                                    (lambda (desc)
+                                      (not (package-disabled-p
+                                            'gptel-runner (package-desc-version desc))))
+                                    (cdr (assq 'gptel-runner package-alist)))))
+                       (unless runner
+                         (signal 'file-missing
+                                 (list ,(concat "Cannot find a readable gptel-runner installation"
+                                                (when (stringp requested)
+                                                  (concat " at version " requested)))
+                                       root)))
+                       (push (package-desc-dir runner) load-path)))))))
+      (list "-L" directory))))
+
+(defun gptel-runner-jobs--batch-bootstrap (emacs)
+  "Return the command to load Runner with the executable EMACS."
+  (unless (and (stringp emacs) (file-name-absolute-p emacs)
+               (file-executable-p emacs))
+    (error "Job must specify an executable absolute :emacs path"))
+  (append (list emacs "-Q" "--batch" "--eval" "(setq load-prefer-newer t)")
+          (gptel-runner-jobs--runner-library-arguments)
+          '("-l" "gptel-runner-jobs")))
+
 (defun gptel-runner-jobs--batch-arguments (job &rest operation)
   "Build Emacs arguments for JOB and batch OPERATION."
-  (let ((emacs (plist-get job :emacs)))
-    (unless (and (stringp emacs) (file-name-absolute-p emacs)
-                 (file-executable-p emacs))
-      (error "Job must specify an executable absolute :emacs path"))
-    (vconcat
-     (list emacs "-Q" "--batch" "-L" gptel-runner-jobs--package-directory
-           "-l" "gptel-runner-jobs")
-     (when (equal (car operation) "trigger")
-       (gptel-runner-jobs--native-settings-arguments))
-     '("-f" "gptel-runner-jobs-batch-main" "--")
-     operation)))
+  (vconcat (gptel-runner-jobs--batch-bootstrap (plist-get job :emacs))
+           (when (equal (car operation) "trigger")
+             (gptel-runner-jobs--native-settings-arguments))
+           '("-f" "gptel-runner-jobs-batch-main" "--")
+           operation))
 
 (defun gptel-runner-job-scheduled-command (job)
   "Return executable and argument strings for running JOB on a scheduler tick.
@@ -622,17 +729,38 @@ history, and running workers."
    (expand-file-name (concat "runs/" (gptel-runner-jobs--valid-id id) "/manifest.el")
                      (gptel-runner-jobs--root)) 'runner-invocation))
 
-(defun gptel-runner-invocation-list ()
+(defun gptel-runner-jobs--history-record (file attributes cache)
+  "Read invocation FILE, reusing a record in CACHE matching ATTRIBUTES."
+  (if (null cache)
+      (gptel-runner-jobs--record file 'runner-invocation)
+    ;; Workers publish by rename.  Also notice an in-place edit or repair.
+    (let* ((stamp (list (file-attribute-inode-number attributes)
+                        (file-attribute-modification-time attributes)
+                        (file-attribute-status-change-time attributes)
+                        (file-attribute-size attributes)))
+           (cached (gethash file cache)))
+      (if (equal stamp (car cached))
+          (cdr cached)
+        (let ((record (gptel-runner-jobs--record file 'runner-invocation)))
+          (puthash file (cons stamp record) cache)
+          record)))))
+
+(defun gptel-runner-invocation-list (&optional cache)
   "Return saved invocation manifests, newest first.
-An interrupted or corrupt manifest does not hide other invocations."
-  (let ((directory (expand-file-name "runs" (gptel-runner-jobs--root))) records)
+An interrupted or corrupt manifest does not hide other invocations.
+With CACHE, an equal hash table owned by the caller, reuse unchanged
+manifests and treat returned records as read-only.  Worker liveness is
+checked on every call."
+  (let ((directory (expand-file-name "runs" (gptel-runner-jobs--root)))
+        (seen (and cache (make-hash-table :test #'equal)))
+        records)
     (when (file-directory-p directory)
       (dolist (entry (directory-files directory t "\\`[^.]"))
-        (when (file-exists-p (expand-file-name "manifest.el" entry))
+        (when-let* ((file (expand-file-name "manifest.el" entry))
+                    (attributes (file-attributes file)))
           (condition-case err
-              (let ((record (gptel-runner-jobs--record
-                             (expand-file-name "manifest.el" entry)
-                             'runner-invocation)))
+              (let ((record (gptel-runner-jobs--history-record file attributes cache)))
+                (when seen (puthash file t seen))
                 (when (or (and (memq (plist-get record :phase) '(open closing))
                                (not (gptel-runner-invocation-live-p record)))
                           (and (eq (plist-get record :phase) 'starting)
@@ -640,10 +768,12 @@ An interrupted or corrupt manifest does not hide other invocations."
                                     (plist-get record :worker)) 'dead)))
                   ;; This is an inspection projection only; do not rewrite a
                   ;; possibly live worker's files from the dashboard.
-                  (setq record (plist-put record :state 'interrupted)))
+                  (setq record (plist-put (copy-sequence record) :state 'interrupted)))
                 (push record records))
             (error (message "Cannot read job history %s: %s"
                             entry (error-message-string err)))))))
+    (when cache
+      (maphash (lambda (file _) (unless (gethash file seen) (remhash file cache))) cache))
     (sort records (lambda (a b) (> (plist-get a :created-at)
                                    (plist-get b :created-at))))))
 
@@ -1741,6 +1871,120 @@ still be publishing a queued receipt's command."
       (sleep-for 0.02))
     (unless adopted (error "Worker ownership is busy; launch cannot proceed"))))
 
+(defun gptel-runner-jobs--read-descriptors (directories)
+  "Return a `package-alist' for DIRECTORIES, skipping unreadable descriptors."
+  (let (package-alist)
+    (dolist (directory directories)
+      (when (file-directory-p directory)
+        (condition-case err
+            (package-load-descriptor directory)
+          (error (message "Skipping package descriptor in %s: %s"
+                          directory (error-message-string err))))))
+    package-alist))
+
+(defun gptel-runner-jobs--activate-preload-paths (features paths)
+  "Complete PATHS for FEATURES using their selected package descriptors.
+package-vc can install a package whose root autoload file supplies the only
+record of its real Lisp directory.  Activate such a package on demand."
+  (let ((load-path paths)
+        (package-activated-list (copy-sequence package-activated-list))
+        visited)
+    (cl-labels
+        ((visit (name)
+           (when-let* (((not (or (featurep name) (memq name visited))))
+                       (desc (package--get-activatable-pkg name)))
+             (push name visited)
+             (let ((library (locate-library (symbol-name name)))
+                   (checkout (alist-get :vc-dir (package-desc-extras desc))))
+               ;; Only walk dependencies of the library the worker will load.
+               (when (or (null library) (file-in-directory-p library (package-desc-dir desc))
+                         (and checkout (file-in-directory-p library checkout)))
+                 (dolist (dependency (package-desc-reqs desc))
+                   (visit (car dependency)))
+                 (unless library
+                   (let ((previous load-path))
+                     (package-activate-1 desc)
+                     (setq load-path (append previous (seq-difference load-path previous))))))))))
+      (mapc #'visit features))
+    load-path))
+
+(defun gptel-runner-jobs--installed-library-paths (job)
+  "Resolve JOB's captured path using currently installed package versions."
+  (let* ((roots (plist-get job :package-roots))
+         (directories (cl-loop for root in roots when (file-directory-p root)
+                               append (directory-files root t "\\`[^.]")))
+         (package-alist (gptel-runner-jobs--read-descriptors directories))
+         (package-load-list (if (plist-member job :package-load-list)
+                                (plist-get job :package-load-list)
+                              package-load-list))
+         (installed
+          (cl-loop for (name) in package-alist
+                   ;; The batch command has already selected Runner.  Load
+                   ;; its remaining modules from the same installation.
+                   for dir = (if (eq name 'gptel-runner)
+                                 gptel-runner-jobs--package-directory
+                               (when-let* ((desc (package--get-activatable-pkg name)))
+                                 (package-desc-dir desc)))
+                   when dir collect (cons name dir)))
+         (packages (plist-get job :package-paths))
+         (paths
+          (cl-loop for path in (plist-get job :load-path)
+                   for spec = (assoc path packages)
+                   if (null spec) collect path
+                   else when (alist-get (nth 1 spec) installed)
+                   collect (file-name-as-directory (expand-file-name (nth 2 spec) it))))
+         ;; Packages installed after registration can supply new dependencies.
+         (current (mapcar (lambda (entry) (file-name-as-directory (cdr entry))) installed)))
+    (gptel-runner-jobs--activate-preload-paths
+     (gptel-runner-jobs--preload-list (plist-get job :preload-features))
+     (append (delete-dups (append paths current)) load-path))))
+
+(defun gptel-runner-jobs--legacy-replacements (path cache)
+  "Recover a missing legacy PATH from sibling package descriptors.
+CACHE shares descriptor reads between paths.  Include the replacement's
+declared dependencies from the same root, preserving the original Lisp
+subdirectory when the package had one."
+  (when-let* ((root (locate-dominating-file path #'file-directory-p))
+              (relative (file-relative-name (file-name-as-directory path) root))
+              ((string-match "\\`\\([^/]+\\)-[0-9][[:alnum:].]*/\\(.*\\)\\'" relative)))
+    (let* ((name (match-string 1 relative))
+           (subdir (match-string 2 relative))
+           (packages (or (gethash root cache)
+                         (puthash root (gptel-runner-jobs--read-descriptors
+                                        (directory-files root t "\\`[^.]" t))
+                                  cache)))
+           (replacement (cadr (assq (intern-soft name) packages))))
+      (when replacement
+        (let ((pending (list replacement)) seen paths)
+          (while pending
+            (let ((desc (pop pending)))
+              (unless (memq desc seen)
+                (push desc seen)
+                (push (package-desc-dir desc) paths)
+                (dolist (requirement (package-desc-reqs desc))
+                  (when-let* ((dep (cadr (assq (car requirement) packages))))
+                    (push dep pending))))))
+          (cons (expand-file-name subdir (package-desc-dir replacement))
+                (nreverse paths)))))))
+
+(defun gptel-runner-jobs--worker-library-paths (job)
+  "Return the worker search paths for JOB at the time of execution."
+  (let ((paths (plist-get job :load-path)))
+    (cond
+     ((plist-get job :package-roots) (gptel-runner-jobs--installed-library-paths job))
+     ((plist-member job :package-roots) (append paths load-path))
+     (t
+      ;; Old records did not distinguish captured paths from explicit pins.
+      ;; Prefer all surviving paths before trying installed replacements.
+      (let ((cache (make-hash-table :test #'equal)) existing replacements)
+        (dolist (path paths)
+          (if (file-directory-p path)
+              (push path existing)
+            (push (gptel-runner-jobs--legacy-replacements path cache) replacements)))
+        (append (delete-dups (append (nreverse existing)
+                                     (apply #'append (nreverse replacements))))
+                load-path))))))
+
 (defun gptel-runner-jobs--preload (features)
   "Load worker FEATURES, reporting failures with bootstrap context."
   (dolist (feature features)
@@ -1748,9 +1992,13 @@ still be publishing a queued receipt's command."
         (require feature)
       (error
        (error (concat "Could not preload %S in the job worker: %s. "
-                      "Check its dependencies and replace the job's saved "
-                      ":load-path if necessary")
-              feature (error-message-string err))))))
+                      "Check the job's :preload-features and :load-path")
+              feature (error-message-string err)))))
+  (when (memq 'gptel-agent features)
+    (condition-case err
+        (gptel-agent-update)
+      (error (error "Could not refresh gptel-agent in the job worker: %s"
+                    (error-message-string err))))))
 
 (defun gptel-runner-jobs--worker-failed (err lock token may-flush)
   "Close this worker after ERR if it still owns the persisted generation.
@@ -1789,7 +2037,7 @@ initialization or persistence error.  This function does not call `kill-emacs'."
          (job (plist-get gptel-runner-jobs--invocation :job))
          ;; Older invocations embed jobs without bootstrap fields.  Preserve
          ;; their init-controlled loading, including when restoring a run.
-         (preloads (plist-get job :preload-features))
+         (preloads (gptel-runner-jobs--preload-list (plist-get job :preload-features)))
          (old-owner (plist-get gptel-runner-jobs--invocation :worker))
          (token (plist-get old-owner :token))
          (lock (gptel-runner-jobs--job-lock (plist-get job :id)))
@@ -1811,7 +2059,7 @@ initialization or persistence error.  This function does not call `kill-emacs'."
                                 (plist-get job :base-directory)))
          (process-environment (copy-sequence process-environment))
          (exec-path (copy-sequence exec-path))
-         (load-path (append (plist-get job :load-path) load-path))
+         (load-path load-path)
          ;; Local package checkouts may have stale bytecode after an update.
          ;; Bootstrap the current source rather than silently using old tools.
          (load-prefer-newer t)
@@ -1853,9 +2101,8 @@ initialization or persistence error.  This function does not call `kill-emacs'."
               (dolist (entry (plist-get job :environment)) (setenv (car entry) (cdr entry)))
               (when (assoc "PATH" (plist-get job :environment))
                 (setq exec-path (append (parse-colon-path (getenv "PATH")) (list exec-directory))))
+              (setq load-path (gptel-runner-jobs--worker-library-paths job))
               (gptel-runner-jobs--preload preloads)
-              (when (memq 'gptel-agent preloads)
-                (gptel-agent-update))
               ;; `load' expands dollar expressions even in absolute filenames.
               (load (string-replace "$" "$$" (plist-get job :init-file)) nil t)
               (setq gptel-runner-jobs--run

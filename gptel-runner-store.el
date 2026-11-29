@@ -19,9 +19,14 @@
 
 (autoload 'gptel-runner-gptel-chat-text "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-chat-from-text "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-chat-from-record "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-save-chat "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-open-chat "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-protected-request "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-supervised-tool-p "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel--resolve-chat-tool "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-require-policy "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-release-chat-ownership "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-submitted-end "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-rendered-end "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-restore-submitted-end "gptel-runner-gptel")
@@ -30,9 +35,10 @@
 (declare-function gptel-agent-session-buffer-record "gptel-agent-session")
 (declare-function gptel-agent-session-buffer-from-record "gptel-agent-session")
 (declare-function gptel-agent-session-write-record "gptel-agent-session")
-(declare-function gptel-agent-session-import-buffer "gptel-agent-session")
 
 (defvar gptel-mode)
+(defvar gptel-tools)
+(defvar gptel-use-tools)
 (defvar gptel-agent-instructions-context-paths)
 
 (defgroup gptel-runner-store nil
@@ -112,12 +118,13 @@ terminal run transitions bypass it, but their writes are still asynchronous."
             (memq #'gptel-runner-store--indirect-chat-changed after-change-functions))
     ;; Never cancel requests or move shared markers: they still belong to
     ;; the source buffer.  Permanent locals also need explicit detachment.
+    (gptel-runner-gptel-release-chat-ownership)
     (dolist (variable '(gptel-runner--call
                         gptel-runner-store--child-run gptel-runner-store--child-id
                         gptel-runner-gptel--submitted-end
                         gptel-runner-gptel--rendered-end
                         gptel-runner-gptel--manual-requests
-                        gptel--fsm-last gptel-agent-session-managed-externally
+                        gptel--fsm-last
                         gptel-agent--child-chat-p))
       (when (local-variable-p variable)
         (set variable nil)))
@@ -161,34 +168,89 @@ terminal run transitions bypass it, but their writes are still asynchronous."
   "Whether agent sessions support records under independent host ownership."
   (and (featurep 'gptel-agent-session)
        (default-boundp 'gptel-agent-session-managed-externally)
-       (fboundp 'gptel-agent-session-buffer-record)))
+       (cl-every #'fboundp '(gptel-agent-session-buffer-record
+                             gptel-agent-session-buffer-from-record
+                             gptel-agent-session-write-record))))
 
 (defun gptel-runner-store--require-agent-sessions ()
-  "Load the reader needed for an archived gptel-agent chat."
+  "Load the session support needed by an agent-specific chat."
   (unless (and (require 'gptel-agent nil t)
                (gptel-runner-store--agent-sessions-p))
-    (user-error "Install gptel-agent with externally managed session support to open this chat")))
+    (user-error "This chat requires gptel-agent with externally managed session support")))
+
+(defconst gptel-runner-store--agent-settings
+  '(gptel-agent--current-agent gptel-agent--enabled-agents
+    gptel-agent--enabled-skills gptel-agent--todos)
+  "Settings whose non-nil values belong to an agent session.")
+
+(defun gptel-runner-store--agent-record-p (record)
+  "Whether legacy RECORD has state that requires the agent reader."
+  (let ((settings (plist-get record :settings)))
+    (or (plist-get record :family-id)
+        (plist-get record :draft)
+        (alist-get 'gptel-agent-tool-policy settings)
+        (alist-get 'gptel-agent-policy--inherited settings)
+        (cl-some (lambda (key) (alist-get key settings)) gptel-runner-store--agent-settings)
+        (and (alist-get 'gptel-use-tools settings t)
+             (cl-some #'gptel-runner-gptel-supervised-tool-p (plist-get record :tools))))))
 
 (defun gptel-runner-store--archive (buffer)
-  "Capture BUFFER in its native chat format."
-  (if (gptel-runner-store--agent-sessions-p)
-      (with-current-buffer buffer
-        ;; A major-mode change disables gptel-mode, but an owned node or
-        ;; discussion remains a chat.  Capture without enabling UI hooks.
-        (let ((gptel-mode (or (bound-and-true-p gptel-mode)
-                              (and (gptel-runner-store--chat-owner) t)
-                              (eq (plist-get (gptel-runner-store--child-owner) :kind)
-                                  'discussion))))
-          (cons 'gptel-agent
-                (if-let* ((fsm (gptel-runner-gptel-protected-request buffer)))
-                    (gptel-agent-session-buffer-record buffer fsm)
-                  (gptel-agent-session-buffer-record buffer)))))
-    (cons 'gptel (gptel-runner-gptel-chat-text buffer))))
+  "Capture BUFFER with gptel alone unless it needs agent session state."
+  (with-current-buffer buffer
+    (let* ((fsm (gptel-runner-gptel-protected-request buffer))
+           (policy (or fsm (bound-and-true-p gptel-agent-tool-policy)
+                       (bound-and-true-p gptel-agent-policy--inherited)))
+           (agent-setting (cl-some (lambda (key) (and (boundp key) (symbol-value key) key))
+                                   gptel-runner-store--agent-settings))
+           (discussion (eq (plist-get (gptel-runner-store--child-owner) :kind) 'discussion)))
+      (when policy (gptel-runner-gptel-require-policy))
+      (cond
+       ((and (or discussion policy agent-setting (bound-and-true-p gptel-agent--family-id)
+                 (bound-and-true-p gptel-agent-discussion--draft-start)
+                 (and (bound-and-true-p gptel-use-tools)
+                      (cl-some #'gptel-runner-gptel-supervised-tool-p
+                               (bound-and-true-p gptel-tools))))
+             (gptel-runner-store--agent-sessions-p))
+        ;; A major-mode change can disable gptel-mode on an owned chat.
+        (let ((gptel-mode (or (bound-and-true-p gptel-mode) discussion
+                              (and (gptel-runner-store--chat-owner) t))))
+          (cons 'gptel-agent (if fsm (gptel-agent-session-buffer-record buffer fsm)
+                               (gptel-agent-session-buffer-record buffer)))))
+       (agent-setting (user-error "Saving %s requires gptel-agent session support" agent-setting))
+       ;; Older hosts can still archive a supervised transcript or policy
+       ;; ceiling using the native representation.
+       (t (cons 'gptel (gptel-runner-gptel-chat-text buffer)))))))
 
-(defun gptel-runner-store--import-agent-chat (function data)
-  "Use FUNCTION to open standalone agent DATA under runner ownership."
-  (gptel-runner-store--require-agent-sessions)
-  (funcall function data t))
+(defun gptel-runner-store--open-agent-record (record &optional external call discussion)
+  "Open RECORD under EXTERNAL ownership for CALL or a delegated DISCUSSION."
+  (let* ((data (and call (gptel-runner-call-driver-data call)))
+         (preset (and call (gptel-runner-agent-preset (gptel-runner-call-agent call))))
+         (submitted (plist-get data :submitted-end))
+         (rendered (plist-get data :rendered-end))
+         (settings (plist-get record :settings)))
+    (if (or discussion (gptel-runner-store--agent-record-p record))
+        (progn
+          (gptel-runner-store--require-agent-sessions)
+          (when (or (alist-get 'gptel-agent-tool-policy settings)
+                    (alist-get 'gptel-agent-policy--inherited settings))
+            (gptel-runner-gptel-require-policy))
+          ;; The agent reader normally warns and drops a missing tool.
+          ;; A missing delegation tool changes workflow behavior.
+          (when (alist-get 'gptel-use-tools settings t)
+            (setq record
+                  (plist-put (copy-sequence record) :tools
+                             (cl-loop for ref in (plist-get record :tools)
+                                      if (gptel-runner-gptel-supervised-tool-p ref)
+                                      collect (progn
+                                                (gptel-runner-gptel--resolve-chat-tool ref t)
+                                                (if (stringp ref) (list "gptel-agent" ref) ref))
+                                      else collect ref))))
+          (let ((buffer (gptel-agent-session-buffer-from-record record external)))
+            (when call
+              (gptel-runner-gptel-restore-preset-directive buffer preset settings)
+              (gptel-runner-gptel-restore-submitted-end buffer submitted rendered))
+            buffer))
+      (gptel-runner-gptel-chat-from-record record external submitted rendered preset))))
 
 (defun gptel-runner-store--text-buffer (text name)
   "Open a read-only worker transcript containing TEXT in a new buffer NAME."
@@ -199,23 +261,53 @@ terminal run transitions bypass it, but their writes are still asynchronous."
     (set-buffer-modified-p nil)
     (current-buffer)))
 
+(defun gptel-runner-store--read-agent-export (file)
+  "Read the header and standalone v1 agent record in local FILE as data."
+  (when (file-remote-p file) (user-error "Session storage must be local"))
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-emacs) (read-circle nil))
+      (insert-file-contents file)
+      (goto-char (point-min))
+      (let ((header (read (current-buffer)))
+            (record (read (current-buffer))))
+        (unless (and (equal (plist-get header :version) 1)
+                     (equal (plist-get record :version) 1)
+                     (equal (plist-get header :id) (plist-get record :id))
+                     (stringp (plist-get record :name)))
+          (user-error "Invalid or unsupported agent chat export %s" file))
+        record))))
+
+(defun gptel-runner-store--export-agent-record (record file)
+  "Write detached agent RECORD to FILE, retaining its registered tool names."
+  (if (gptel-runner-store--agent-record-p record)
+      (progn
+        (gptel-runner-store--require-agent-sessions)
+        (gptel-agent-session-write-record record file))
+    ;; Re-publishing a closed ordinary v1 archive needs no agent package.
+    ;; Keep the original record even if a saved backend or tool is unavailable.
+    (when (file-remote-p file) (user-error "Session storage must be local"))
+    (let ((header (list :version 1 :id nil :parent nil
+                        :name (truncate-string-to-width (plist-get record :name) 160)
+                        :updated (plist-get record :updated)))
+          (print-length nil) (print-level nil) (print-circle nil)
+          (print-escape-newlines t) (print-escape-control-characters t))
+      (gptel-runner-gptel-save-chat
+       (concat (prin1-to-string header) "\n" (prin1-to-string record) "\n") file)))
+  'gptel-agent)
+
 (defun gptel-runner-store-export-chat (chat file)
   "Save live or archived CHAT to FILE and return its native format."
   (pcase chat
     (`(transcript . ,text) (gptel-runner-gptel-save-chat text file) 'transcript)
-    (`(gptel-agent . ,record)
-     (gptel-runner-store--require-agent-sessions)
-     (gptel-agent-session-write-record record file)
-     'gptel-agent)
+    (`(gptel-agent . ,record) (gptel-runner-store--export-agent-record record file))
     (`(gptel . ,text) (gptel-runner-gptel-save-chat text file) 'gptel)
     (_ (gptel-runner-store-export-chat (gptel-runner-store--archive chat) file))))
 
 (defun gptel-runner-store-open-chat (file format)
   "Open FILE in FORMAT as a fresh, independently editable chat."
   (pcase format
-    ('gptel-agent
-     (gptel-runner-store--require-agent-sessions)
-     (gptel-agent-session-import-buffer file))
+    ('gptel-agent (gptel-runner-store--open-agent-record
+                   (gptel-runner-store--read-agent-export file)))
     ('transcript (with-temp-buffer
                    (insert-file-contents file)
                    (gptel-runner-store--text-buffer
@@ -313,14 +405,7 @@ and for nodes that execute without a gptel conversation."
         (unless call (error "No call owns chat for node %S" id))
         (pcase (car chat)
           ('gptel-agent
-           (setq buffer (gptel-runner-store--import-agent-chat
-                         #'gptel-agent-session-buffer-from-record (cdr chat)))
-           (gptel-runner-gptel-restore-preset-directive
-            buffer (gptel-runner-agent-preset (gptel-runner-call-agent call))
-            (plist-get (cdr chat) :settings))
-           (let ((data (gptel-runner-call-driver-data call)))
-             (gptel-runner-gptel-restore-submitted-end
-              buffer (plist-get data :submitted-end) (plist-get data :rendered-end))))
+           (setq buffer (gptel-runner-store--open-agent-record (cdr chat) t call)))
           ('gptel (setq buffer (gptel-runner-gptel-chat-from-text (cdr chat) t)))
           (_ (user-error "Unknown saved chat format %S" (car chat))))
         (with-current-buffer buffer
@@ -410,8 +495,8 @@ and for nodes that execute without a gptel conversation."
        (gptel-runner-store--attach-child
         run record
         (pcase chat
-          (`(gptel-agent . ,data) (gptel-runner-store--import-agent-chat
-                                   #'gptel-agent-session-buffer-from-record data))
+          (`(gptel-agent . ,data) (gptel-runner-store--open-agent-record
+                                   data t nil (eq (plist-get record :kind) 'discussion)))
           (`(gptel . ,text) (gptel-runner-gptel-chat-from-text text t))
           (`(transcript . ,text) (gptel-runner-store--text-buffer text (plist-get record :name)))
           (_ (user-error "Unknown child transcript format"))))))))

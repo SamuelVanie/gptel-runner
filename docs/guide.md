@@ -706,7 +706,8 @@ reviewed before the node completes and the next pipeline node starts:
  :pause-after t)
 ```
 
-The dashboard refreshes automatically every two seconds by default.  Set the
+The dashboard refreshes every two seconds while visible and skips polling
+while buried. Unchanged invocation manifests are reused between refreshes. Set the
 interval in seconds, or use `nil` to disable automatic refresh:
 
 ```elisp
@@ -1159,14 +1160,25 @@ After restarting Emacs, load the same workflow and agent definitions, then:
 
 Alternatively, choose `l` and then `r` from the dashboard action menu.
 
-Version 4 saves the node conversations, child transcripts and workflow
-progress together. Opening it restores the run and its chat rows.
-Visiting a node opens its editable buffer. The companion gptel-agent
-package can encode the assistant and tool boundaries, settings, and drafts
-inside the runner checkpoint. When the chat uses a function-valued system
-prompt, gptel-agent captures its text and any example turns at checkpoint
-time. Feedback after recovery uses those saved instructions, including
-chat-local overrides.
+Version 4 saves node conversations, child transcripts and workflow progress
+together. Visiting a node opens its editable chat with its saved settings,
+assistant and tool responses, and unsent draft. Ordinary node chats use
+gptel's saved-chat format even when gptel-agent is loaded. You can reopen
+their checkpoints and exported chats with gptel alone. Runner can also read
+ordinary node chats written by earlier versions using gptel-agent's version
+1 record format.
+
+The archive records the backend and model, selected tools and their categories,
+tool-use and confirmation settings, streaming preference, and request
+parameters. A saved `nil` keeps tool use or streaming disabled even when the
+receiving Emacs enables it by default. The receiving Emacs uses its own
+registered backend and tool implementations.
+
+When a chat uses a function-valued system prompt, the checkpoint captures
+its text and any example turns. Feedback after recovery uses those saved
+instructions, including chat-local overrides. Chats that use gptel-agent
+delegation or depend on a gptel-agent tool policy still require the
+corresponding agent support.
 
 Older gptel-agent checkpoints sometimes stored only the preset name for a
 function-valued system prompt. When that name matches the registered
@@ -1177,7 +1189,6 @@ text of an omitted directive or chat-local override is unavailable. If the
 function was removed or changed, set the desired system prompt in the node
 chat before sending feedback.
 
-Plain gptel uses its own saved-chat format.
 The runner keeps exclusive ownership even with global
 `gptel-agent-session-mode` enabled. The global agent session browser is for
 independent agent chats. Use `M-x gptel-runner-open-session` to recover
@@ -1292,45 +1303,69 @@ Cleanup uses the job ID, so jobs that share a workflow can be cleared
 independently. Saved results and chats stay on disk. Use `C-u C` to delete
 the cleared runs' recovery checkpoints as well.
 
-For a live job that uses ordinary gptel presets, set
-`:preload-features '(gptel)` in `gptel-runner-register-job`. This also
-works when the editor uses `gptel-agent` for other chats.
+#### Worker packages
 
-New jobs preload `gptel` **before** the job's `:init-file`. When saving a
-new job, Runner also includes `gptel-agent` if it finds the library on
-the worker's search path. In that case the worker calls `gptel-agent-update`
-to discover agent definitions and refresh the package's standard presets.
-Your init file runs afterward and has final authority over configuration
-and preset overrides. If it changes `gptel-agent-dirs`, call
-`gptel-agent-update` there to discover those additional definitions.
-This bootstrap runs on every worker start,
-including checkpoint recovery.  Other agent files still need explicit
-runner registrations if they are used as pipeline steps.
+New jobs preload `gptel` before the job's `:init-file`, even when the
+editor has `gptel-agent` installed. For a workflow that uses the companion
+package's presets or tools, request it explicitly when registering the job.
+For an existing job, you can update just this setting.
 
-Saving a new job captures the editor's external Lisp library directories,
-so Straight installs and local packages remain available in a fresh `-Q`
-process.  Emacs's bundled Lisp directories are excluded; the worker uses
-those from its own executable.  For a checkout not already on `load-path`,
-configure this once before saving jobs:
+```elisp
+(gptel-runner-register-job "code-review" :preload-features '(gptel gptel-agent))
+```
+
+With that list, each worker loads both packages and calls `gptel-agent-update`
+before the init file runs, including on checkpoint recovery. The init file
+can then override presets and register the agents used as pipeline steps.
+If it changes `gptel-agent-dirs`, call `gptel-agent-update` there to discover
+the additional definitions. For a standalone or fake-driver job, use
+`:preload-features nil`. To choose a default for new jobs, set
+`gptel-runner-job-preload-features` to a list. Its default of `auto`
+selects `(gptel)`.
+
+By default, the worker discovers current package versions at startup in the
+editor's saved package.el directories. It honors version holds and disabled
+packages from the editor's `package-load-list`. If an editor path names a
+subdirectory such as `lisp/` inside a package, the worker looks for it in
+the selected version. A package-vc install can also declare its Lisp
+directory through its autoload file. If a requested package or one of its
+declared dependencies needs that directory, the worker activates it on
+demand. Package directories, Straight builds, and local checkouts retain
+their order on the editor's captured `load-path`. To give
+another checkout precedence, set `gptel-runner-job-load-path` before saving
+the job.
 
 ```elisp
 (setq gptel-runner-job-load-path '("~/projects/gptel/"))
 ```
 
-The default value of `gptel-runner-job-preload-features` is `auto`. Set it
-to a list to choose the required packages for new jobs. Each job stores
-its library paths and resolved list as `:load-path` and `:preload-features`.
-These values survive job updates and schedule changes. Supply either key
-explicitly to replace it. Set
-`:preload-features nil` to disable package loading and agent discovery for
-fake-driver or standalone jobs.
-Jobs created before this bootstrap was added must be re-saved once from
-your configured Emacs to capture the new fields for future invocations.
-Existing invocation histories retain their original init-controlled loading
-when resumed.  A missing package or dependency produces a durable
-`startup-error` before the init file runs.
+An explicit job `:load-path` replaces automatic discovery. Supply a list of
+library directories, including any required dependencies, or use nil to
+leave the batch worker's initial search path in place. Job updates preserve
+saved bootstrap settings. To recapture the package directories, holds, and
+local paths for an existing job, evaluate this in your configured editor.
 
-The `:init-file` is trusted Emacs Lisp loaded **inside the worker**.  It can
+```elisp
+(gptel-runner-register-job "code-review" :load-path 'auto)
+```
+
+Older jobs saved the resolved preload list without recording how it was
+chosen. Workers honor that list, so an existing job may still require
+`gptel-agent`. To use ordinary gptel presets on future invocations, update
+the job once. Resuming an existing invocation uses its own saved settings.
+
+```elisp
+(gptel-runner-register-job "daily-summary" :preload-features '(gptel))
+```
+
+Workers keep existing library paths from older jobs and can locate a
+replacement for a removed package version in the same package directory.
+Invocations saved before jobs had bootstrap settings continue to load their
+packages from their own init file. A missing required preload or dependency
+produces a `startup-error` in the invocation history before the init file runs.
+
+The `:init-file` is trusted Emacs Lisp loaded **inside the worker**. Keep it
+at a stable path so removing an old package version leaves it available. It can
 focus on credentials and backends, runner agent registrations, the workflow,
 and driver selection; extra packages can still be loaded there.  The worker
 does not load your normal Emacs initialization or inherit live variable
@@ -1474,16 +1509,16 @@ Pipeline agent presets can include `Agent`, `Discussion`, and
 transforms so these tools receive their request-local dispatchers and allowed
 agent definitions.  This works in local runs and isolated job workers.
 
-This optional integration requires a gptel-agent version providing
+Delegation requires a gptel-agent version providing
 `gptel-agent-supervise`, `gptel-agent-supervision-stop`,
 `gptel-agent-supervision-retry`, and
-`gptel-agent-supervision-request-live-p`. The adapter reports a missing API
-with an update instruction. It uses one public supervision handle per node
-invocation; ownership, descendant completion and deferred wakeups belong to
-gptel-agent. The runner supplies approval and state callbacks and owns the
-root request's scheduling and retry policy. It neither advises private
-agent functions nor edits agent structs. Plain gptel presets continue to work
-without gptel-agent installed.
+`gptel-agent-supervision-request-live-p`. If a node requests delegation
+and supervision is unavailable, Runner reports the missing support before
+sending the request. Ordinary gptel presets also work with an older or
+partially loaded gptel-agent. When supervision is available, gptel-agent
+tracks descendants and deferred wakeups through one supervision handle per
+node invocation. Runner supplies approval and state callbacks and schedules
+and retries the root request.
 
 A runner-owned request waits for its active discussion turns, nested
 discussions, and queued discussion follow-ups before completing.  Idle
@@ -1625,7 +1660,10 @@ and install a different schedule in one call.
 ```
 
 After changing a registered job's `:schedule`, call
-`gptel-runner-job-schedule` to apply the new rule. To stop future triggers,
+`gptel-runner-job-schedule` to apply the new rule. A schedule installed by
+an older Runner may still start Emacs with a path to that version's install
+directory. Call `gptel-runner-job-schedule` once from the updated Runner to
+replace that command, using the saved rule. To stop future triggers,
 remove the installed schedule with the following call. The saved rule stays
 available to reinstall, active workers continue, and run history stays on disk.
 Both `gptel-runner-job-schedule` and `gptel-runner-job-unschedule` accept a
