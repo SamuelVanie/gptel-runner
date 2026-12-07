@@ -17,6 +17,10 @@
 (require 'gptel-runner-core)
 (require 'gptel-runner-discussion)
 
+;; A batch worker can load gptel from a checkout without package autoloads.
+;; gptel uses this constructor when opening a chat with its default backend.
+(autoload 'gptel-make-openai "gptel-openai")
+
 (declare-function gptel "gptel")
 (declare-function org-in-block-p "org")
 (declare-function gptel-prompt-prefix-string "gptel-request")

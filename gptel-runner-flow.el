@@ -427,6 +427,14 @@ Return (LABEL . TEXT), or nil when SOURCE adds no user message text."
       (cl-some #'gptel-runner--needs-driver-p
                (gptel-runner-node-children node))))
 
+(defun gptel-runner--resolve-driver (root driver)
+  "Return DRIVER or the default for ROOT, loading the adapter for agent nodes."
+  (or driver gptel-runner-default-driver
+      (when (gptel-runner--needs-driver-p root)
+        (require 'gptel-runner-gptel)
+        (or gptel-runner-default-driver
+            (user-error "No gptel-runner driver configured")))))
+
 (defun gptel-runner--validate-workflow
     (root &optional allow-writes workspace contexts history-only)
   "Validate ROOT, including write opt-in ALLOW-WRITES, or signal an error.
@@ -1497,8 +1505,9 @@ GOAL and WORKSPACE describe the task.  Agent and Elisp nodes may override
 WORKSPACE with their own `:workspace' property.  An omitted WORKSPACE uses
 the workflow's `:workspace' default, or `default-directory'.  INPUTS is an
 alist or hash table copied into the run blackboard before any node starts.
-DRIVER defaults to
-`gptel-runner-default-driver'; Elisp-only workflows need no driver.
+DRIVER defaults to `gptel-runner-default-driver'.  Agent workflows load
+the gptel adapter when no driver is configured.  Elisp-only workflows
+need no driver.
 MAX-REQUESTS, MAX-CALLS, MAX-CONCURRENCY, and
 MAX-DURATION override workflow defaults.  MAX-DURATION is a positive finite
 number of seconds or nil for unlimited duration.  ALLOW-WRITES must be
@@ -1526,7 +1535,6 @@ CALLBACK runs exactly once with the terminal run."
                 (t (user-error "Invalid workflow: %S" workflow))))
          (defaults (gptel-runner-workflow-options definition))
          (root (gptel-runner-workflow-root definition))
-         (selected-driver (or driver gptel-runner-default-driver))
          (selected-workspace
           (gptel-runner--option :workspace arguments defaults default-directory))
          (directory
@@ -1573,8 +1581,6 @@ CALLBACK runs exactly once with the terminal run."
      root allow-writes directory
      (list (cons "workflow" (plist-get defaults :context))
            (cons "run" (plist-get options :context))))
-    (when (and (gptel-runner--needs-driver-p root) (not selected-driver))
-      (user-error "No gptel-runner driver configured"))
     (let* ((budget (gptel-runner-budget-create
                     :max-requests (plist-get options :max-requests)
                     :max-calls (plist-get options :max-calls)
@@ -1586,7 +1592,7 @@ CALLBACK runs exactly once with the terminal run."
                  :node-states (make-hash-table :test #'equal)
                  :iterations (make-hash-table :test #'equal)
                  :repeat-limits (gptel-runner--workflow-repeat-limits root)
-                 :events nil :budget budget :driver selected-driver
+                 :events nil :budget budget :driver (gptel-runner--resolve-driver root driver)
                  :queue nil :active-calls nil :calls nil
                  :started-at (float-time) :callback callback :options options
                  :duration-remaining

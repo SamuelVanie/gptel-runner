@@ -10,8 +10,8 @@
 ;;
 ;; New jobs preload gptel.  To load gptel-agent and discover its presets,
 ;; register the job with :preload-features '(gptel gptel-agent).
-;; For live runs, the init file configures backends, registers runner agents
-;; and workflows, and selects a gptel-runner-gptel-driver.
+;; For live runs, the init file configures backends and registers runner agents
+;; and workflows.  Agent steps use the gptel driver by default.
 
 ;;; Code:
 

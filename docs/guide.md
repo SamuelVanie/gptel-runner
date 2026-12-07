@@ -1366,8 +1366,9 @@ produces a `startup-error` in the invocation history before the init file runs.
 
 The `:init-file` is trusted Emacs Lisp loaded **inside the worker**. Keep it
 at a stable path so removing an old package version leaves it available. It can
-focus on credentials and backends, runner agent registrations, the workflow,
-and driver selection; extra packages can still be loaded there.  The worker
+focus on credentials and backends, runner agent registrations, and the workflow.
+Agent steps use the gptel driver by default. To select a custom driver, set
+`gptel-runner-default-driver` in the init file. The worker
 does not load your normal Emacs initialization or inherit live variable
 values, backend objects, or interactive hooks from the editor.  Keep window,
 keybinding, and interactive session setup out of the job init file.

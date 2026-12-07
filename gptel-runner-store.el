@@ -1254,10 +1254,7 @@ A version 2 checkpoint restores execution state only."
                            (plist-get data :repeat-writes))
            :repeat-limits repeat-limits
            :events (plist-get data :messages) :budget budget
-           :driver (or driver gptel-runner-default-driver
-                       (and (gptel-runner--needs-driver-p root)
-                            (require 'gptel-runner-gptel)
-                            gptel-runner-default-driver))
+           :driver (gptel-runner--resolve-driver root driver)
            :queue nil :active-calls nil :calls nil
            :started-at (plist-get data :started-at)
            :finished-at (plist-get data :finished-at)
@@ -1275,9 +1272,6 @@ A version 2 checkpoint restores execution state only."
                       (plist-put options :persist t)))))
     (when (gethash run-id gptel-runner--runs)
       (user-error "Run %s is already loaded in this Emacs session" run-id))
-    (when (and (gptel-runner--needs-driver-p root)
-               (not (gptel-runner-run-driver run)))
-      (user-error "No driver configured for restored run"))
     (gptel-runner--validate-workflow
      root (plist-get (gptel-runner-run-options run) :allow-writes)
      (gptel-runner-run-workspace run)

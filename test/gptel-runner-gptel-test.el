@@ -2328,5 +2328,33 @@
           (setf (plist-get (gptel-fsm-info fsm) :callback) #'gptel--insert-response)
           (gptel-runner-gptel-test--reply fsm "Clarification" "stop"))))))
 
+(ert-deftest gptel-runner-gptel-default-worker-dispatches-agent ()
+  (let* ((gptel-runner-job-directory (make-temp-file "runner-preset-job-" t))
+         (init (expand-file-name "workflow.el" gptel-runner-job-directory)))
+    (unwind-protect
+        (progn
+          (gptel-runner-jobs--write
+           init
+           '(progn
+              (gptel-make-preset 'summary :system "Summarize the message.")
+              (gptel-runner-register-agent 'summary :preset 'summary)
+              ;; Reach the real driver's request budget check without sending.
+              (gptel-runner-defworkflow summarize (:max-requests 0)
+                (gptel-runner-agent-step :id 'summary :agent 'summary :prompt "Summarize"))))
+          (let* ((job (gptel-runner-register-job
+                       "summary" :workflow 'summarize :init-file init))
+                 (command (gptel-runner-job-scheduled-command job)))
+            (should (equal (plist-get job :preload-features) '(gptel)))
+            (with-temp-buffer
+              (let ((status (apply #'call-process (car command) nil t nil (cdr command))))
+                (ert-info ((buffer-string)) (should (eql status 1)))))
+            (let* ((run (car (gptel-runner-invocation-list)))
+                   (call (gptel-runner-invocation-call run (car (plist-get run :calls)))))
+              (should (eq (plist-get run :state) 'failed))
+              (should (eq (plist-get call :chat-format) 'gptel))
+              (should (equal (plist-get call :error)
+                             '(:type budget :kind requests :limit 0 :requests 0 :calls 1))))))
+      (delete-directory gptel-runner-job-directory t))))
+
 (provide 'gptel-runner-gptel-test)
 ;;; gptel-runner-gptel-test.el ends here
