@@ -310,6 +310,51 @@
         (should (equal answer (gptel-runner-call-result call)))
         (should-not requests)))))
 
+(defun gptel-runner-gptel-test--check-schemas (completion check)
+  "Call CHECK with the outbound data and expected schema for COMPLETION."
+  (gptel-runner-gptel-test--with-transport
+    (let ((gptel--known-presets nil)
+          (preset-schema '(:type "object" :properties (:fromPreset (:type "string"))))
+          (override '(:type "object" :properties (:fromRunner (:type "integer")))))
+      (gptel-make-preset 'structured :schema (copy-tree preset-schema))
+      (gptel-runner-register-agent 'preset :preset 'structured)
+      (gptel-runner-register-agent 'override :preset 'structured :schema (copy-tree override))
+      (gptel-runner-register-agent 'plain)
+      (dolist (case (list (cons 'preset preset-schema) (cons 'override override) '(plain)))
+        (ert-info ((format "%s completion with %s agent" completion (car case)))
+          (let* ((run (gptel-runner-start
+                       (gptel-runner-agent-step :id 'read :agent (car case) :prompt "Inspect")
+                       :completion completion))
+                 (chat (gptel-runner-node-buffer run 'read)))
+            (should requests)
+            (funcall check (plist-get (gptel-fsm-info (pop requests)) :data) (cdr case))
+            (should (equal (buffer-local-value 'gptel--schema chat)
+                           (unless (eq (car case) 'plain) preset-schema)))))))))
+
+(ert-deftest gptel-runner-gptel-response-uses-preset-schema ()
+  (gptel-runner-gptel-test--check-schemas
+   'response
+   (lambda (data expected)
+     (let* ((format (plist-get data :response_format))
+            (schema (plist-get (plist-get format :json_schema) :schema)))
+       (if expected
+           (progn
+             (should (equal (plist-get format :type) "json_schema"))
+             (should (equal (plist-get schema :properties) (plist-get expected :properties))))
+         (should-not format))))))
+
+(ert-deftest gptel-runner-gptel-handoff-uses-preset-schema ()
+  (gptel-runner-gptel-test--check-schemas
+   'handoff
+   (lambda (data expected)
+     (let ((system (plist-get (aref (plist-get data :messages) 0) :content))
+           (instruction "Encode the handoff message as JSON with this shape: "))
+       (should-not (plist-get data :response_format))
+       (should (string-search "call RunnerHandoff" system))
+       (if expected
+           (should (string-search (concat instruction (json-encode expected)) system))
+         (should-not (string-search instruction system)))))))
+
 (ert-deftest gptel-runner-gptel-implement-review-validates-before-passing ()
   (gptel-runner-gptel-test--with-transport
     (let ((gptel-runner--workflows (make-hash-table :test #'eq))
@@ -1532,7 +1577,9 @@
                        (gptel-agent--current-agent) (gptel-agent--enabled-skills)))
            ;; Ensure nil values actively override the current host.
            (gptel-stream t) (gptel-use-tools t)
-           (gptel--known-presets '((saved . (:pre error :system "Host replacement"))))
+           (gptel--known-presets '((saved . (:pre error :system "Host replacement"
+                                             :schema "replacement string"))))
+           (schema '(:type object :properties (:answer (:enum ["yes" "no"]))))
            (bounds '((response (3 9)) (tool (11 15 "call-1")) (ignore (15 17))
                      (reasoning (17 22)) (tool (22 23 nil))))
            (modes (append '(text-mode org-mode)
@@ -1547,7 +1594,9 @@
           (unwind-protect
               (progn
                 (with-current-buffer legacy
-                  (setq-local gptel-system-prompt
+                  (should-not gptel--schema)
+                  (setq-local gptel--schema schema
+                              gptel-system-prompt
                               (lambda ()
                                 (should (eq legacy (current-buffer)))
                                 '("System" "Example?" "Example!"))))
@@ -1566,6 +1615,7 @@
                       (should (= 3 (gptel-runner-gptel-submitted-end chat)))
                       (should (= 24 (gptel-runner-gptel-rendered-end chat))))
                     (should (eq gptel--preset 'saved))
+                    (should (equal gptel--schema schema))
                     (should (equal (gptel--parse-directive gptel-system-prompt 'raw)
                                    '("System" "Example?" "Example!")))
                     (should (eq gptel-model 'runner-test))

@@ -20,6 +20,8 @@
 (autoload 'gptel-runner-gptel-chat-text "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-chat-from-text "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-chat-from-record "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-record-schema "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-agent-chat-from-record "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-save-chat "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-open-chat "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-protected-request "gptel-runner-gptel")
@@ -33,7 +35,6 @@
 (autoload 'gptel-runner-gptel-restore-preset-directive "gptel-runner-gptel")
 
 (declare-function gptel-agent-session-buffer-record "gptel-agent-session")
-(declare-function gptel-agent-session-buffer-from-record "gptel-agent-session")
 (declare-function gptel-agent-session-write-record "gptel-agent-session")
 
 (defvar gptel-mode)
@@ -212,10 +213,11 @@ terminal run transitions bypass it, but their writes are still asynchronous."
                                (bound-and-true-p gptel-tools))))
              (gptel-runner-store--agent-sessions-p))
         ;; A major-mode change can disable gptel-mode on an owned chat.
-        (let ((gptel-mode (or (bound-and-true-p gptel-mode) discussion
-                              (and (gptel-runner-store--chat-owner) t))))
-          (cons 'gptel-agent (if fsm (gptel-agent-session-buffer-record buffer fsm)
-                               (gptel-agent-session-buffer-record buffer)))))
+        (let* ((gptel-mode (or (bound-and-true-p gptel-mode) discussion
+                               (and (gptel-runner-store--chat-owner) t)))
+               (record (if fsm (gptel-agent-session-buffer-record buffer fsm)
+                         (gptel-agent-session-buffer-record buffer))))
+          (cons 'gptel-agent (gptel-runner-gptel-record-schema buffer record))))
        (agent-setting (user-error "Saving %s requires gptel-agent session support" agent-setting))
        ;; Older hosts can still archive a supervised transcript or policy
        ;; ceiling using the native representation.
@@ -245,7 +247,7 @@ terminal run transitions bypass it, but their writes are still asynchronous."
                                                 (gptel-runner-gptel--resolve-chat-tool ref t)
                                                 (if (stringp ref) (list "gptel-agent" ref) ref))
                                       else collect ref))))
-          (let ((buffer (gptel-agent-session-buffer-from-record record external)))
+          (let ((buffer (gptel-runner-gptel-agent-chat-from-record record external)))
             (when call
               (gptel-runner-gptel-restore-preset-directive buffer preset settings)
               (gptel-runner-gptel-restore-submitted-end buffer submitted rendered))

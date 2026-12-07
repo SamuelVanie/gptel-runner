@@ -69,6 +69,7 @@
 (declare-function gptel-runner--complete-restored-call "gptel-runner-flow")
 (declare-function gptel-runner--resume-discussions "gptel-runner-flow")
 (declare-function gptel-agent-session--track "gptel-agent-session")
+(declare-function gptel-agent-session-buffer-from-record "gptel-agent-session")
 
 (defvar gptel-request--transitions)
 (defvar gptel-request--handlers)
@@ -757,6 +758,30 @@ DEPTH limits recursion in malformed data."
          'gptel-agent--enabled-agents 'gptel-agent--enabled-skills 'gptel-agent--todos)
      (null value))))
 
+(defun gptel-runner-gptel--copy-schema (schema)
+  "Return a data-only copy of SCHEMA for a chat checkpoint."
+  (unless (or (stringp schema) (plistp schema))
+    (user-error "Invalid saved gptel schema"))
+  (gptel-runner-gptel--chat-data schema))
+
+(defun gptel-runner-gptel-record-schema (buffer record)
+  "Add BUFFER's current schema to the checkpoint RECORD and return it."
+  ;; Both native readers ignore extra record fields but reject unknown settings.
+  (plist-put record :runner-schema
+             (gptel-runner-gptel--copy-schema (buffer-local-value 'gptel--schema buffer))))
+
+(defun gptel-runner-gptel--saved-schema (record)
+  "Return (SCHEMA) for RECORD, or nil if the older record omitted it."
+  (when-let* ((entry (plist-member record :runner-schema)))
+    (list (gptel-runner-gptel--copy-schema (cadr entry)))))
+
+(defun gptel-runner-gptel-agent-chat-from-record (record external)
+  "Open an agent session RECORD with its saved schema and EXTERNAL ownership."
+  (let* ((saved (gptel-runner-gptel--saved-schema record))
+         (buffer (gptel-agent-session-buffer-from-record record external)))
+    (when saved (with-current-buffer buffer (setq-local gptel--schema (car saved))))
+    buffer))
+
 (defun gptel-runner-gptel--chat-bounds ()
   "Capture role boundaries, including a tool block with a nil call ID."
   (let ((bounds (gptel--get-buffer-bounds)))
@@ -796,7 +821,7 @@ DEPTH limits recursion in malformed data."
 (defun gptel-runner-gptel-chat-text (buffer)
   "Return BUFFER as a native gptel chat file, leaving its live text untouched."
   (with-current-buffer buffer
-    (let* ((record (gptel-runner-gptel--chat-metadata))
+    (let* ((record (gptel-runner-gptel-record-schema buffer (gptel-runner-gptel--chat-metadata)))
            (mode (plist-get record :mode))
            (submitted (gptel-runner-gptel-submitted-end buffer))
            (rendered (gptel-runner-gptel-rendered-end buffer))
@@ -894,6 +919,7 @@ for older records that omitted a function-valued prompt."
   (let* ((text (plist-get record :text))
          (end (and (stringp text) (1+ (length text))))
          (settings (gptel-runner-gptel--chat-data (plist-get record :settings)))
+         (saved-schema (gptel-runner-gptel--saved-schema record))
          (bounds (gptel-runner-gptel--chat-data (plist-get record :bounds)))
          (mode (plist-get record :mode))
          (tools (plist-get record :tools))
@@ -937,6 +963,7 @@ for older records that omitted a function-valued prompt."
                     (plist-get record :name) (substring-no-properties text))))
       (condition-case err
           (with-current-buffer buffer
+            (when saved-schema (setq-local gptel--schema (car saved-schema)))
             (dolist (entry settings)
               (when (memq (car entry) gptel-runner-gptel--chat-settings)
                 (set (make-local-variable (car entry)) (cdr entry))))
@@ -1693,6 +1720,15 @@ When supplied, TERMINAL-HANDLER handles all three terminal states."
   (and (default-boundp 'gptel-agent-instructions-context-paths)
        (equal (file-name-nondirectory file) "AGENTS.md")))
 
+(defun gptel-runner-gptel--request-schema (call &optional review)
+  "Copy CALL's effective output schema from its agent or current chat.
+Human REVIEW turns for handoff nodes allow ordinary conversation."
+  (unless (and review (gptel-runner-handoff-p (gptel-runner-call-run call)
+                                              (gptel-runner-call-node call)))
+    ;; Backends can destructively normalize the schema for the provider.
+    (copy-tree (or (gptel-runner-agent-schema (gptel-runner-call-agent call))
+                   gptel--schema) t)))
+
 (defun gptel-runner-gptel--request-turn (call fsm schema callback)
   "Submit CALL's chat up to its prompt marker using FSM, SCHEMA and CALLBACK."
   (save-restriction
@@ -1709,7 +1745,6 @@ When supplied, TERMINAL-HANDLER handles all three terminal states."
   "Start CALL through gptel and report with COMPLETE and OBSERVE."
   (gptel-runner-gptel--check-api)
   (let* ((buffer (gptel-runner-gptel--worker-buffer call))
-         (agent (gptel-runner-call-agent call))
          (discussion (gptel-runner-handoff-p (gptel-runner-call-run call)
                                              (gptel-runner-call-node call)))
          (generation (gptel-runner-call-generation call))
@@ -1755,7 +1790,7 @@ When supplied, TERMINAL-HANDLER handles all three terminal states."
             (setf (gptel-runner-call-driver-data call)
                   (plist-put (gptel-runner-call-driver-data call) :discussion-fsm fsm)))
           (gptel-runner-gptel--request-turn
-           call fsm (unless discussion (gptel-runner-agent-schema agent))
+           call fsm (gptel-runner-gptel--request-schema call)
            (lambda (response info &optional raw)
              (when (and (= generation (gptel-runner-call-generation call))
                         (not (gptel-runner--call-terminal-p call)))
@@ -1995,7 +2030,7 @@ At a human approval gate the new response awaits explicit acceptance using
             (when (funcall current-request-p)
               (gptel-runner-gptel--start-supervision call)
               (gptel-runner-gptel--request-turn
-               call fsm nil
+               call fsm (gptel-runner-gptel--request-schema call t)
                (lambda (response info &optional raw)
                  (when (funcall current-request-p)
                    (gptel-runner-gptel--callback call observe response info raw)))))
@@ -2138,8 +2173,9 @@ BUFFER may be a buffer or its name."
                           (marker-buffer (plist-get args :position)))))
     (gptel-runner-gptel--guard-indirect-chat target))
   (let* ((buffer (or (plist-get args :buffer) (current-buffer)))
+         (call (gptel-runner--buffer-call buffer))
          (fsm (plist-get args :fsm)))
-    (if (not (and (gptel-runner--buffer-call buffer)
+    (if (not (and call
                   fsm
                   (let ((handlers (gptel-fsm-handlers fsm)))
                     (or (eq handlers gptel-send--handlers)
@@ -2149,6 +2185,12 @@ BUFFER may be a buffer or its name."
         (apply original prompt args)
       (with-current-buffer buffer
         (gptel-runner-gptel--before-send)
+        ;; Native gptel-send omits :schema on an ordinary review turn.
+        (when-let* (((eq (gptel-fsm-handlers fsm) gptel-send--handlers))
+                    ((memq (gptel-runner-call-state call) '(paused waiting-feedback)))
+                    ((not (plist-member args :schema)))
+                    (schema (gptel-runner-gptel--request-schema call t)))
+          (setq args (cons :schema (cons schema args))))
         ;; Reserve the conversation before asynchronous prompt preparation.
         (push fsm gptel-runner-gptel--manual-requests)
         (add-hook 'kill-buffer-hook #'gptel-runner-gptel--wake-chat-queue nil t))
