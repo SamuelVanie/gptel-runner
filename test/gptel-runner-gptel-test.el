@@ -1201,7 +1201,13 @@
     (let* ((workspace (make-temp-file "gptel-runner-workspaces-" t))
            (directory (file-name-as-directory (file-truename workspace)))
            (node-directory (expand-file-name "node/" directory))
-           (original-directory default-directory))
+           (original-directory default-directory)
+           (gptel-mode-hook
+            (cons (lambda ()
+                    (setq-local gptel-system-prompt default-directory)
+                    ;; The worker must keep its workspace even if a hook changes it.
+                    (setq-local default-directory original-directory))
+                  gptel-mode-hook)))
       (unwind-protect
           (progn
             (make-directory node-directory)
@@ -1223,6 +1229,7 @@
                                   expected))
                    (with-current-buffer buffer
                      (should gptel-mode)
+                     (should (equal gptel-system-prompt expected))
                      (should-not (string-match-p "Runner call:" (buffer-string))))))
                calls (list node-directory directory))
               (should-not (eq (gptel-runner-call-buffer (car calls))
@@ -1653,6 +1660,24 @@
                       (:sent-end 8)))
       (should-error (gptel-runner-gptel-chat-from-record (append fields base) t)
                     :type 'user-error))))
+
+(ert-deftest gptel-runner-gptel-standalone-restore-hook-uses-saved-directory ()
+  (gptel-runner-gptel-test--with-transport
+    (let* ((directory (directory-file-name temporary-file-directory))
+           (default-directory (file-name-directory directory))
+           (record (list :version 1 :name "*saved chat*" :mode 'text-mode
+                         :point 1 :text "Read" :directory directory))
+           (footer (format "Read\n;; Local Variables:\n;; gptel-runner-directory: %S\n;; End:\n"
+                           directory))
+           observed
+           (gptel-mode-hook (cons (lambda () (push default-directory observed)) gptel-mode-hook)))
+      (dolist (source (list record footer))
+        (let ((chat (if (stringp source)
+                        (gptel-runner-gptel-chat-from-text source)
+                      (gptel-runner-gptel-chat-from-record source))))
+          (unwind-protect
+              (should (equal (pop observed) (file-name-as-directory directory)))
+            (kill-buffer chat)))))))
 
 (ert-deftest gptel-runner-gptel-native-chat-retains-legacy-footer ()
   (gptel-runner-gptel-test--with-transport

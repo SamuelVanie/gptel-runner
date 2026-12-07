@@ -252,7 +252,8 @@ terminal run transitions bypass it, but their writes are still asynchronous."
               (gptel-runner-gptel-restore-preset-directive buffer preset settings)
               (gptel-runner-gptel-restore-submitted-end buffer submitted rendered))
             buffer))
-      (gptel-runner-gptel-chat-from-record record external submitted rendered preset))))
+      (gptel-runner-gptel-chat-from-record
+       record external submitted rendered preset (and call (gptel-runner-call-workspace call))))))
 
 (defun gptel-runner-store--text-buffer (text name)
   "Open a read-only worker transcript containing TEXT in a new buffer NAME."
@@ -409,8 +410,9 @@ and for nodes that execute without a gptel conversation."
           ('gptel-agent
            (setq buffer (gptel-runner-store--open-agent-record (cdr chat) t call)))
           ('gptel (setq buffer (gptel-runner-gptel-chat-from-text
-                                (cdr chat) t (gptel-runner-agent-preset
-                                              (gptel-runner-call-agent call)))))
+                                (cdr chat) t
+                                (gptel-runner-agent-preset (gptel-runner-call-agent call))
+                                (gptel-runner-call-workspace call))))
           (_ (user-error "Unknown saved chat format %S" (car chat))))
         (with-current-buffer buffer
           (setq-local default-directory (gptel-runner-call-workspace call)))

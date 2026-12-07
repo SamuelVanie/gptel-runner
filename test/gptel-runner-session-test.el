@@ -55,6 +55,30 @@
       (should (equal "Done" (gptel-runner-get run 'answer)))
       (should (string-search "Done" (with-current-buffer chat (buffer-string)))))))
 
+(ert-deftest gptel-runner-session-reopened-chat-hook-uses-node-workspace ()
+  (gptel-runner-session-test--with-run
+    (let* ((workspace (file-name-as-directory (file-truename gptel-runner-snapshot-directory)))
+           (run (gptel-runner-start
+                 (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Read")
+                 :workspace workspace))
+           (chat (gptel-runner-node-buffer run 'read)))
+      (gptel-runner-gptel-test--handoff (pop requests) "Done")
+      (should (kill-buffer chat))
+      (let* ((archives (gptel-runner-run-chats run))
+             (native (gethash 'read archives))
+             (legacy '(gptel . "Read\n;; Local Variables:\n;; mode: text\n;; End:\n"))
+             (record (list 'gptel-agent :version 1 :mode 'text-mode :point 1 :text "Read"
+                           :name "*saved node*" :directory default-directory))
+             observed
+             (gptel-mode-hook (cons (lambda () (push default-directory observed))
+                                    gptel-mode-hook)))
+        (dolist (archive (list native legacy record))
+          (puthash 'read archive archives)
+          (setq chat (gptel-runner-node-buffer run 'read))
+          (should (equal (pop observed) workspace))
+          (should (equal (buffer-local-value 'default-directory chat) workspace))
+          (should (kill-buffer chat)))))))
+
 (ert-deftest gptel-runner-session-dashboard-retains-call-iterations ()
   (gptel-runner-session-test--with-run
     (gptel-runner-defworkflow session-iterations (:persist t)

@@ -650,10 +650,13 @@ Accept a live gptel tool, a (CATEGORY NAME) reference or a legacy NAME."
   (when (eq (bound-and-true-p gptel-agent-session--excluded) 'gptel-runner)
     (kill-local-variable 'gptel-agent-session--excluded)))
 
-(defun gptel-runner-gptel--new-chat (name &optional text call)
+(defun gptel-runner-gptel--new-chat (name &optional text call directory)
   "Create a workflow-owned gptel chat with base NAME and initial TEXT.
-When CALL is given, apply its agent preset in its workspace before returning."
-  (let ((buffer (generate-new-buffer name)) initialized)
+Initialize gptel in DIRECTORY.  CALL supplies its own workspace and preset."
+  (let* ((workspace (if call (gptel-runner-call-workspace call) directory))
+         (buffer (let ((default-directory (or workspace default-directory)))
+                   (generate-new-buffer name)))
+         initialized)
     (unwind-protect
         (with-current-buffer buffer
           (setq-local gptel-agent-session-managed-externally t)
@@ -662,8 +665,8 @@ When CALL is given, apply its agent preset in its workspace before returning."
           (unless (default-boundp 'gptel-agent-session-managed-externally)
             (setq-local gptel-agent-session--excluded 'gptel-runner))
           (gptel (buffer-name buffer) nil text)
+          (when workspace (setq-local default-directory workspace))
           (when call
-            (setq-local default-directory (gptel-runner-call-workspace call))
             (gptel-runner-gptel--apply-preset-locally
              (gptel-runner-agent-preset (gptel-runner-call-agent call))))
           (setq initialized buffer))
@@ -952,11 +955,12 @@ When ENABLED, require an explicitly selected supervision tool to be available."
       (display-warning 'gptel-runner (format "Missing saved tool %S" reference))
       nil)))
 
-(defun gptel-runner-gptel-chat-from-record (record &optional external submitted rendered preset)
+(defun gptel-runner-gptel-chat-from-record (record &optional external submitted rendered
+                                                   preset workspace)
   "Open an ordinary v1 chat RECORD as editable gptel text.
 EXTERNAL assigns persistence to the caller.  SUBMITTED and RENDERED are
-runner turn boundaries.  PRESET is the local workflow preset for older
-records that omitted context settings or a function-valued prompt."
+runner turn boundaries.  PRESET supplies settings missing in older records.
+WORKSPACE is the owning node's directory and overrides the saved directory."
   (gptel-runner-gptel--check-api)
   (let* ((text (plist-get record :text))
          (end (and (stringp text) (1+ (length text))))
@@ -965,14 +969,14 @@ records that omitted context settings or a function-valued prompt."
          (bounds (gptel-runner-gptel--chat-data (plist-get record :bounds)))
          (mode (plist-get record :mode))
          (tools (plist-get record :tools))
-         (workspace (plist-get record :directory))
+         (directory (plist-get record :directory))
          (narrow (plist-get record :narrow))
          (position (plist-get record :point))
          (ceiling (plist-get record :policy-ceiling)))
     (cl-flet ((posp (x) (and (integerp x) (<= 1 x end))))
       (unless (and (equal (plist-get record :version) 1) end
                    (memq mode '(text-mode markdown-mode org-mode))
-                   (stringp workspace) (file-name-absolute-p workspace)
+                   (stringp directory) (file-name-absolute-p directory)
                    (stringp (plist-get record :name))
                    (string-or-null-p (plist-get record :backend))
                    (posp position)
@@ -1002,15 +1006,15 @@ records that omitted context settings or a function-valued prompt."
     (let* ((gptel-default-mode (if (and (eq mode 'markdown-mode)
                                         (not (require 'markdown-mode nil t))) 'text-mode mode))
            (buffer (gptel-runner-gptel--new-chat
-                    (plist-get record :name) (substring-no-properties text))))
+                    (plist-get record :name) (substring-no-properties text) nil
+                    (file-name-as-directory (or workspace directory)))))
       (condition-case err
           (with-current-buffer buffer
             (when saved-schema (setq-local gptel--schema (car saved-schema)))
             (dolist (entry settings)
               (when (memq (car entry) gptel-runner-gptel--chat-settings)
                 (set (make-local-variable (car entry)) (cdr entry))))
-            (setq-local default-directory (file-name-as-directory workspace)
-                        gptel--backend-name (plist-get record :backend)
+            (setq-local gptel--backend-name (plist-get record :backend)
                         gptel-backend (cdr (assoc gptel--backend-name gptel--known-backends))
                         gptel-tools (delq nil (mapcar (lambda (ref)
                                                         (gptel-runner-gptel--resolve-chat-tool
@@ -1038,10 +1042,11 @@ records that omitted context settings or a function-valued prompt."
              (kill-buffer buffer)))
          (signal (car err) (cdr err)))))))
 
-(defun gptel-runner-gptel-chat-from-text (text &optional external preset)
+(defun gptel-runner-gptel-chat-from-text (text &optional external preset workspace)
   "Open native chat TEXT in an independent, editable gptel buffer.
 When EXTERNAL is non-nil, the caller owns the restored chat's persistence.
-PRESET is the owning workflow's preset when reopening an older node chat."
+PRESET supplies settings missing in older records.
+WORKSPACE supplies the owning node's directory when reopening a node chat."
   (gptel-runner-gptel--check-api)
   (let (settings body)
     (with-temp-buffer
@@ -1076,20 +1081,24 @@ PRESET is the owning workflow's preset when reopening an older node chat."
                          :policy-ceiling (alist-get 'gptel-runner-tool-policy-ceiling settings))
                    record)
            external
-           (plist-get record :submitted-end) (plist-get record :rendered-end) preset))
-      (gptel-runner-gptel--legacy-chat-from-text settings body external preset))))
+           (plist-get record :submitted-end) (plist-get record :rendered-end) preset workspace))
+      (gptel-runner-gptel--legacy-chat-from-text settings body external preset workspace))))
 
-(defun gptel-runner-gptel--legacy-chat-from-text (settings body external preset)
-  "Open a legacy native chat using SETTINGS, BODY, EXTERNAL ownership and PRESET."
+(defun gptel-runner-gptel--legacy-chat-from-text (settings body external &optional preset workspace)
+  "Open a legacy chat with SETTINGS and BODY.
+Use EXTERNAL ownership, PRESET and the node WORKSPACE."
   (let* ((gptel-default-mode
           (pcase (alist-get 'mode settings)
             ('org 'org-mode)
             ('markdown (if (fboundp 'markdown-mode) 'markdown-mode 'text-mode))
             (_ 'text-mode)))
+         (target (or workspace (alist-get 'gptel-runner-directory settings)))
+         (directory (and (stringp target) (file-name-absolute-p target)
+                         (file-name-as-directory target)))
          ;; Keep even independent imports externally owned while restoring:
          ;; mode hooks and failed-import cleanup must not autosave partial
          ;; settings or a transcript whose tool policy was rejected.
-         (buffer (gptel-runner-gptel--new-chat "*gptel-runner chat*" body)))
+         (buffer (gptel-runner-gptel--new-chat "*gptel-runner chat*" body nil directory)))
     (condition-case err
         (with-current-buffer buffer
           (dolist (entry settings)
@@ -1128,9 +1137,7 @@ PRESET is the owning workflow's preset when reopening an older node chat."
                   (setq-local gptel-tools (cons tool (cl-remove ref gptel-tools
                                                               :key #'gptel-tool-name
                                                               :test #'equal)))))))
-          (when-let* ((workspace (alist-get 'gptel-runner-directory settings))
-                      ((stringp workspace)) ((file-name-absolute-p workspace)))
-            (setq-local default-directory (file-name-as-directory workspace)))
+          (when directory (setq-local default-directory directory))
           (when-let* ((ceiling (alist-get 'gptel-runner-tool-policy-ceiling settings)))
             (gptel-runner-gptel-require-policy)
             (gptel-agent-policy-inherit ceiling))
