@@ -105,6 +105,8 @@
   "End of rendered request output, including text without a gptel property.")
 (defvar-local gptel-runner-gptel--manual-requests nil
   "Ordinary gptel sends still using this node chat.")
+(defvar-local gptel-runner-gptel--warned-context nil
+  "Whether this chat has warned about context lost across checkpoints.")
 ;; These belong to the conversation and its in-flight requests.  Preserve the
 ;; marker objects shared with the renderer, including their insertion behavior.
 (dolist (symbol '(gptel-runner-gptel--submitted-end
@@ -710,7 +712,8 @@ When CALL is given, apply its agent preset in its workspace before returning."
   '(gptel--preset gptel-model gptel-system-prompt gptel-stream gptel-use-tools
     gptel-temperature gptel-max-tokens gptel--num-messages-to-send
     gptel-include-reasoning gptel-cache gptel-use-curl gptel-confirm-tool-calls
-    gptel-org-convert-response gptel-track-media gptel--request-params
+    gptel-org-convert-response gptel-track-media gptel-context gptel-use-context
+    gptel--request-params
     gptel-prompt-prefix-alist gptel-response-prefix-alist gptel-response-separator
     gptel-agent-use-project-instructions gptel-agent-instructions-context-paths)
   "Conversation settings that can be transported as data between hosts.")
@@ -732,6 +735,23 @@ DEPTH limits recursion in malformed data."
       (vconcat (mapcar (lambda (item) (gptel-runner-gptel--chat-data item next)) value)))
      (t (error "Unsupported value in saved chat")))))
 
+(defun gptel-runner-gptel--context-range-p (range)
+  "Whether RANGE is a portable pair of line numbers or buffer positions."
+  (and (consp range) (integerp (car range)) (integerp (cdr range))
+       (<= 1 (car range) (cdr range))))
+
+(defun gptel-runner-gptel--file-context-p (source)
+  "Whether SOURCE describes a gptel file attachment entirely as data."
+  (or (stringp source)
+      (and (consp source) (stringp (car source)) (plistp (cdr source))
+           (cl-loop for (key value) on (cdr source) by #'cddr
+                    always (pcase key
+                             (:mime (string-or-null-p value))
+                             ((or :bounds :lines)
+                              (or (gptel-runner-gptel--context-range-p value)
+                                  (and (proper-list-p value)
+                                       (cl-every #'gptel-runner-gptel--context-range-p value)))))))))
+
 (defun gptel-runner-gptel--setting-p (key value)
   "Whether VALUE is a supported data value for saved setting KEY."
   (pcase key
@@ -742,6 +762,9 @@ DEPTH limits recursion in malformed data."
     ((or 'gptel-use-curl 'gptel-stream 'gptel-track-media 'gptel-org-convert-response
          'gptel-agent-use-project-instructions) (booleanp value))
     ('gptel-use-tools (memq value '(nil t force)))
+    ('gptel-use-context (memq value '(nil system user t)))
+    ('gptel-context (and (proper-list-p value)
+                         (cl-every #'gptel-runner-gptel--file-context-p value)))
     ('gptel-confirm-tool-calls (memq value '(nil t auto)))
     ('gptel-include-reasoning (or (memq value '(t nil ignore)) (stringp value)))
     ('gptel-cache (or (booleanp value) (and (proper-list-p value) (cl-every #'symbolp value))))
@@ -782,6 +805,21 @@ DEPTH limits recursion in malformed data."
     (when saved (with-current-buffer buffer (setq-local gptel--schema (car saved))))
     buffer))
 
+(defun gptel-runner-gptel--portable-context-setting (key value)
+  "Keep the portable part of context setting KEY's VALUE for this chat."
+  (if (gptel-runner-gptel--setting-p key value) value
+    ;; Automatic checkpoints can capture the same live overlays many times.
+    (unless gptel-runner-gptel--warned-context
+      (setq gptel-runner-gptel--warned-context t)
+      (display-warning 'gptel-runner
+                       (format "%s has nonportable gptel context. Reattach it after reopening."
+                               (buffer-name))))
+    ;; Omit the entire source if its selector cannot be restored.  A legacy
+    ;; preset modifier such as (:eval FORM) is also not a list of sources.
+    (when (and (eq key 'gptel-context) (proper-list-p value)
+               (not (keywordp (car value))))
+      (cl-remove-if-not #'gptel-runner-gptel--file-context-p value))))
+
 (defun gptel-runner-gptel--chat-bounds ()
   "Capture role boundaries, including a tool block with a nil call ID."
   (let ((bounds (gptel--get-buffer-bounds)))
@@ -801,10 +839,14 @@ DEPTH limits recursion in malformed data."
                   for value = (and (boundp key) (symbol-value key))
                   ;; Executable paths are installation-specific.
                   when (and (boundp key) (not (and (eq key 'gptel-use-curl) (stringp value))))
-                  collect (cons key (if (and (eq key 'gptel-system-prompt) (functionp value))
-                                        (let ((parts (gptel--parse-directive value 'raw)))
-                                          (if (cdr parts) parts (car parts)))
-                                      value)))))
+                  collect (cons key
+                                (cond
+                                 ((memq key '(gptel-context gptel-use-context))
+                                  (gptel-runner-gptel--portable-context-setting key value))
+                                 ((and (eq key 'gptel-system-prompt) (functionp value))
+                                  (let ((parts (gptel--parse-directive value 'raw)))
+                                    (if (cdr parts) parts (car parts))))
+                                 (t value))))))
     (gptel-runner-gptel--chat-data
      (list :version 1 :name (buffer-name)
            :mode (cond ((derived-mode-p 'org-mode) 'org-mode)
@@ -913,8 +955,8 @@ When ENABLED, require an explicitly selected supervision tool to be available."
 (defun gptel-runner-gptel-chat-from-record (record &optional external submitted rendered preset)
   "Open an ordinary v1 chat RECORD as editable gptel text.
 EXTERNAL assigns persistence to the caller.  SUBMITTED and RENDERED are
-runner turn boundaries.  PRESET identifies the local workflow directive
-for older records that omitted a function-valued prompt."
+runner turn boundaries.  PRESET is the local workflow preset for older
+records that omitted context settings or a function-valued prompt."
   (gptel-runner-gptel--check-api)
   (let* ((text (plist-get record :text))
          (end (and (stringp text) (1+ (length text))))
@@ -981,6 +1023,7 @@ for older records that omitted a function-valued prompt."
             (gptel--restore-props bounds)
             (gptel-runner-gptel-restore-submitted-end
              buffer (or submitted (plist-get record :sent-end)) rendered)
+            (gptel-runner-gptel--restore-preset-context preset settings)
             (gptel-runner-gptel-restore-preset-directive buffer preset settings)
             (when narrow (narrow-to-region (car narrow) (cdr narrow)))
             (goto-char position)
@@ -995,9 +1038,10 @@ for older records that omitted a function-valued prompt."
              (kill-buffer buffer)))
          (signal (car err) (cdr err)))))))
 
-(defun gptel-runner-gptel-chat-from-text (text &optional external)
+(defun gptel-runner-gptel-chat-from-text (text &optional external preset)
   "Open native chat TEXT in an independent, editable gptel buffer.
-When EXTERNAL is non-nil, the caller owns the restored chat's persistence."
+When EXTERNAL is non-nil, the caller owns the restored chat's persistence.
+PRESET is the owning workflow's preset when reopening an older node chat."
   (gptel-runner-gptel--check-api)
   (let (settings body)
     (with-temp-buffer
@@ -1018,7 +1062,7 @@ When EXTERNAL is non-nil, the caller owns the restored chat's persistence."
                               gptel-runner-directory gptel-runner-tool-policy-ceiling
                               gptel-agent-instructions-context-paths
                               gptel-agent-use-project-instructions
-                              gptel-confirm-tool-calls gptel-model
+                              gptel-confirm-tool-calls gptel-model gptel-context gptel-use-context
                               gptel--preset gptel--backend-name gptel-system-prompt
                               gptel--tool-names gptel--bounds gptel-max-tokens
                               gptel--num-messages-to-send gptel-temperature))
@@ -1032,11 +1076,11 @@ When EXTERNAL is non-nil, the caller owns the restored chat's persistence."
                          :policy-ceiling (alist-get 'gptel-runner-tool-policy-ceiling settings))
                    record)
            external
-           (plist-get record :submitted-end) (plist-get record :rendered-end)))
-      (gptel-runner-gptel--legacy-chat-from-text settings body external))))
+           (plist-get record :submitted-end) (plist-get record :rendered-end) preset))
+      (gptel-runner-gptel--legacy-chat-from-text settings body external preset))))
 
-(defun gptel-runner-gptel--legacy-chat-from-text (settings body external)
-  "Open a legacy native chat using SETTINGS, BODY and EXTERNAL ownership."
+(defun gptel-runner-gptel--legacy-chat-from-text (settings body external preset)
+  "Open a legacy native chat using SETTINGS, BODY, EXTERNAL ownership and PRESET."
   (let* ((gptel-default-mode
           (pcase (alist-get 'mode settings)
             ('org 'org-mode)
@@ -1064,6 +1108,15 @@ When EXTERNAL is non-nil, the caller owns the restored chat's persistence."
           ;; The native restorer checks for a visited file.  This chat
           ;; stays independent of the snapshot after restoration.
           (let ((buffer-file-name "gptel chat")) (gptel--restore-state))
+          ;; The native reader already applied any saved named preset.
+          ;; An inline workflow preset has no name in this format.
+          (when (and (consp preset) (not gptel--preset))
+            (gptel-runner-gptel--restore-preset-context preset settings))
+          (dolist (key '(gptel-context gptel-use-context))
+            (when-let* ((entry (assq key settings)))
+              (unless (gptel-runner-gptel--setting-p key (cdr entry))
+                (user-error "Invalid saved %s" key))
+              (set (make-local-variable key) (gptel-runner-gptel--chat-data (cdr entry)))))
           (when gptel-use-tools
             ;; Native gptel skips missing tools.  An enabled delegated tool
             ;; still needs its original implementation when a chat reopens.
@@ -1123,8 +1176,8 @@ SOURCE is a live buffer or text returned by `gptel-runner-gptel-chat-text'."
     (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents file))
     (gptel-runner-gptel-chat-from-text (buffer-string))))
 
-(defun gptel-runner-gptel--registered-system-setting (preset &optional parents)
-  "Return (VALUE) for PRESET's system setting, following its PARENTS.
+(defun gptel-runner-gptel--registered-setting (preset keys &optional parents)
+  "Return (VALUE) for PRESET's last setting matching KEYS, following its PARENTS.
 Use only the host registry, without activating hooks or computed settings."
   (unless (member preset parents)
     ;; gptel-agent can advise gptel-get-preset to read definitions from
@@ -1133,13 +1186,25 @@ Use only the host registry, without activating hooks or computed settings."
                   (alist-get preset gptel--known-presets nil nil #'equal)))
           setting)
       (cl-loop for (key value) on spec by #'cddr
-               when (memq key '(:system :system-prompt :system-message))
+               when (memq key keys)
                do (setq setting (list value)))
       (or setting
           ;; gptel applies parents in order, then the preset itself.
           (cl-loop for parent in (reverse (ensure-list (plist-get spec :parents)))
-                   thereis (gptel-runner-gptel--registered-system-setting
-                            parent (cons preset parents)))))))
+                   thereis (gptel-runner-gptel--registered-setting
+                            parent keys (cons preset parents)))))))
+
+(defun gptel-runner-gptel--restore-preset-context (preset settings)
+  "Recover context omitted from legacy SETTINGS using the node's local PRESET."
+  (let ((name (alist-get 'gptel--preset settings)))
+    ;; gptel records a named preset, but leaves no name for an inline plist.
+    (when (if name (equal name preset) (consp preset))
+      (pcase-dolist (`(,key . ,keys) '((gptel-context :context) (gptel-use-context :use-context)))
+        (when-let* (((not (assq key settings)))
+                    (setting (gptel-runner-gptel--registered-setting preset keys)))
+          (set (make-local-variable key)
+               (gptel-runner-gptel--chat-data
+                (gptel-runner-gptel--portable-context-setting key (car setting)))))))))
 
 (defun gptel-runner-gptel-restore-preset-directive (buffer preset settings)
   "Recover an omitted legacy directive in BUFFER from the node's local PRESET.
@@ -1149,7 +1214,8 @@ take precedence.  Install only a locally configured directive function."
     (when-let* ((preset) ((symbolp preset))
                 ((eq preset (alist-get 'gptel--preset settings)))
                 ((not (assq 'gptel-system-prompt settings)))
-                (value (car (gptel-runner-gptel--registered-system-setting preset)))
+                (value (car (gptel-runner-gptel--registered-setting
+                             preset '(:system :system-prompt :system-message))))
                 (directive (if (and (symbolp value) (not (functionp value)))
                                (alist-get value gptel-directives)
                              value))

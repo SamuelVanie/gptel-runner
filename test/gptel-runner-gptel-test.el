@@ -1528,12 +1528,15 @@
     (dolist (mode '(text-mode org-mode))
       (let* ((gptel-default-mode mode)
              (chat (gptel (generate-new-buffer-name "*runner round trip*") nil "My question"))
+             (files '(("notes.txt" :lines ((1 . 2) (4 . 4))) ("photo.png" :mime "image/png")))
              restored)
         (unwind-protect
             (with-current-buffer chat
               (setq-local gptel-model 'runner-test)
               (setq-local default-directory temporary-file-directory)
               (setq-local gptel-confirm-tool-calls t)
+              ;; The live region cannot travel with the file attachments.
+              (setq-local gptel-context (cons (list chat :overlays (list (make-overlay 1 2))) files))
               (setq-local gptel-runner-gptel--submitted-end (point-marker))
               (insert "\n\n" (propertize "The answer" 'gptel 'response) "\nUnsent draft")
               (let* ((before (buffer-string))
@@ -1545,6 +1548,7 @@
                   (should (eq major-mode mode))
                   (should (eq gptel-model 'runner-test))
                   (should gptel-confirm-tool-calls)
+                  (should (equal gptel-context files))
                   (should (equal default-directory (file-name-as-directory temporary-file-directory)))
                   (when (eq mode 'org-mode)
                     (with-temp-buffer
@@ -1570,6 +1574,7 @@
            (text "Q✓answer |tool| think |draft")
            (settings '((gptel--preset . saved) (gptel-model . runner-test)
                        (gptel-system-prompt "System" "Example?" "Example!")
+                       (gptel-context) (gptel-use-context)
                        (gptel-use-tools) (gptel-stream) (gptel-temperature . 0.4)
                        (gptel--request-params :stop ["---" "end"])
                        (gptel-confirm-tool-calls . auto)
@@ -1577,8 +1582,10 @@
                        (gptel-agent--current-agent) (gptel-agent--enabled-skills)))
            ;; Ensure nil values actively override the current host.
            (gptel-stream t) (gptel-use-tools t)
-           (gptel--known-presets '((saved . (:pre error :system "Host replacement"
-                                             :schema "replacement string"))))
+           (gptel-context '("host-file")) (gptel-use-context 'system)
+           (gptel--known-presets
+            '((saved :pre error :system "Host replacement" :schema "replacement string"
+                     :context ("preset-file") :use-context user)))
            (schema '(:type object :properties (:answer (:enum ["yes" "no"]))))
            (bounds '((response (3 9)) (tool (11 15 "call-1")) (ignore (15 17))
                      (reasoning (17 22)) (tool (22 23 nil))))
@@ -1589,7 +1596,7 @@
                              :directory temporary-file-directory :point 4 :narrow '(2 . 26)
                              :sent-end 9 :text text :bounds bounds :backend "runner-test"
                              :tools '(("saved" "lookup")) :settings settings))
-               (legacy (gptel-runner-gptel-chat-from-record record t 3 24))
+               (legacy (gptel-runner-gptel-chat-from-record record t 3 24 'saved))
                native)
           (unwind-protect
               (progn
@@ -1621,6 +1628,8 @@
                     (should (eq gptel-model 'runner-test))
                     (should (equal (gptel-backend-name gptel-backend) "runner-test"))
                     (should (equal gptel-tools (list chosen)))
+                    (should-not gptel-context)
+                    (should-not gptel-use-context)
                     (should-not gptel-use-tools)
                     (should-not gptel-stream)
                     (should (equal gptel--request-params '(:stop ["---" "end"])))
@@ -1634,6 +1643,8 @@
   (let ((base (list :version 1 :name "*runner invalid record*" :directory "/"
                     :mode 'text-mode :point 1 :text "text")))
     (dolist (fields '((:settings ((gptel-system-prompt . ignore)))
+                      (:settings ((gptel-context ("restricted.txt" :bounds (3 . 1)))))
+                      (:settings ((gptel-context ("restricted.txt" :overlays (1 3)))))
                       (:settings ((gptel-use-curl . "/host/executable")))
                       (:settings ((gptel-agent-policy--inherited (restricted . "/"))))
                       (:settings ((gptel-agent--enabled-agents worker)))

@@ -408,7 +408,9 @@ and for nodes that execute without a gptel conversation."
         (pcase (car chat)
           ('gptel-agent
            (setq buffer (gptel-runner-store--open-agent-record (cdr chat) t call)))
-          ('gptel (setq buffer (gptel-runner-gptel-chat-from-text (cdr chat) t)))
+          ('gptel (setq buffer (gptel-runner-gptel-chat-from-text
+                                (cdr chat) t (gptel-runner-agent-preset
+                                              (gptel-runner-call-agent call)))))
           (_ (user-error "Unknown saved chat format %S" (car chat))))
         (with-current-buffer buffer
           (setq-local default-directory (gptel-runner-call-workspace call)))
