@@ -151,18 +151,29 @@
       (user-error "Background call no longer exists"))
     (list run call target)))
 
-(defun gptel-runner-jobs-ui--display (name data &optional target)
-  "Display DATA read-only in buffer NAME with optional external TARGET."
+(defun gptel-runner-jobs-ui--set-target (target)
+  "Attach the background action menu for TARGET to this inspection buffer."
+  (setq-local gptel-runner-background--target target)
+  (use-local-map (copy-keymap (current-local-map)))
+  (local-set-key (kbd "?") #'gptel-runner-background-menu))
+
+(defun gptel-runner-jobs-ui--display (name data &optional target file)
+  "Display DATA read-only in buffer NAME with optional external TARGET.
+When FILE is supplied, show its text directly without parsing it or
+activating its major mode or file-local settings."
   (let ((buffer (get-buffer-create name)))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert (pp-to-string data))
         (special-mode)
-        (setq-local gptel-runner-background--target target)
-        (when target
-          (use-local-map (copy-keymap (current-local-map)))
-          (local-set-key (kbd "?") #'gptel-runner-background-menu))
+        (if file
+            (let ((coding-system-for-read 'utf-8-unix))
+              (insert-file-contents file)
+              (setq-local truncate-lines t
+                          header-line-format (list " Saved data · " file)))
+          (let ((print-circle t)) (insert (pp-to-string data))))
+        (when target (gptel-runner-jobs-ui--set-target target))
+        (set-buffer-modified-p nil)
         (goto-char (point-min))))
     (pop-to-buffer buffer)))
 
@@ -178,21 +189,30 @@
       (user-error "Invocation artifact is unavailable: %s" relative))
     path))
 
+(defun gptel-runner-jobs-ui--large-record (run relative)
+  "Return the path to RUN's RELATIVE record if too large for pretty printing."
+  (when-let* ((relative)
+              (path (gptel-runner-jobs-ui--artifact-path run relative)))
+    (when (> (file-attribute-size (file-attributes path)) (* 256 1024))
+      path)))
+
 (defun gptel-runner-background-inspect ()
   "Inspect the selected background run or call without starting execution."
   (interactive)
-  (pcase-let ((`(,run ,call ,target) (gptel-runner-jobs-ui--selection)))
+  (pcase-let* ((`(,run ,call ,target) (gptel-runner-jobs-ui--selection))
+               (file (gptel-runner-jobs-ui--large-record run (plist-get call :record))))
     (gptel-runner-jobs-ui--display
      (format "*gptel-runner background:%s*" (plist-get run :id))
-     (if call (gptel-runner-invocation-call run call) run) target)))
+     (unless file (if call (gptel-runner-invocation-call run call) run)) target file)))
 
 (defun gptel-runner-background-outputs ()
   "Inspect saved outputs for the selected background invocation."
   (interactive)
-  (pcase-let ((`(,run ,_call ,target) (gptel-runner-jobs-ui--selection)))
+  (pcase-let* ((`(,run ,_call ,target) (gptel-runner-jobs-ui--selection))
+               (file (gptel-runner-jobs-ui--large-record run (plist-get run :outputs-file))))
     (gptel-runner-jobs-ui--display
      (format "*gptel-runner outputs:%s*" (plist-get run :id))
-     (gptel-runner-outputs run) target)))
+     (unless file (gptel-runner-outputs run)) target file)))
 
 (defun gptel-runner-background-commands ()
   "Inspect submitted command receipts for the selected invocation."
@@ -271,17 +291,45 @@ at point."
         (read-only-mode 1)
         (setq-local gptel-runner-background--target target)))))
 
-(defun gptel-runner-background-visit (&optional target)
-  "Visit TARGET's controls for pending interactions, or its available chat.
-TARGET defaults to the selected background run or node."
-  (interactive)
+(defun gptel-runner-jobs-ui--final-result (run call target)
+  "Show RUN's final text result for CALL or its run row TARGET, if available."
+  (when-let* (((eq (plist-get run :state) 'succeeded))
+              (last (car (last (plist-get run :calls))))
+              ((or (null call) (eq call last)))
+              ((eq (plist-get last :state) 'succeeded))
+              (record (plist-get last :record))
+              (id (plist-get run :id))
+              (name (format "*gptel-runner background result:%s*" id)))
+    (if-let* ((file (gptel-runner-jobs-ui--large-record run record)))
+        (gptel-runner-jobs-ui--display name nil target file)
+      (when-let* ((text (plist-get (gptel-runner-invocation-call run last) :result))
+                  ((stringp text)))
+        (gptel-runner-ui--show-result
+         name (plist-get last :node) text
+         (when (or (plist-get last :chat) (plist-get last :transcript))
+           (lambda ()
+             (gptel-runner-background-transcript
+              (gptel-runner-jobs-ui--selection
+               (list 'background-call id (plist-get last :epoch) (plist-get last :id)))))))
+        (gptel-runner-jobs-ui--set-target target)
+        (setq-local header-line-format "  ? Actions   ? w Worker controls   q Back")
+        t))))
+
+(defun gptel-runner-background-visit (&optional target prefer-result)
+  "Visit TARGET's pending interactions, chat or controls.
+TARGET defaults to the selected background run or node.  With PREFER-RESULT,
+as on the dashboard, prefer the completed run's last text result to its chat."
+  (interactive (list nil t))
   (let* ((selection (gptel-runner-jobs-ui--selection target))
          (run (car selection))
          (call (nth 1 selection)))
-    (if (and call (or (plist-get call :chat) (plist-get call :transcript))
-             (not (gptel-runner-jobs-ui--call-interactions run call)))
-        (gptel-runner-background-transcript selection)
-      (gptel-runner-background-open (nth 2 selection)))))
+    (cond
+     ((and call (gptel-runner-jobs-ui--call-interactions run call))
+      (gptel-runner-background-open (nth 2 selection)))
+     ((and prefer-result (gptel-runner-jobs-ui--final-result run call (nth 2 selection))))
+     ((and call (or (plist-get call :chat) (plist-get call :transcript)))
+      (gptel-runner-background-transcript selection))
+     (t (gptel-runner-background-open (nth 2 selection))))))
 
 (defun gptel-runner-background-child-transcripts ()
   "Open a child transcript published by the selected background node or run."
@@ -305,11 +353,9 @@ TARGET defaults to the selected background run or node."
   "Open the persisted event journal for the selected invocation."
   (interactive)
   (pcase-let ((`(,run ,_call ,target) (gptel-runner-jobs-ui--selection)))
-    (let ((path (gptel-runner-jobs-ui--artifact-path run "events.el"))
-          (enable-local-variables nil) (enable-local-eval nil))
-      (pop-to-buffer (find-file-noselect path))
-      (read-only-mode 1)
-      (setq-local gptel-runner-background--target target))))
+    (gptel-runner-jobs-ui--display
+     (format "*gptel-runner background events:%s*" (plist-get run :id))
+     nil target (gptel-runner-jobs-ui--artifact-path run "events.el"))))
 
 (defun gptel-runner-jobs-ui--visit-message-node (run epoch node)
   "Open the published conversation for NODE in RUN at or before EPOCH."
@@ -414,10 +460,29 @@ publication order, reserving literal names even when they resemble labels."
     (unless arguments (user-error "No budget addition requested"))
     arguments))
 
+(defun gptel-runner-jobs-ui--can-act-p (operation run call)
+  "Whether OPERATION fits the published state of RUN and selected CALL."
+  (pcase operation
+    ('steer (and (eq (plist-get call :kind) 'agent)
+                 (equal (plist-get call :epoch) (plist-get run :epoch))
+                 (memq (plist-get call :state)
+                       '(running waiting-tool waiting-confirmation retry-wait))))
+    ('retry (memq (plist-get run :state) '(failed blocked stalled cancelled)))
+    ((or 'rerun 'continue)
+     (memq (plist-get run :state) '(succeeded failed blocked stalled cancelled)))
+    (_ t)))
+
+(defun gptel-runner-jobs-ui--available-p (operation)
+  "Check OPERATION against the current background dashboard selection."
+  (ignore-errors
+    (pcase-let ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection)))
+      (gptel-runner-jobs-ui--can-act-p operation run call))))
+
 (defun gptel-runner-background-command (operation &optional arguments)
   "Send OPERATION with ARGUMENTS to the selected invocation's worker.
 When ARGUMENTS is nil, read the arguments needed by OPERATION.  The returned
 receipt acknowledges submission; only the worker can acknowledge application.
+The `rerun' action launches and returns a separate invocation instead.
 Question and approval actions open the node panel for review before submission."
   (interactive
    (list (intern
@@ -425,41 +490,54 @@ Question and approval actions open the node panel for review before submission."
            "Background action: "
            gptel-runner-jobs--operations
            nil t))))
-  (if (memq operation '(approve approve-all deny reject answer cancel-questions))
-      (gptel-runner-background-open)
-    (pcase-let* ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection))
-		 (arguments (copy-sequence arguments)))
-      (when (memq operation '(pause-call cancel-call feedback accept revoke-outside))
-	(unless call (user-error "Select a background call for this action")))
-      (unless arguments
-	(setq arguments
-              (pcase operation
-		('resume (list :feedback (read-string "Resume feedback: ")))
-		('feedback (list :feedback (read-string "Feedback for the agent: ")))
-		('accept (let ((text (read-string
-                                      "Accepted result (empty uses latest response): ")))
-                           (unless (string-empty-p text) (list :result text))))
-		('retry (append
-			 (when call (list :from-node (plist-get call :node)))
-			 (list :feedback (read-string "Retry feedback: "))))
-		('continue (list :observation (read-string "Observation and new goal: ")
-				 :reset-budget
-				 (y-or-n-p "Reset consumed budget for this cycle? ")))
-		('extend (gptel-runner-jobs-ui--budget-additions))
-		('extend-repeat
-		 (list :node (intern (read-string "Repeat node: "))
-                       :additional-iterations (read-number "Additional iterations: " 1)))
-		('decision (list :text (read-string "Workflow decision: ")
-				 :reason (read-string "Rationale (optional): "))))))
-      (when (and call (memq operation '(pause-call cancel-call feedback accept revoke-outside)))
-	(setq arguments (plist-put arguments :call-id (plist-get call :id))
-              arguments (plist-put arguments :call-epoch (plist-get call :epoch))))
-      (when (eq operation 'revoke-outside)
-	(setq arguments (plist-put arguments :generation (plist-get call :generation))))
-      (let ((receipt (gptel-runner-job-command run operation arguments)))
-	(message "Background command %s: %s"
-		 (plist-get receipt :id) (or (plist-get receipt :status) 'queued))
-	receipt))))
+  (pcase operation
+    ('rerun (gptel-runner-background-rerun))
+    ((or 'approve 'approve-all 'deny 'reject 'answer 'cancel-questions)
+     (gptel-runner-background-open))
+    (_ (gptel-runner-jobs-ui--submit operation arguments))))
+
+(defun gptel-runner-jobs-ui--submit (operation arguments)
+  "Submit worker OPERATION, prompting for any omitted ARGUMENTS."
+  (pcase-let* ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection))
+               (target-call (memq operation '(pause-call cancel-call feedback steer accept revoke-outside)))
+               (arguments (copy-sequence arguments)))
+    (when target-call
+      (unless call (user-error "Select a background call for this action")))
+    (unless (gptel-runner-jobs-ui--can-act-p operation run call)
+      (user-error "Cannot %s the selected background work in its current state" operation))
+    (unless arguments
+      (setq arguments
+            (pcase operation
+	      ('resume (list :feedback (read-string "Resume feedback: ")))
+	      ('feedback (list :feedback (read-string "Feedback for the agent: ")))
+              ('steer (list :text (read-string "Steer the running agent: ")))
+	      ('accept (let ((text (read-string
+                                    "Accepted result (empty uses latest response): ")))
+                         (unless (string-empty-p text) (list :result text))))
+	      ('retry (append
+		       (when call (list :from-node (plist-get call :node)))
+		       (list :feedback (read-string "Retry feedback: "))))
+              ('continue
+               (append (gptel-runner-ui--read-continuation
+                        (or (plist-get run :goal)
+                            (plist-get (plist-get (plist-get run :job) :arguments) :goal)))
+                       (list :reset-budget
+                             (y-or-n-p "Reset consumed budget for this cycle? "))))
+	      ('extend (gptel-runner-jobs-ui--budget-additions))
+	      ('extend-repeat
+	       (list :node (intern (read-string "Repeat node: "))
+                     :additional-iterations (read-number "Additional iterations: " 1)))
+	      ('decision (list :text (read-string "Workflow decision: ")
+			       :reason (read-string "Rationale (optional): "))))))
+    (when target-call
+      (setq arguments (plist-put arguments :call-id (plist-get call :id))
+            arguments (plist-put arguments :call-epoch (plist-get call :epoch))))
+    (when (memq operation '(steer revoke-outside))
+      (setq arguments (plist-put arguments :generation (plist-get call :generation))))
+    (let ((receipt (gptel-runner-job-command run operation arguments)))
+      (message "Background command %s: %s"
+	       (plist-get receipt :id) (or (plist-get receipt :status) 'queued))
+      receipt)))
 
 (defun gptel-runner-background-pause ()
   "Pause the selected invocation in its worker."
@@ -482,12 +560,21 @@ Question and approval actions open the node panel for review before submission."
   (interactive) (gptel-runner-background-command 'continue))
 
 (defun gptel-runner-background-rerun ()
-  "Rerun the selected finished invocation from its first step."
-  (interactive) (gptel-runner-background-command 'rerun))
+  "Launch a new invocation from the first step of the selected run."
+  (interactive)
+  (let* ((new (gptel-runner-job-rerun (car (gptel-runner-jobs-ui--selection))))
+         (id (plist-get new :id)))
+    (gptel-runner-ui--select-new-run (list 'background-run id))
+    (message "New background run %s (%s)" id (plist-get new :state))
+    new))
 
 (defun gptel-runner-background-extend ()
   "Extend the invocation's finite budgets."
   (interactive) (gptel-runner-background-command 'extend))
+
+(defun gptel-runner-background-steer ()
+  "Queue instructions for the selected running agent in its worker."
+  (interactive) (gptel-runner-background-command 'steer))
 
 (defun gptel-runner-background-feedback ()
   "Ask the selected agent to revise its response."
@@ -593,12 +680,17 @@ With prefix argument DELETE-CHECKPOINTS, also delete recovery checkpoints."
    ["Run"
     ("P" "Pause" gptel-runner-background-pause)
     ("r" "Resume" gptel-runner-background-resume)
-    ("t" "Retry / retry node" gptel-runner-background-retry)
-    ("R" "Rerun with same goal" gptel-runner-background-rerun)
-    ("c" "Continue" gptel-runner-background-continue)
+    ("t" "Retry checkpoint / node" gptel-runner-background-retry
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'retry)))
+    ("R" "New run from start" gptel-runner-background-rerun
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'rerun)))
+    ("c" "Continue with goal/context" gptel-runner-background-continue
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'continue)))
     ("b" "Extend budgets" gptel-runner-background-extend)
     ("K" "Cancel" gptel-runner-background-cancel)]
    ["Interaction"
+    ("S" "Steer running agent" gptel-runner-background-steer
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'steer)))
     ("f" "Agent feedback" gptel-runner-background-feedback)
     ("a" "Accept response" gptel-runner-background-accept)
     ("y" "Review pending tools" gptel-runner-background-approve)
@@ -617,7 +709,7 @@ With prefix argument DELETE-CHECKPOINTS, also delete recovery checkpoints."
   "Handle ACTION for external dashboard ROW and report whether handled."
   (when (gptel-runner-jobs-ui--target row)
     (pcase action
-      ('open (gptel-runner-background-visit row) t)
+      ('open (gptel-runner-background-visit row t) t)
       ('menu (call-interactively #'gptel-runner-background-menu) t))))
 
 (defun gptel-runner-jobs-ui--schedule (job)

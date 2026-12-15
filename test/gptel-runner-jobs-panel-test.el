@@ -266,5 +266,21 @@
       (should (eq buffer (current-buffer)))
       (should (eq (caar sent) 'accept)))))
 
+(ert-deftest gptel-runner-panel-approve-one-displayed-folder ()
+  (gptel-runner-panel-test--with-panel
+    (should-not (search-forward "remember folder" nil t))
+    (setf (plist-get run :interactions)
+          (list (append first '(:outside-folders ("/outside/" "/second/"))) second))
+    (gptel-runner-panel-refresh)
+    (search-forward "Approve + remember folder /outside/")
+    (button-activate (button-at (1- (point))))
+    (should (equal sent '((approve :call-id "c1" :call-epoch 2 :generation 3
+                                  :interaction-id "i1" :allow-folder "/outside/"))))
+    (let ((args (cdar sent)))
+      (gptel-runner-jobs--validate-command-arguments 'approve args)
+      (should-error (gptel-runner-jobs--validate-command-arguments
+                     'approve (append args '(:allow-outside t))))
+      (should-error (gptel-runner-jobs--validate-command-arguments 'reject args)))))
+
 (provide 'gptel-runner-jobs-panel-test)
 ;;; gptel-runner-jobs-panel-test.el ends here

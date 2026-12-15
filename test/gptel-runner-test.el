@@ -678,6 +678,30 @@
         (should (equal "original" (gptel-runner-get run 'draft)))
         (should (equal "complete" (gptel-runner-get run 'final)))))))
 
+(ert-deftest gptel-runner-continue-adds-context-to-unfinished-question ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'author)
+    (gptel-runner-register-agent 'editor)
+    (let ((driver (gptel-runner-fake-driver-create)))
+      (gptel-runner-fake-queue driver 'author '(:value "original") '(:value "details"))
+      (gptel-runner-fake-queue driver 'editor
+                               '(:status follow-up :value "Which version?")
+                               '(:value "complete"))
+      (let ((run (gptel-runner-start
+                  (gptel-runner-sequence
+                   (gptel-runner-test--step 'draft 'author 'draft)
+                   (gptel-runner-test--step 'edit 'editor 'final))
+                  :driver driver :max-calls 2 :goal "Edit")))
+        (should (eq 'failed (gptel-runner-run-state run)))
+        (gptel-runner-continue run "Edit the release notes" :additional-calls 2
+                               :context '("Version 2" "Skip the appendix"))
+        (should (eq 'succeeded (gptel-runner-run-state run)))
+        (let ((calls (gptel-runner-fake-driver-starts driver)))
+          (gptel-runner-test--assert-text-order
+           (gptel-runner-call-prompt (nth 2 calls))
+           '("Version 2" "Skip the appendix" "Which version?" "Edit the release notes")))
+        (should (equal "original" (gptel-runner-get run 'draft)))))))
+
 (ert-deftest gptel-runner-empty-output-is-repaired-before-handoff ()
   (gptel-runner-test--isolated
     (gptel-runner-register-agent 'planner :preset 'p)
@@ -1488,7 +1512,82 @@
                     (implementation . "old implementation")))))
         (should (= (gptel-runner-test--event-count run 'run-continued) 1))))))
 
-(ert-deftest gptel-runner-rerun-from-failed-snapshot-keeps-goal-and-repeats-prefix ()
+(ert-deftest gptel-runner-rerun-dashboard-keeps-original-snapshot-and-inputs ()
+  (gptel-runner-test--isolated
+    (let ((gptel-runner-snapshot-directory (make-temp-file "rerun-" t))
+          (gptel-runner-dashboard-entry-functions nil)
+          (gptel-runner-dashboard-refresh-interval nil)
+          (attempt 0) seen)
+      (unwind-protect
+          (progn
+            (gptel-runner-defworkflow separate-runs (:persist t)
+              (gptel-runner-elisp-step
+               :id 'build :save-as 'project
+               :function (lambda (run _node)
+                           (push (gptel-runner-get run 'project) seen)
+                           (cl-incf attempt))))
+            (let* ((old (gptel-runner-start 'separate-runs :goal "Build it"
+                                            :context "Keep this" :inputs '((project . "Input"))))
+                   (file (gptel-runner-run-snapshot-file old)))
+              (gptel-runner-record-decision old "Old decision")
+              (gptel-runner-put old 'temporary "Old output")
+              (gptel-runner-forget-run old)
+              (setq old (gptel-runner-load-run file))
+              (with-temp-buffer
+                (gptel-runner-dashboard-mode)
+                (gptel-runner-ui--select-new-run (list 'run (gptel-runner-run-id old)))
+                (let* ((new (gptel-runner-dashboard-rerun))
+                       (new-file (gptel-runner-run-snapshot-file new)))
+                  (should (eq new (gptel-runner-ui--run-at-point)))
+                  (should (= (length (gptel-runner-list-runs)) 2))
+                  (should-not (equal (gptel-runner-run-id old) (gptel-runner-run-id new)))
+                  (should (equal (gptel-runner-run-goal new) "Build it"))
+                  (should (equal (plist-get (gptel-runner-run-options new) :context) "Keep this"))
+                  (should (equal seen '("Input" "Input")))
+                  (should (equal (gptel-runner-get old 'project) 1))
+                  (should (equal (gptel-runner-get new 'project) 2))
+                  (should-not (gptel-runner-get new 'temporary))
+                  (should-not (gptel-runner-decisions new))
+                  (should-not (gptel-runner-continuations old))
+                  (should-not (equal file new-file))
+                  (gptel-runner-store-flush-pending)
+                  (should (file-exists-p new-file))
+                  (should (equal 1 (cdr (assq 'project
+                                             (plist-get (plist-get (gptel-runner-store--read-file file)
+                                                                   :run) :blackboard)))))))))
+        (delete-directory gptel-runner-snapshot-directory t)))))
+
+(ert-deftest gptel-runner-continue-revises-checkpoint-goal-and-context ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let ((driver (gptel-runner-fake-driver-create)) prompt)
+      (gptel-runner-fake-queue driver 'worker '(:status permanent)
+                               (lambda (call)
+                                 (setq prompt (gptel-runner-call-prompt call))
+                                 '(:value "Revised")))
+      (let* ((steps 0)
+             (run (gptel-runner-start
+                   (gptel-runner-sequence
+                    (gptel-runner-elisp-step :function (lambda (_run _node) (cl-incf steps)))
+                    (gptel-runner-test--step 'write 'worker 'report))
+                   :driver driver :context "Original context" :goal "Original goal"))
+             (answers '("New goal" "Extra one" "Extra two" "")))
+        (should (eq 'failed (gptel-runner-run-state run)))
+        (should-error (gptel-runner-continue run "Discard" :context '(:bad 1)) :type 'user-error)
+        (should (equal "Original goal" (gptel-runner-run-goal run)))
+        (cl-letf (((symbol-function 'gptel-runner-ui--run-at-point) (lambda () run))
+                  ((symbol-function 'read-string) (lambda (&rest _) (pop answers)))
+                  ((symbol-function 'completing-read) (lambda (&rest _) "keep remaining"))
+                  ((symbol-function 'revert-buffer) #'ignore))
+          (gptel-runner-dashboard-continue-run))
+        (should (equal 1 steps))
+        (should (equal (gptel-runner-list-runs) (list run)))
+        (should (eq 'succeeded (gptel-runner-run-state run)))
+        (should (equal "New goal" (gptel-runner-run-goal run)))
+        (gptel-runner-test--assert-text-order
+         prompt '("Original context" "Extra one" "Extra two" "Original goal" "New goal"))))))
+
+(ert-deftest gptel-runner-rerun-in-place-from-failed-snapshot-keeps-goal-and-repeats-prefix ()
   (gptel-runner-test--isolated
     (let ((gptel-runner-snapshot-directory (make-temp-file "runner-rerun-" t))
           (driver (gptel-runner-fake-driver-create))
@@ -1515,7 +1614,7 @@
               (gptel-runner-record-decision run "Use SQLite" "Existing storage")
               (gptel-runner-forget-run run)
               (setq run (gptel-runner-load-run file nil driver))
-              (gptel-runner-rerun run)
+              (gptel-runner-rerun run :in-place t)
               (should (eq (gptel-runner-run-state run) 'succeeded))
               (should-not (gptel-runner-run-goal run))
               (should (equal (gptel-runner-get run 'project) "Widget"))
@@ -2995,11 +3094,13 @@
                '(("e" . gptel-runner-dashboard-inspect-events)
                  ("v" . gptel-runner-dashboard-visit-worker)
                  ("p" . gptel-runner-dashboard-pause-call)
+                 ("S" . gptel-runner-dashboard-steer)
                  ("a" . gptel-runner-dashboard-complete-call)
                  ("k" . gptel-runner-dashboard-abort-call)
                  ("P" . gptel-runner-dashboard-pause-run)
                  ("r" . gptel-runner-dashboard-resume-run)
                  ("t" . gptel-runner-dashboard-retry-run)
+                 ("R" . gptel-runner-dashboard-rerun)
                  ("T" . gptel-runner-dashboard-retry-node)
                  ("b" . gptel-runner-dashboard-extend-run)
                  ("c" . gptel-runner-dashboard-continue-run)

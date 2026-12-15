@@ -214,6 +214,27 @@
       (should-error (gptel-runner-background-command 'cancel-call)
                     :type 'user-error))))
 
+(ert-deftest gptel-runner-jobs-ui-steer-targets-only-the-selected-live-turn ()
+  (let* ((run (copy-tree '(:id "job" :epoch 2 :state running
+                           :calls ((:id "read" :kind agent :epoch 2 :generation 3
+                                        :state waiting-tool)))))
+         (gptel-runner-background--target '(background-call "job" 2 "read"))
+         sent)
+    (cl-letf (((symbol-function 'gptel-runner-invocation-get) (lambda (_) run))
+              ((symbol-function 'read-string) (lambda (&rest _) "Change course"))
+              ((symbol-function 'gptel-runner-job-command)
+               (lambda (_run operation args)
+                 (push (cons operation args) sent)
+                 '(:id "cmd" :status queued))))
+      (gptel-runner-background-steer)
+      (should (equal sent '((steer :text "Change course" :call-id "read"
+                                    :call-epoch 2 :generation 3))))
+      (setf (plist-get run :epoch) 3)
+      (should-error (gptel-runner-background-steer) :type 'user-error)
+      (setf (plist-get run :state) 'succeeded)
+      (should-error (gptel-runner-background-retry) :type 'user-error)
+      (should (length= sent 1)))))
+
 (ert-deftest gptel-runner-jobs-ui-historical-retry-targets-node-not-dead-call ()
   (let ((run '(:id "invocation-1" :epoch 2 :state failed
                :calls ((:id "call-2" :epoch 1 :node inspect :state succeeded))))

@@ -67,7 +67,8 @@
 
 (defun gptel-runner-panel--submit (run call interactions operation &optional outside answers)
   "Submit OPERATION for displayed INTERACTIONS on CALL in RUN.
-OUTSIDE requests a conversation-scoped file grant.  ANSWERS accompany `answer'."
+OUTSIDE is t for all outside paths or one displayed folder for `approve'.
+ANSWERS accompany `answer'."
   (let* ((ids (mapcar (lambda (item) (plist-get item :id)) interactions))
          (arguments (list :call-id (plist-get call :id)
                           :call-epoch (plist-get call :epoch)
@@ -85,7 +86,10 @@ OUTSIDE requests a conversation-scoped file grant.  ANSWERS accompany `answer'."
       ((or 'approve 'reject 'answer 'cancel-questions)
        (setq arguments (append arguments (list :interaction-id (car ids))))
        (when answers (setq arguments (append arguments (list :answers answers))))
-       (when outside (setq arguments (append arguments '(:allow-outside t))))))
+       (when outside
+         (setq arguments (append arguments (if (stringp outside)
+                                               (list :allow-folder outside)
+                                             '(:allow-outside t)))))))
     (let ((receipt (gptel-runner-job-command run operation arguments)))
       (push (list :ids ids :node (plist-get call :node) :operation operation :receipt receipt)
             gptel-runner-panel--receipts)
@@ -96,9 +100,11 @@ OUTSIDE requests a conversation-scoped file grant.  ANSWERS accompany `answer'."
   "Send a non-approval OPERATION for CALL in RUN and keep its receipt inline."
   (let* ((gptel-runner-background--target (gptel-runner-panel--target run call))
          (receipt (gptel-runner-background-command operation)))
-    (push (list :node (plist-get call :node) :operation operation :receipt receipt)
-          gptel-runner-panel--receipts)
-    (gptel-runner-panel-refresh)))
+    (if (eq operation 'rerun)
+        (gptel-runner-background-open (gptel-runner-panel--target receipt nil))
+      (push (list :node (plist-get call :node) :operation operation :receipt receipt)
+            gptel-runner-panel--receipts)
+      (gptel-runner-panel-refresh))))
 
 (defun gptel-runner-panel--links (run call)
   "Insert inspection links and available controls for CALL in RUN."
@@ -128,13 +134,17 @@ OUTSIDE requests a conversation-scoped file grant.  ANSWERS accompany `answer'."
                   ((memq state '(paused waiting-feedback))
                    '(("Send feedback" . feedback) ("Accept response" . accept)))
                   ((not (memq state gptel-runner-terminal-states))
-                   '(("Pause for feedback" . pause-call) ("Cancel node" . cancel-call))))
+                   (append
+                    (when (gptel-runner-jobs-ui--can-act-p 'steer run call)
+                      '(("Steer agent" . steer)))
+                    '(("Pause for feedback" . pause-call) ("Cancel node" . cancel-call)))))
                (cond
                 ((eq state 'paused) '(("Resume run" . resume)))
                 ((memq state '(failed blocked stalled cancelled))
-                 '(("Retry run" . retry) ("Rerun with same goal" . rerun)))
+                 '(("Retry checkpoint" . retry) ("Continue with goal/context" . continue)
+                   ("New run from start" . rerun)))
                 ((eq state 'succeeded)
-                 '(("Continue with a new goal" . continue) ("Rerun with same goal" . rerun)))
+                 '(("Continue with goal/context" . continue) ("New run from start" . rerun)))
                 ((memq state '(running ready waiting-confirmation waiting-tool waiting-feedback))
                  '(("Pause run" . pause) ("Cancel run" . cancel))))))
       (let ((operation (cdr spec)))
@@ -168,7 +178,7 @@ OUTSIDE requests a conversation-scoped file grant.  ANSWERS accompany `answer'."
         (when outside
           (insert "\n")
           (gptel-runner-panel--button
-           "Approve all + allow outside paths" (list (plist-get call :id) 'outside) allow)
+           "Approve all + allow all outside paths" (list (plist-get call :id) 'outside) allow)
           (when (equal gptel-runner-background--target (gptel-runner-panel--target run call))
             (push (cons 'outside allow) gptel-runner-panel--actions))
           (insert "\nAllow future outside file operations in the requesting conversations.\n"
@@ -192,8 +202,12 @@ OUTSIDE requests a conversation-scoped file grant.  ANSWERS accompany `answer'."
        "Deny once" (list id 'deny)
        (lambda () (gptel-runner-panel--submit run call (list interaction) 'deny)))
       (when (plist-get interaction :outside-access)
+        (gptel-runner-ui--insert-folder-buttons
+         interaction (lambda (folder)
+                       (gptel-runner-panel--submit run call (list interaction) 'approve folder)))
+        (insert "\n  ")
         (gptel-runner-panel--button
-         "Approve + allow outside paths" (list id 'outside)
+         "Approve + allow all outside paths" (list id 'outside)
          (lambda () (gptel-runner-panel--submit run call (list interaction) 'approve t))))
       (gptel-runner-panel--button
        "Reject & cancel node" (list id 'reject)
@@ -324,18 +338,24 @@ OUTSIDE requests a conversation-scoped file grant.  ANSWERS accompany `answer'."
            (lambda () (gptel-runner-background-open (gptel-runner-panel--target run nil))))
           (insert "\n\n")
           (gptel-runner-panel--call run call)
-          (when-let* ((record (gptel-runner-invocation-call run call)))
-            (dolist (spec '((:workspace . "Workspace") (:prompt . "Task")
-                            (:result . "Result") (:error . "Error")))
-              (when-let* ((value (plist-get record (car spec))))
-                (insert (propertize (concat (cdr spec) "\n") 'face 'bold)
-                        (if (stringp value) value (pp-to-string value)) "\n\n")))))
+          ;; Do not parse a large task and result again on every timer tick.
+          (if (gptel-runner-jobs-ui--large-record run (plist-get call :record))
+              (gptel-runner-panel--button
+               "Open saved call details" 'details #'gptel-runner-background-inspect)
+            (when-let* ((record (gptel-runner-invocation-call run call)))
+              (dolist (spec '((:workspace . "Workspace") (:prompt . "Task")
+                              (:result . "Result") (:error . "Error")))
+                (when-let* ((value (plist-get record (car spec))))
+                  (insert (propertize (concat (cdr spec) "\n") 'face 'bold)
+                          (if (stringp value) value
+                            (let ((print-circle t)) (pp-to-string value)))
+                          "\n\n"))))))
       (gptel-runner-panel--links run nil)
       (dolist (item (plist-get run :calls))
         (let ((target (gptel-runner-panel--target run item)))
           (gptel-runner-panel--button
            (format "Open %s" (plist-get item :node)) target
-           (lambda () (gptel-runner-background-visit target)))
+           (lambda () (gptel-runner-background-visit target t)))
           (insert (format " · %s · " (or (plist-get item :agent) "Elisp")))
           (insert (gptel-runner-ui--state (plist-get item :state)))
           (when-let* ((pending (gptel-runner-jobs-ui--call-interactions run item)))

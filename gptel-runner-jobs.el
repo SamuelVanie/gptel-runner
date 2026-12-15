@@ -27,6 +27,7 @@
 (declare-function gptel-runner-gptel-revoke-outside-access "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-interaction-pending-p "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-feedback "gptel-runner-gptel")
+(declare-function gptel-runner-steer "gptel-runner-gptel")
 (declare-function gptel-runner-complete-call-from-buffer "gptel-runner-gptel")
 (declare-function gptel-agent-update "gptel-agent")
 
@@ -118,7 +119,7 @@ On Windows the default is `gptel-runner-windows-scheduler-arguments'."
   "Could not confirm that a background worker stopped")
 (define-error 'gptel-runner-job-storage-error "Background job storage failed")
 (defconst gptel-runner-jobs--operations
-  '(pause resume cancel retry rerun continue extend extend-repeat decision
+  '(pause resume cancel retry rerun continue extend extend-repeat decision steer
 	  pause-call cancel-call feedback accept approve approve-all deny reject answer cancel-questions
           revoke-outside))
 
@@ -1290,6 +1291,26 @@ invocation is recorded as skipped without starting another worker."
                (signal (car err) (cdr err)))))
     invocation))
 
+(defun gptel-runner-job-rerun (invocation)
+  "Launch a separate worker invocation from finished INVOCATION or its ID.
+Use the job revision captured for this invocation, including its inputs,
+and carry forward changes to the goal, context and budget limits.  Leave
+the original checkpoint and the scheduled job definition untouched."
+  (let* ((gptel-runner-job-directory
+          (or (and (listp invocation) (plist-get invocation :root))
+              gptel-runner-job-directory))
+         (source (gptel-runner-invocation-get
+                  (if (stringp invocation) invocation (plist-get invocation :id))))
+         (job (copy-tree (plist-get source :job) t))
+         (arguments (plist-get job :arguments)))
+    (unless (and job (eq (plist-get source :phase) 'closed)
+                 (memq (plist-get source :state) '(succeeded failed blocked stalled cancelled)))
+      (user-error "Select a finished background run"))
+    (dolist (key '(:goal :context :max-requests :max-calls :max-duration))
+      (when (plist-member source key)
+        (setq arguments (plist-put arguments key (plist-get source key)))))
+    (gptel-runner-job-run (plist-put job :arguments arguments) 'rerun)))
+
 (defun gptel-runner-jobs--receipt-file (invocation id)
   "Return receipt path for command ID in INVOCATION."
   (expand-file-name (concat "receipts/" (gptel-runner-jobs--valid-id id) ".el")
@@ -1328,16 +1349,17 @@ invocation is recorded as skipped without starting another worker."
             ('resume '(:feedback))
             ('retry '(:from-node :feedback))
             ('rerun '(:reset-budget))
-            ('continue (append '(:observation :reset-budget) budgets))
+            ('continue (append '(:observation :context :reset-budget) budgets))
             ('extend budgets)
             ('extend-repeat (append '(:node :additional-iterations) budgets))
             ('decision '(:text :reason))
             ((or 'pause-call 'cancel-call) call-keys)
             ('feedback (cons :feedback call-keys))
+            ('steer (append '(:text :generation) call-keys))
             ('accept (cons :result call-keys))
             ('answer (append '(:interaction-id :generation :answers) call-keys))
             ('cancel-questions (append '(:interaction-id :generation) call-keys))
-            ('approve (append '(:interaction-id :generation :allow-outside) call-keys))
+            ('approve (append '(:interaction-id :generation :allow-outside :allow-folder) call-keys))
             ('approve-all (append '(:interaction-ids :generation :allow-outside) call-keys))
             ('deny (append '(:interaction-ids :generation) call-keys))
             ('revoke-outside (cons :generation call-keys))
@@ -1350,12 +1372,12 @@ invocation is recorded as skipped without starting another worker."
              (unless
                  (pcase key
                    ((or :feedback :result :reason) (or (null value) (stringp value)))
-                   ((or :text :observation :call-id :interaction-id)
+                   ((or :text :observation :call-id :interaction-id :allow-folder)
                     (and (stringp value) (not (string-empty-p value))))
                    ((or :node :from-node)
                     (or (symbolp value) (stringp value) (integerp value)))
                    ((or :reset-budget :allow-outside) (memq value '(nil t)))
-                   (:answers
+                   ((or :answers :context)
                     (and (consp value) (proper-list-p value)
                          (cl-every (lambda (s) (and (stringp s) (not (string-blank-p s))))
                                    value)))
@@ -1368,6 +1390,8 @@ invocation is recorded as skipped without starting another worker."
                    (:generation (and (integerp value) (>= value 0)))
                    (_ (and (integerp value) (> value 0))))
                (error "Invalid %s argument %S" operation key)))
+    (when (and (plist-get arguments :allow-folder) (plist-get arguments :allow-outside))
+      (error "Choose either one folder or all outside paths"))
     (dolist (key (pcase operation
                    ('continue '(:observation)) ('decision '(:text))
                    ('extend-repeat '(:node :additional-iterations))
@@ -1375,6 +1399,7 @@ invocation is recorded as skipped without starting another worker."
                    ('revoke-outside (cons :generation call-keys))
                    ((or 'approve-all 'deny) (append '(:interaction-ids :generation) call-keys))
                    ('feedback (cons :feedback call-keys))
+                   ('steer (append '(:text :generation) call-keys))
                    ('answer (append '(:interaction-id :generation :answers) call-keys))
                    ('cancel-questions (append '(:interaction-id :generation) call-keys))
                    ((or 'approve 'reject) (cons :interaction-id call-keys))))
@@ -1406,7 +1431,9 @@ invocation is recorded as skipped without starting another worker."
   "Send typed OPERATION with ARGUMENTS to INVOCATION or its ID.
 Return a queued receipt; inspect completion with
 `gptel-runner-job-command-status'.  A stopped invocation is restored only
-inside a newly launched worker, never inside the caller's Emacs."
+inside a newly launched worker, never inside the caller's Emacs.
+All worker commands, including the legacy `rerun' operation, act in
+place.  Use `gptel-runner-job-rerun' to launch a separate invocation."
   (gptel-runner-jobs--validate-command-arguments operation arguments)
   (when (stringp invocation) (setq invocation (gptel-runner-invocation-get invocation)))
   (let ((gptel-runner-job-directory (plist-get invocation :root))
@@ -1671,6 +1698,11 @@ Opaque runtime objects and circular references are represented by type."
                               gptel-runner-jobs--interactions))
       (dolist (pair (list (cons :state (gptel-runner-run-state run))
                           (cons :run-id (gptel-runner-run-id run))
+                          (cons :goal (gptel-runner-run-goal run))
+                          (cons :context (plist-get (gptel-runner-run-options run) :context))
+                          (cons :max-requests (plist-get (gptel-runner-run-options run) :max-requests))
+                          (cons :max-calls (plist-get (gptel-runner-run-options run) :max-calls))
+                          (cons :max-duration (plist-get (gptel-runner-run-options run) :max-duration))
                           (cons :started-at (gptel-runner-run-started-at run))
                           (cons :finished-at (gptel-runner-run-finished-at run))
                           (cons :heartbeat (float-time))
@@ -1751,14 +1783,14 @@ Opaque runtime objects and circular references are represented by type."
                     (when-let* ((id (plist-get args :interaction-id))) (list id))))
       (gptel-runner-gptel-check-interaction
        call id (if (memq operation '(answer cancel-questions)) 'question 'tool-approval)
-       (plist-get args :answers)))
+       (plist-get args :answers) (plist-get args :allow-folder)))
     (setq gptel-runner-jobs--command-started t)
     (pcase operation
       ('pause (gptel-runner-pause-run run))
       ('resume (gptel-runner-resume-run run (plist-get args :feedback)))
       ('cancel (gptel-runner-abort-run run 'background-command))
       ('retry (apply #'gptel-runner-retry run args))
-      ('rerun (apply #'gptel-runner-rerun run args))
+      ('rerun (apply #'gptel-runner-rerun run :in-place t args))
       ('continue (let ((rest (copy-sequence args)))
                    (cl-remf rest :observation)
                    (apply #'gptel-runner-continue run (plist-get args :observation) rest)))
@@ -1772,6 +1804,7 @@ Opaque runtime objects and circular references are represented by type."
       ('pause-call (gptel-runner-pause-call call))
       ('cancel-call (gptel-runner-abort-call call 'background-command))
       ('feedback (gptel-runner-gptel-feedback call (plist-get args :feedback)))
+      ('steer (gptel-runner-steer call (plist-get args :text)))
       ('accept (gptel-runner-complete-call-from-buffer (plist-get args :result) call))
       ((or 'answer 'cancel-questions)
        (gptel-runner-gptel-answer-questions call (plist-get args :interaction-id)
@@ -1779,7 +1812,8 @@ Opaque runtime objects and circular references are represented by type."
       ((or 'approve 'reject)
        (gptel-runner-gptel-answer-interaction call (plist-get args :interaction-id)
                                               (eq operation 'approve)
-                                              (plist-get args :allow-outside)))
+                                              (plist-get args :allow-outside)
+                                              (plist-get args :allow-folder)))
       ('approve-all
        (gptel-runner-gptel-approve-interactions
         call (plist-get args :interaction-ids) (plist-get args :allow-outside)))

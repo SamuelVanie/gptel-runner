@@ -780,6 +780,108 @@
         (gptel-runner-gptel-test--reply repair-fsm "Complete proposal" "stop"))
       (should (equal (gptel-runner-get run 'proposal) "Complete proposal")))))
 
+(ert-deftest gptel-runner-gptel-steer-provisional-replies ()
+  (dolist (completion '(response handoff))
+    (gptel-runner-gptel-test--with-transport
+      (gptel-runner-register-agent 'reader)
+      (let* ((run (gptel-runner-start
+                   (gptel-runner-agent-step :id 'read :agent 'reader
+                                            :prompt "Read" :save-as 'answer)
+                   :completion completion :max-calls 1 :max-requests 2))
+             (call (car (gptel-runner-run-calls run)))
+             (fsm (pop requests))
+             (info (gptel-fsm-info fsm)))
+        (should-error (gptel-runner-steer call " ") :type 'user-error)
+        (with-current-buffer (gptel-runner-call-buffer call)
+          (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "Change course")))
+            (gptel-runner-dashboard-steer)))
+        (gptel-runner-steer call "Check the docs")
+        (should-not requests)
+        (if (eq completion 'handoff)
+            (gptel-runner-gptel-test--handoff fsm "Provisional")
+          (gptel-runner-gptel-test--reply fsm "Provisional" "stop"))
+        (should (eq (pop requests) fsm))
+        (should-not (gptel-runner-get run 'answer))
+        (let ((messages (append (plist-get (plist-get info :data) :messages) nil)))
+          (should (equal (car (last messages))
+                         '(:role "user" :content "Change course\n\nCheck the docs")))
+          (should (equal (plist-get (car (last messages 2)) :role)
+                         (if (eq completion 'handoff) "tool" "assistant")))
+          (should (string-search "Provisional" (prin1-to-string messages))))
+        (with-current-buffer (gptel-runner-call-buffer call)
+          (should (string-search "Change course" (buffer-string))))
+        (if (eq completion 'handoff)
+            (gptel-runner-gptel-test--handoff fsm "Final")
+          (gptel-runner-gptel-test--reply fsm "Final" "stop"))
+        (should (equal (gptel-runner-get run 'answer) "Final"))
+        (should (= (gptel-runner-budget-requests (gptel-runner-run-budget run)) 2))
+        (should-not requests)
+        (should-error (gptel-runner-steer call "Late") :type 'user-error)))))
+
+(ert-deftest gptel-runner-gptel-steer-background-approval ()
+  (gptel-runner-gptel-test--with-transport
+    (gptel-runner-register-agent 'reader)
+    (let* ((gptel-confirm-tool-calls t)
+           (gptel-runner-headless t)
+           (gptel-runner-jobs--run
+            (gptel-runner-start
+             (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Read")
+             :completion 'response))
+           (gptel-runner-jobs--invocation '(:id "job" :epoch 2))
+           (call (car (gptel-runner-run-calls gptel-runner-jobs--run)))
+           (fsm (pop requests))
+           (args (list :text "Look elsewhere" :call-id (gptel-runner-call-id call)
+                       :call-epoch 2 :generation (gptel-runner-call-generation call)))
+           (command (list :invocation "job" :epoch 2 :operation 'steer :arguments args)))
+      (gptel-runner-gptel-test--reply
+       fsm nil "tool_calls" [(:id "read-1" :type "function"
+                                   :function (:name "runner_read" :arguments "{}"))])
+      (let ((pending (car (gptel-runner-gptel-pending-interactions call))))
+        (should pending)
+        (should-error (gptel-runner-jobs--apply-command
+                       (plist-put (copy-sequence command) :arguments
+                                  (plist-put (copy-sequence args) :generation 999))))
+        (gptel-runner-jobs--apply-command command)
+        (should-not requests)
+        (should (eq (gptel-runner-call-state call) 'waiting-confirmation))
+        (gptel-runner-gptel-answer-interaction call (plist-get pending :id) t))
+      (should (eq fsm (pop requests)))
+      (let ((messages (append (plist-get (plist-get (gptel-fsm-info fsm) :data) :messages) nil)))
+        (should (equal (plist-get (car (last messages 2)) :content) "repository findings"))
+        (should (equal (plist-get (car (last messages)) :content) "Look elsewhere")))
+      (gptel-runner-gptel-test--reply fsm "Done" "stop")
+      (should (equal (gptel-runner-call-result call) "Done")))))
+
+(ert-deftest gptel-runner-gptel-steer-provider-error-finishes-call ()
+  (gptel-runner-gptel-test--with-transport
+    (gptel-runner-register-agent 'reader)
+    (let* ((run (gptel-runner-start
+                 (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Read")
+                 :max-requests 2 :completion 'response))
+           (call (car (gptel-runner-run-calls run))))
+      (gptel-runner-steer call "Change course")
+      (cl-letf (((symbol-function 'gptel--parse-list)
+                 (lambda (&rest _) (error "Unsupported message format"))))
+        (gptel-runner-gptel-test--reply (pop requests) "Draft" "stop"))
+      (should (eq 'failed (gptel-runner-run-state run)))
+      (should (string-search "Unsupported message format"
+                             (format "%s" (gptel-runner-call-error call))))
+      (should (= 1 (gptel-runner-budget-requests (gptel-runner-run-budget run))))
+      (should-not requests))))
+
+(ert-deftest gptel-runner-gptel-steer-honors-request-limit ()
+  (gptel-runner-gptel-test--with-transport
+    (gptel-runner-register-agent 'reader)
+    (let* ((run (gptel-runner-start
+                 (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Read")
+                 :max-requests 1 :completion 'response))
+           (call (car (gptel-runner-run-calls run))))
+      (gptel-runner-steer call "Check the docs")
+      (gptel-runner-gptel-test--reply (pop requests) "Draft" "stop")
+      (should (eq 'failed (gptel-runner-run-state run)))
+      (should (eq 'requests (plist-get (gptel-runner-call-error call) :kind)))
+      (should-not requests))))
+
 (ert-deftest gptel-runner-gptel-rejected-tool-preserves-steering ()
   (gptel-runner-gptel-test--with-transport
     (let ((gptel-confirm-tool-calls t)

@@ -20,6 +20,8 @@ integration-test:
 	  --eval '(unless (locate-library "gptel-agent") (message "Skipping optional gptel-agent delegation tests") (kill-emacs 0))' \
 	  -l test/gptel-runner-request-budget-delegation.el \
 	  -l test/gptel-runner-question-integration.el \
+	  -l test/gptel-runner-folder-integration.el \
+	  -l test/gptel-runner-worker-cancellation-integration.el \
 	  --eval '(ert-run-tests-batch-and-exit "^gptel-runner-delegation-")'
 
 compile: clean

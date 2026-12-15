@@ -316,6 +316,29 @@
      (dolist (artifact (gptel-runner-artifacts run))
        (should (file-exists-p (gptel-runner-artifact-file run artifact)))))))
 
+(ert-deftest gptel-runner-jobs-rerun-dashboard-launches-separate-invocation ()
+  (gptel-runner-jobs-test--isolated
+   (let* ((job (gptel-runner-jobs-test--job
+                'artifact-pipeline "Separate report"
+                (expand-file-name "examples/artifact-pipeline.el" gptel-runner-jobs--package-directory)))
+          (first (gptel-runner-jobs-test--finished (gptel-runner-job-run job)))
+          (id (plist-get first :id))
+          (gptel-runner-background--target (list 'background-run id)))
+     (gptel-runner-jobs-test--command first 'continue
+                                      '(:observation "New goal" :context ("A" "B")))
+     (setq first (gptel-runner-jobs-test--finished first))
+     (let* ((new (gptel-runner-background-command 'rerun))
+            (second (gptel-runner-jobs-test--finished new)))
+       (should-not (equal id (plist-get second :id)))
+       (should (eq (plist-get second :state) 'succeeded))
+       (should (= 1 (plist-get second :epoch)))
+       (should (equal "New goal" (plist-get second :goal)))
+       (should (equal '("A" "B") (plist-get second :context)))
+       (should (equal first (gptel-runner-invocation-get id)))
+       (should (equal job (gptel-runner-job-get (plist-get job :id))))
+       (should (= 2 (length (gptel-runner-invocation-list))))
+       (should (= 1 (length (gptel-runner-artifacts second))))))))
+
 (ert-deftest gptel-runner-jobs-rerun-finished-invocation ()
   (gptel-runner-jobs-test--isolated
    (let* ((job (gptel-runner-jobs-test--job 'artifact-pipeline "Rerun report"
@@ -962,6 +985,10 @@
        (gptel-runner-job-command nil 'continue
                                  '(:observation "work" :callback (lambda (_run) (error "executed"))))))
     (should-not called)
+    (should-error (gptel-runner-jobs--validate-command-arguments
+                   'continue '(:observation "work" :context ((lambda () "not data")))))
+    (should-error (gptel-runner-jobs--validate-command-arguments
+                   'steer '(:text "stop" :call-id "old" :call-epoch 1)))
     (should-error (gptel-runner-jobs--validate-command-arguments
                    'resume '(:feedback (lambda () "not data"))))))
 

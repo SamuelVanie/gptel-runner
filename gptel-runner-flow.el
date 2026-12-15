@@ -334,11 +334,18 @@ Return (LABEL . TEXT), or nil when SOURCE adds no user message text."
       (dolist (source (gptel-runner--context-sources (cdr layer)))
         (push (cons (car layer) source) entries)))))
 
-(defun gptel-runner--resolve-context (run node check)
-  "Resolve context for agent NODE in RUN, calling CHECK after each source."
-  (let ((agent (gptel-runner--agent
-                (plist-get (gptel-runner-node-properties node) :agent))))
-    (cl-loop for (owner . source) in (gptel-runner--node-context-sources run node agent)
+(defun gptel-runner--resolve-context (run node check &optional run-only)
+  "Resolve context for agent NODE in RUN, calling CHECK after each source.
+With RUN-ONLY, include just run-wide context for a resumed discussion."
+  (let ((sources
+         (if run-only
+             (cl-loop for source in (gptel-runner--context-sources
+                                    (plist-get (gptel-runner-run-options run) :context))
+                      collect (cons "Run" source))
+           (gptel-runner--node-context-sources
+            run node (gptel-runner--agent
+                      (plist-get (gptel-runner-node-properties node) :agent))))))
+    (cl-loop for (owner . source) in sources
              for entry = (gptel-runner--resolve-context-source run node source owner)
              do (funcall check)
              when entry collect entry)))
@@ -719,17 +726,22 @@ paused run accepting a manual response has no active duration clock."
   "Resolve NODE's prompt for RUN, calling CHECK between user functions."
   (let* ((turn (gethash (gptel-runner-node-id node) (gptel-runner-run-discussions run)))
          (prompt (plist-get (gptel-runner-node-properties node) :prompt))
-         (resolved (or (plist-get turn :prompt)
-                       (let ((text (if (functionp prompt)
-                                       (funcall prompt run node)
-                                     prompt)))
-                         (funcall check)
-                         (gptel-runner--prepend-context
-                          text (gptel-runner--resolve-context run node check)))))
+         (continuation (gptel-runner--latest-continuation run))
+         (resolved
+          (if-let* ((question (plist-get turn :prompt)))
+              ;; A pending question may go to a different agent.  Preserve
+              ;; the question and share the user's run-wide context only.
+              (gptel-runner--prepend-context
+               question
+               (when (plist-get continuation :observation)
+                 (gptel-runner--resolve-context
+                  run (gptel-runner--resolve-node run (car (plist-get turn :stack))) check t)))
+            (let ((text (if (functionp prompt) (funcall prompt run node) prompt)))
+              (funcall check)
+              (gptel-runner--prepend-context text (gptel-runner--resolve-context run node check)))))
          (message (unless turn (gptel-runner--incoming-handoff run node)))
          (decisions (and (gptel-runner-decision-memory-p run)
                          (gptel-runner-decisions run)))
-         (continuation (gptel-runner--latest-continuation run))
          (retry-feedback (gptel-runner-get run 'gptel-runner-retry-feedback))
          (feedback (gethash 'gptel-runner-resume-feedback
                             (gptel-runner-run-blackboard run))))
@@ -1561,6 +1573,12 @@ CALLBACK runs exactly once with the terminal run."
                 :completion (gptel-runner--option :completion arguments defaults 'handoff)
                 :decision-memory (gptel-runner--option
                                   :decision-memory arguments defaults t)
+                ;; Keep the launch inputs separate from mutable outputs.
+                ;; A workflow can overwrite even its own input keys.
+                :inputs (let (entries)
+                          (maphash (lambda (key value) (push (cons key value) entries))
+                                   blackboard)
+                          (copy-tree (nreverse entries) t))
                 :context context
                 :persist (gptel-runner--option
                           :persist arguments defaults persist))))
@@ -2198,7 +2216,7 @@ Include descendants unless NODE-ONLY is non-nil.  Keep histories and limits."
 (cl-defun gptel-runner-continue
     (run observation
          &key reset-budget additional-requests additional-calls
-         additional-duration callback)
+         additional-duration context callback)
   "Continue terminal RUN with OBSERVATION as a new goal.
 RUN may be a run object or its displayed string identifier.  OBSERVATION must
 be a non-empty string.  The workspace, decisions, calls, events, and other
@@ -2208,7 +2226,8 @@ cycle: saved workflow results are cleared and all nodes and repeat counters
 restart from the beginning.  An unsuccessful run instead restarts at its safe
 checkpoint: succeeded nodes and their results remain complete, the failed or
 unfinished node is retried, and later skipped nodes cannot run until that retry
-succeeds.
+succeeds.  CONTEXT adds further run-wide sources in the same format as
+the :context argument to `gptel-runner-start'.
 
 By default, existing budget accounting and limits remain in effect.  When
 RESET-BUDGET is non-nil, consumed request, call, and duration accounting is
@@ -2223,26 +2242,57 @@ continued run's next terminal transition."
   (when (string-empty-p observation)
     (user-error "OBSERVATION cannot be empty"))
   (gptel-runner--start-cycle run observation reset-budget callback
-                             additional-requests additional-calls additional-duration))
+                             additional-requests additional-calls additional-duration
+                             context))
 
-(cl-defun gptel-runner-rerun (run &key (reset-budget t) callback)
-  "Run the complete workflow again with RUN's existing goal and chats.
-RUN must be terminal, including when reopened from a checkpoint.  Archive
-the prior workflow results and execute again from the root.  Retain
-decisions, inputs, configured limits and conversation history.  Accounting
-starts fresh unless RESET-BUDGET is explicitly nil.  When supplied, use
-CALLBACK for the new cycle's terminal transition."
-  (gptel-runner--start-cycle run nil reset-budget callback))
+(defun gptel-runner--legacy-inputs (run)
+  "Recover likely inputs for RUN saved before launch inputs were recorded.
+Exclude declared outputs and internal state.  An old checkpoint cannot
+distinguish manual blackboard entries from original inputs."
+  (let ((keys (gptel-runner--node-save-keys (gptel-runner--source-root run))))
+    (cl-remove-if
+     (lambda (entry)
+       (let* ((key (car entry))
+              (tag (if (consp key) (car key) key)))
+         (or (member key keys)
+             (and (symbolp tag) (string-prefix-p "gptel-runner-" (symbol-name tag))))))
+     (gptel-runner-outputs run))))
+
+(cl-defun gptel-runner-rerun (run &key in-place (reset-budget t) callback)
+  "Start a new run from the beginning of finished RUN and return it.
+Reuse its workflow, goal, workspace, launch inputs, context, driver and
+configured limits.  Chats, decisions, outputs, counters and the snapshot
+belong to the new run.  RUN may also be a displayed run ID.
+
+For the previous behavior, IN-PLACE starts another cycle of RUN with
+its existing chats and decisions.  Only that mode supports passing nil
+for RESET-BUDGET to preserve consumed counters.  CALLBACK, if supplied,
+receives the terminal run."
+  (setq run (gptel-runner--resolve-run run))
+  (unless (gptel-runner--run-terminal-p run)
+    (user-error "Run %s is not finished" (gptel-runner-run-id run)))
+  (if in-place
+      (gptel-runner--start-cycle run nil reset-budget callback)
+    (unless reset-budget
+      (user-error "Keeping consumed counters requires :in-place t"))
+    (let ((options (copy-tree (gptel-runner-run-options run) t)))
+      (unless (plist-member options :inputs)
+        (setq options (plist-put options :inputs (gptel-runner--legacy-inputs run))))
+      (apply #'gptel-runner-start (gptel-runner-run-workflow run)
+             :goal (copy-tree (gptel-runner-run-goal run) t)
+             :workspace (gptel-runner-run-workspace run)
+             :driver (gptel-runner-run-driver run) :callback callback options))))
 
 (defun gptel-runner--start-cycle (run observation reset-budget callback
                                      &optional additional-requests additional-calls
-                                     additional-duration)
+                                     additional-duration context)
   "Restart terminal RUN and archive its previous workflow outputs.
 With OBSERVATION, continue with that goal from a failed checkpoint or
 begin a successful run again.  With nil OBSERVATION, rerun the whole
 workflow with its existing goal.  RESET-BUDGET starts fresh accounting.
 Apply ADDITIONAL-REQUESTS, ADDITIONAL-CALLS and ADDITIONAL-DURATION to
-the limits.  CALLBACK optionally replaces the terminal callback."
+the limits.  CONTEXT adds run-wide sources.  CALLBACK optionally replaces
+the terminal callback."
   (setq run (gptel-runner--resolve-run run))
   (gptel-runner--validate-extension-amount
    additional-requests "ADDITIONAL-REQUESTS" t)
@@ -2252,6 +2302,7 @@ the limits.  CALLBACK optionally replaces the terminal callback."
    additional-duration "ADDITIONAL-DURATION" nil)
   (unless (gptel-runner--run-terminal-p run)
     (user-error "Run %s is not finished" (gptel-runner-run-id run)))
+  (gptel-runner--validate-context context "continuation")
   (let* ((root (gptel-runner-workflow-root
                 (gptel-runner-run-workflow run)))
          (previous-goal (gptel-runner-run-goal run))
@@ -2274,6 +2325,12 @@ the limits.  CALLBACK optionally replaces the terminal callback."
                                   (copy-tree (gptel-runner-node-outcome run node) t))
                                 root)
                 :results (gptel-runner--workflow-results run root))))
+    (when context
+      (let ((options (gptel-runner-run-options run)))
+        (setf (gptel-runner-run-options run)
+              (plist-put options :context
+                         (append (gptel-runner--context-sources (plist-get options :context))
+                                 (gptel-runner--context-sources context))))))
     (when (eq restart-mode 'new-cycle)
       (gptel-runner--clear-workflow-results run root))
     (puthash gptel-runner-continuations-key

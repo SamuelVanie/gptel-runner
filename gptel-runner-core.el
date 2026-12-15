@@ -668,10 +668,10 @@ When DELETE-SNAPSHOT is non-nil, also delete its durable snapshot file."
     (when (buffer-live-p (gptel-runner-call-buffer call))
       (kill-buffer (gptel-runner-call-buffer call))
       (setf (gptel-runner-call-buffer call) nil)))
-  (when-let* ((events-buffer
-              (get-buffer (format "*gptel-runner events:%s*"
-                                  (gptel-runner-run-id run)))))
-    (kill-buffer events-buffer))
+  (dolist (kind '("events" "result"))
+    (when-let* ((buffer (get-buffer (format "*gptel-runner %s:%s*"
+                                            kind (gptel-runner-run-id run)))))
+      (kill-buffer buffer)))
   (when (and delete-snapshot
              (gptel-runner-run-snapshot-file run)
              (file-exists-p (gptel-runner-run-snapshot-file run)))
@@ -877,7 +877,7 @@ If REQUEST-RESERVED, release the unsent attempt before recording expiry."
               (gptel-runner-call-tool-names call) data))
        ((eq type 'waiting-confirmation)
         (setf (gptel-runner-call-state call) 'waiting-confirmation))
-       ((and (eq type 'tool-results)
+       ((and (memq type '(tool-results tool-wait-ended))
              (memq (gptel-runner-call-state call)
                    '(waiting-tool waiting-confirmation)))
         (setf (gptel-runner-call-state call) 'running

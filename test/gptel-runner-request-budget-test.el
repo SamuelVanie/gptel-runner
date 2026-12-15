@@ -170,6 +170,25 @@
         (should (= completed 1))
         (should-not (cl-some #'cdr (gptel-fsm-handlers fsm)))))))
 
+(ert-deftest gptel-runner-request-budget-steering-during-backoff ()
+  (gptel-runner-gptel-test--with-transport
+    (gptel-runner-register-agent 'reader)
+    (let* ((run (gptel-runner-start
+                 (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Read")
+                 :max-requests 2 :completion 'response))
+           (call (car (gptel-runner-run-calls run)))
+           (fsm (pop requests)))
+      (gptel-runner-request-budget-test--transient fsm)
+      (gptel-runner-steer call "Review the docs")
+      (should-not requests)
+      (gptel-runner-gptel-test--retry call)
+      (should (eq fsm (pop requests)))
+      (should (string-search "Review the docs"
+                             (prin1-to-string (plist-get (gptel-fsm-info fsm) :data))))
+      (gptel-runner-gptel-test--reply fsm "Done" "stop")
+      (should (eq 'succeeded (gptel-runner-run-state run)))
+      (should (= (gptel-runner-request-budget-test--count run) 2)))))
+
 (ert-deftest gptel-runner-request-budget-transport-retry-counted-once ()
   (gptel-runner-gptel-test--with-transport
     (gptel-runner-register-agent 'reader)

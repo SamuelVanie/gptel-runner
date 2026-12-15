@@ -34,8 +34,12 @@
 (declare-function gptel-runner-complete-call-from-buffer
                   "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-feedback "gptel-runner-gptel")
+(declare-function gptel-runner-gptel-steerable-p "gptel-runner-gptel")
+(declare-function gptel-runner-steer "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-pending-interactions "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-approve-interactions "gptel-runner-gptel")
+(declare-function gptel-runner-gptel-answer-interaction "gptel-runner-gptel")
+(declare-function gptel-runner-gptel-revoke-outside-access "gptel-runner-gptel")
 
 (defconst gptel-runner-dashboard--column-specs
   '((item "Workflow / node" 38)
@@ -690,28 +694,69 @@ CALL may supply explicit provenance when this function is called from Lisp."
   "Return non-nil when the dashboard retains at least one terminal run."
   (cl-some #'gptel-runner--run-terminal-p (gptel-runner-list-runs)))
 
+(defun gptel-runner-ui--event-preview (data)
+  "Describe DATA without printing live runtime graphs or huge strings.
+Limit traversal before printing.  Older journals can contain callbacks
+that refer back to the entire run, including its journal."
+  (let ((items 64) (chars 1024) (print-escape-newlines t))
+    (cl-labels
+        ((preview (value)
+           (cond
+            ((or (< (cl-decf items) 0) (zerop chars)) '…)
+            ((or (symbolp value) (numberp value)) value)
+            ((stringp value)
+             (let ((end (min chars (length value))))
+               (cl-decf chars end)
+               (concat (substring-no-properties value 0 end)
+                       (if (< end (length value)) "…" ""))))
+            ((functionp value) '<function>)
+            ((consp value) (cons (preview (car value)) (preview (cdr value))))
+            ((vectorp value)
+             (vconcat (cl-loop for entry across value
+                               while (>= items 0) collect (preview entry))))
+            (t (format "<%s>" (type-of value))))))
+      (prin1-to-string (preview data)))))
+
+(defun gptel-runner-ui--insert-events (events end)
+  "Insert a page of EVENTS ending before zero-based index END."
+  (let ((start (max 0 (- end 200))))
+    (when (> start 0)
+      (insert-text-button
+       (format "Show %d earlier events" (min 200 start))
+       'follow-link t
+       'action (lambda (button)
+                 (let ((inhibit-read-only t))
+                   (goto-char (button-start button))
+                   (delete-region (point) (1+ (button-end button)))
+                   (gptel-runner-ui--insert-events events start)
+                   (goto-char (point-min)))))
+      (insert "\n"))
+    (cl-loop for event in (nthcdr start events) repeat (- end start) do
+             (insert (format-time-string "%H:%M:%S.%3N"
+                                         (seconds-to-time (gptel-runner-event-time event)))
+                     (format "  %-28s node=%-18s call=%-12s %s\n"
+                             (gptel-runner-event-type event)
+                             (or (gptel-runner-event-node-id event) "-")
+                             (or (gptel-runner-event-call-id event) "-")
+                             (gptel-runner-ui--event-preview
+                              (gptel-runner-event-data event)))))))
+
 (defun gptel-runner-dashboard-inspect-events ()
-  "Display the event journal for the run at point."
+  "Display the latest events for the run at point, with bounded previews."
   (interactive)
-  (let ((run (or (gptel-runner-ui--run-at-point)
-                 (user-error "No run on this row"))))
-    (with-current-buffer
-        (get-buffer-create (format "*gptel-runner events:%s*"
-                                   (gptel-runner-run-id run)))
+  (let* ((run (or (gptel-runner-ui--run-at-point)
+                  (user-error "No run on this row")))
+         (buffer (get-buffer-create (format "*gptel-runner events:%s*"
+                                            (gptel-runner-run-id run)))))
+    (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
         (special-mode)
-        (dolist (event (gptel-runner-run-events run))
-          (insert (format-time-string "%H:%M:%S.%3N"
-                                      (seconds-to-time
-                                       (gptel-runner-event-time event)))
-                  (format "  %-28s node=%-18s call=%-12s %S\n"
-                          (gptel-runner-event-type event)
-                          (or (gptel-runner-event-node-id event) "-")
-                          (or (gptel-runner-event-call-id event) "-")
-                          (gptel-runner-event-data event)))))
-      (goto-char (point-min))
-      (display-buffer (current-buffer)))))
+        (setq-local truncate-lines t)
+        (let ((events (gptel-runner-run-events run)))
+          (gptel-runner-ui--insert-events events (length events))))
+      (goto-char (point-min)))
+    (pop-to-buffer buffer)))
 
 (defun gptel-runner-ui--insert-message (time type data node visit)
   "Insert the message in DATA for NODE at TIME, if TYPE is a message.
@@ -788,13 +833,27 @@ When NODE is nil, include every participant.  VISIT opens a node chat."
 (defvar-local gptel-runner-ui--approval-call nil)
 (defvar-local gptel-runner-ui--displayed-approval-ids nil)
 
-(defun gptel-runner-ui--approve-tools (ids)
-  "Approve the displayed request IDS and update this review."
+(defun gptel-runner-ui--insert-folder-buttons (interaction approve)
+  "Offer each displayed folder in INTERACTION to APPROVE separately."
+  (dolist (folder (plist-get interaction :outside-folders))
+    (insert "\n  ")
+    (insert-text-button (format "Approve + remember folder %s" folder)
+                        'follow-link t
+                        'help-echo "Allow future file operations in this folder and its subfolders for this conversation"
+                        'runner-action (list (plist-get interaction :id) 'folder folder)
+                        'action (lambda (_) (funcall approve folder)))))
+
+(defun gptel-runner-ui--approve-tools (ids &optional grant)
+  "Approve the displayed request IDS and update this review.
+For one request, GRANT can be a displayed folder or t for all outside paths."
   (interactive (list gptel-runner-ui--displayed-approval-ids))
   (unless ids (user-error "No tool approvals to submit"))
   (let ((review (current-buffer)))
     (unwind-protect
-        (gptel-runner-gptel-approve-interactions gptel-runner-ui--approval-call ids)
+        (if grant
+            (gptel-runner-gptel-answer-interaction
+             gptel-runner-ui--approval-call (car ids) t (eq grant t) (and (stringp grant) grant))
+          (gptel-runner-gptel-approve-interactions gptel-runner-ui--approval-call ids))
       (when (buffer-live-p review)
         (with-current-buffer review (revert-buffer))))))
 
@@ -811,6 +870,12 @@ When NODE is nil, include every participant.  VISIT opens a node chat."
             "  ·  " (if ids (gptel-runner-ui--approval-count (length ids))
                       "No pending tool approvals")
             "\n\n")
+    (when (plist-get (gptel-runner-call-driver-data call) :outside-access-buffers)
+      (insert-text-button "Revoke outside access" 'follow-link t
+                          'action (lambda (_)
+                                    (gptel-runner-gptel-revoke-outside-access call)
+                                    (revert-buffer)))
+      (insert "\n\n"))
     (when (cdr ids)
       (insert-text-button (format "Approve all %d shown" (length ids))
                           'follow-link t 'action (lambda (_) (gptel-runner-ui--approve-tools ids)))
@@ -820,7 +885,13 @@ When NODE is nil, include every participant.  VISIT opens a node chat."
       (let ((id (plist-get item :id)))
         (insert "  ")
         (insert-text-button "Approve once" 'follow-link t
-                            'action (lambda (_) (gptel-runner-ui--approve-tools (list id)))))
+                            'action (lambda (_) (gptel-runner-ui--approve-tools (list id))))
+        (when (plist-get item :outside-access)
+          (gptel-runner-ui--insert-folder-buttons
+           item (lambda (folder) (gptel-runner-ui--approve-tools (list id) folder)))
+          (insert "\n  ")
+          (insert-text-button "Approve + allow all outside paths" 'follow-link t
+                              'action (lambda (_) (gptel-runner-ui--approve-tools (list id) t)))))
       (insert "\n\n"))
     (goto-char (point-min))))
 
@@ -845,15 +916,69 @@ When NODE is nil, include every participant.  VISIT opens a node chat."
       (revert-buffer))
     (pop-to-buffer buffer)))
 
+(defun gptel-runner-ui--insert-result (text start)
+  "Insert a plain-text chunk of TEXT from START, with a link to read on."
+  (let ((end (min (length text) (+ start 65536))))
+    (insert (substring-no-properties text start end))
+    (when (< end (length text))
+      (insert "\n")
+      (insert-text-button
+       "Show more" 'follow-link t
+       'action (lambda (button)
+                 (let ((inhibit-read-only t))
+                   (goto-char (1- (button-start button)))
+                   (delete-region (point) (button-end button))
+                   (save-excursion (gptel-runner-ui--insert-result text end))
+                   (set-buffer-modified-p nil)))))))
+
+(defun gptel-runner-ui--show-result (name node text &optional visit)
+  "Display NODE's result TEXT in NAME, with optional chat action VISIT."
+  (let ((buffer (get-buffer-create name)))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (special-mode)
+        (insert (propertize (format "Result · %s" node) 'face 'bold))
+        (when visit
+          (insert "    ")
+          (insert-text-button "Open node chat" 'follow-link t
+                              'action (lambda (_) (funcall visit))))
+        (insert "\n\n")
+        (gptel-runner-ui--insert-result text 0)
+        (set-buffer-modified-p nil)
+        (goto-char (point-min))))
+    (pop-to-buffer buffer)))
+
+(defun gptel-runner-ui--final-text-call (run call)
+  "Return RUN's successful last call if it has text and matches CALL.
+When CALL is nil, the run itself is selected.  Sequence nodes have no
+terminal value, so use the last actual call instead."
+  (when (and run (eq (gptel-runner-run-state run) 'succeeded))
+    (when-let* ((last (car (last (gptel-runner-run-calls run))))
+                ((or (null call) (eq last call)))
+                ((eq (gptel-runner-call-state last) 'succeeded))
+                ((stringp (gptel-runner-call-result last))))
+      last)))
+
 (defun gptel-runner-dashboard-open-at-point ()
-  "Review pending tools, open the selected agent's chat, or inspect a run."
+  "Review pending tools, read a final result, open a chat or inspect events.
+Use the dashboard menu to open the full chat or event journal directly."
   (interactive)
   (unless (run-hook-with-args-until-success
            'gptel-runner-dashboard-row-action-functions
            'open (tabulated-list-get-id))
-    (let ((call (gptel-runner-ui--call-at-point)))
+    (let* ((call (gptel-runner-ui--call-at-point))
+           (run (if call (gptel-runner-call-run call) (gptel-runner-ui--run-at-point)))
+           (final (gptel-runner-ui--final-text-call run call)))
       (cond
        ((gptel-runner-ui--pending-approvals call) (gptel-runner-review-tools call))
+       (final
+        (gptel-runner-ui--show-result
+         (format "*gptel-runner result:%s*" (gptel-runner-run-id run))
+         (gptel-runner-node-id (gptel-runner-call-node final))
+         (gptel-runner-call-result final)
+         (when (gptel-runner-ui--chat-available-p final)
+           (lambda () (pop-to-buffer (gptel-runner-call-chat-buffer final))))))
        ((and call (not (gptel-runner--elisp-call-p call)))
         (gptel-runner-dashboard-visit-worker))
        (t (gptel-runner-dashboard-inspect-events))))))
@@ -949,6 +1074,25 @@ from the local session.  NODE may be a node object or its ID."
            (user-error "No call on this row")))
   (revert-buffer))
 
+(defun gptel-runner-ui--steerable-at-point-p ()
+  "Whether the dashboard selection is a live agent request."
+  (gptel-runner-gptel-steerable-p (gptel-runner-ui--call-at-point)))
+
+(defun gptel-runner-dashboard-steer ()
+  "Send instructions to a running agent from its dashboard row or chat."
+  (interactive)
+  (let ((call (or (gptel-runner--buffer-call)
+                  (gptel-runner-ui--call-at-point))))
+    (unless (gptel-runner-gptel-steerable-p call)
+      (user-error "Select a running gptel agent to steer"))
+    (let ((fsm (gptel-runner-call-fsm call))
+          (text (read-string (format "Steer %s: "
+                                     (gptel-runner-node-id (gptel-runner-call-node call))))))
+      (unless (eq fsm (gptel-runner-call-fsm call))
+        (user-error "The selected turn ended while you were typing"))
+      (gptel-runner-steer call text)
+      (message "Instructions queued for the next model request"))))
+
 (defun gptel-runner-dashboard-send-feedback ()
   "Send another message in the selected waiting node's conversation."
   (interactive)
@@ -1016,12 +1160,25 @@ read a run from the current session."
       (user-error "No finite budget was increased"))
     additions))
 
+(defun gptel-runner-ui--read-continuation (goal)
+  "Read a replacement for GOAL and any additional text context entries."
+  (let* ((current (and (stringp goal) (not (string-blank-p goal)) goal))
+         (observation (read-string (if current "Goal (RET keeps current): " "New goal: ")
+                                   nil nil current))
+         entries entry)
+    (when (string-blank-p observation) (user-error "A goal is required"))
+    (while (not (string-blank-p
+                 (setq entry (read-string "Add context (empty to finish): "))))
+      (push entry entries))
+    (append (list :observation observation)
+            (when entries (list :context (nreverse entries))))))
+
 (defun gptel-runner-dashboard-continue-run ()
-  "Continue the finished run at point with a new human observation."
+  "Continue the current run with a revised goal and optional context."
   (interactive)
   (let* ((run (or (gptel-runner-ui--run-at-point)
                   (user-error "No run on this row")))
-         (observation (read-string "Observation and new goal: "))
+         (follow-up (gptel-runner-ui--read-continuation (gptel-runner-run-goal run)))
          (budget-action
           (completing-read
            "Budget for the new cycle: "
@@ -1032,7 +1189,8 @@ read a run from the current session."
             ("reset accounting" '(:reset-budget t))
             ("increase limits" (gptel-runner-ui--budget-additions run))
             (_ nil))))
-    (apply #'gptel-runner-continue run observation arguments)
+    (apply #'gptel-runner-continue run (plist-get follow-up :observation)
+           :context (plist-get follow-up :context) arguments)
     (revert-buffer)))
 
 (defun gptel-runner-dashboard-retry-run ()
@@ -1043,12 +1201,21 @@ read a run from the current session."
        (user-error "No run on this row")))
   (revert-buffer))
 
+(defun gptel-runner-ui--select-new-run (row)
+  "Refresh the current dashboard and select the new run ROW."
+  (when (derived-mode-p 'gptel-runner-dashboard-mode)
+    (gptel-runner-dashboard-refresh)
+    (goto-char (gptel-runner-dashboard--position-from-state
+                (list :id row :line 1 :column 2)))))
+
 (defun gptel-runner-dashboard-rerun ()
-  "Rerun the finished run at point from its first step with the same goal."
+  "Start a separate run from the first step with the same goal."
   (interactive)
-  (gptel-runner-rerun (or (gptel-runner-ui--run-at-point)
-                        (user-error "No run on this row")))
-  (revert-buffer))
+  (let ((new (gptel-runner-rerun (or (gptel-runner-ui--run-at-point)
+                                     (user-error "No run on this row")))))
+    (gptel-runner-ui--select-new-run (list 'run (gptel-runner-run-id new)))
+    (message "Started new run %s" (gptel-runner-run-id new))
+    new))
 
 (defun gptel-runner-dashboard-retry-node ()
   "Retry from the selected call's workflow node with optional feedback.
@@ -1179,6 +1346,8 @@ With prefix argument DELETE-SNAPSHOTS, also delete their durable snapshots."
      :if gptel-runner-ui--approvals-at-point-p)
     ("p" "Pause for feedback" gptel-runner-dashboard-pause-call
      :inapt-if-not gptel-runner-ui--pausable-call-at-point-p)
+    ("S" "Steer running agent" gptel-runner-dashboard-steer
+     :inapt-if-not gptel-runner-ui--steerable-at-point-p)
     ("f" "Send feedback" gptel-runner-dashboard-send-feedback
      :inapt-if-not gptel-runner-ui--completable-call-at-point-p)
     ("a" "Accept response" gptel-runner-dashboard-complete-call
@@ -1192,13 +1361,13 @@ With prefix argument DELETE-SNAPSHOTS, also delete their durable snapshots."
      :inapt-if-not gptel-runner-ui--pausable-run-at-point-p)
     ("r" "Resume" gptel-runner-dashboard-resume-run
      :inapt-if-not gptel-runner-ui--resumable-run-at-point-p)
-    ("t" "Retry" gptel-runner-dashboard-retry-run
+    ("t" "Retry checkpoint" gptel-runner-dashboard-retry-run
      :inapt-if-not gptel-runner-ui--retryable-run-at-point-p)
-    ("R" "Rerun with same goal" gptel-runner-dashboard-rerun
+    ("R" "New run from start" gptel-runner-dashboard-rerun
      :inapt-if-not gptel-runner-ui--continuable-run-at-point-p)
     ("b" "Extend limits" gptel-runner-dashboard-extend-run
      :inapt-if-not gptel-runner-ui--extendable-run-at-point-p)
-    ("c" "Continue with new goal" gptel-runner-dashboard-continue-run
+    ("c" "Continue with goal/context" gptel-runner-dashboard-continue-run
      :inapt-if-not gptel-runner-ui--continuable-run-at-point-p)
     ("K" "Abort run" gptel-runner-dashboard-abort-run
      :inapt-if-not gptel-runner-ui--abortable-run-at-point-p)]]

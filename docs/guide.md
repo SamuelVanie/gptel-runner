@@ -4,9 +4,11 @@ For installation, see the [README](../README.md#installation).
 
 ## Using the dashboard
 
-Use `M-x gptel-runner-show-dashboard` and press `RET` on an agent row to open
-its chat or review its pending tool requests. Press `? m` on a run to see
-the handoffs, questions, and replies.
+Use `M-x gptel-runner-show-dashboard` and press `RET` on a running agent
+to open its chat or review pending tools. Press `? S` to steer that agent.
+On a successful run or its last step, `RET` opens the final text result
+when available. Press `? v` on a node to open the full chat and `? m` on
+a run to see handoffs, questions, and replies.
 From a chat, `M-x gptel-runner-visit-node-chat` switches nodes.
 For a named workflow, `M-x gptel-runner-save-session` saves the whole run,
 including node chats and their child transcripts. After restarting Emacs,
@@ -719,7 +721,7 @@ The dashboard keeps its permanent keymap small:
 
 | Key | Dashboard action |
 | --- | --- |
-| `RET` / click | Review pending tools on a node, otherwise open its chat or the selected run |
+| `RET` / click | Review pending tools, read a final result, or open the selected node or run |
 | `TAB` | Expand or collapse a run's nodes |
 | `?` | Open the dashboard action menu |
 | `g` | Refresh the dashboard |
@@ -747,6 +749,20 @@ the pending approval count. Press `RET`, click the row, or use `? y` to review
 the tool names, arguments, and requesting conversations together. Choose
 **Approve once** for one request or press `a` to approve all requests shown for
 that node. Use `? v` on the dashboard row to open the chat directly.
+
+With an updated `gptel-agent`, an outside file request can also offer
+**Approve + remember folder**. Check the displayed directory before choosing
+it. The requesting conversation can then use files in that directory and its
+subdirectories without another outside-path prompt. Other nodes and child
+conversations keep their own permissions. Ordinary tool confirmations and
+file reviews still apply. Use **Revoke outside access** in the review to
+clear grants. They also expire on pause, completion, restart, or a working
+directory change.
+
+On a successful run or its last call, the result view shows plain text in
+chunks of 65,536 characters. Use **Show more** to read further. The local
+event journal (`? e`) opens on the latest 200 events and limits each preview.
+Use **Show earlier events** to read back through the run.
 
 Dashboard columns are a configurable set.  Their order in the value is
 ignored so the table keeps a stable canonical layout:
@@ -800,6 +816,16 @@ runner completes a new turn or you explicitly accept a revision. Set
 finishes. Elisp and control-flow nodes have inspectable outcomes.
 
 ### Human feedback in an agent buffer
+
+To redirect a running gptel node, select its row and press `? S`. You can
+also run `M-x gptel-runner-dashboard-steer` in a local node chat or call
+`(gptel-runner-steer call "Focus on the failing import first.")` from Lisp.
+The node finishes its current response or tool batch, then receives your
+messages in order on its next model request. A pending approval still needs
+a decision. If the agent was about to finish, the pending instructions
+give it another turn before the workflow accepts the result. Normal request
+and duration limits apply. Pausing or cancelling the request discards any
+undelivered steering messages.
 
 Use `M-x gptel-runner-pause-call` in an active worker buffer, or select its
 dashboard row and choose `p` from the `?` action menu.  The provider request is
@@ -1006,6 +1032,7 @@ pipeline with a human observation as its new goal:
 (gptel-runner-continue
  my-run
  "The command works, but its error output needs to name the invalid option."
+ :context '("Keep exit code 2." "See the existing --help output for wording.")
  :additional-calls 4
  :additional-requests 4)
 ```
@@ -1035,9 +1062,12 @@ accounting while keeping the configured limits:
 
 Resetting and increasing may be combined.  Unlimited limits stay unlimited.
 An optional `:callback` applies to the next terminal transition.  In the
-dashboard, select a finished run and choose `c` from the action menu; the
-command asks for the observation and whether to keep, reset, or increase its
-budget.
+dashboard, select a finished run and choose `? c`. Enter a revised goal or
+press `RET` to keep the current one. Enter any extra context entries one at
+a time, then submit an empty entry. These entries are appended to the run's
+existing context for subsequent agent calls. Choose whether to keep, reset,
+or increase the budget. The background menu offers a budget reset, with
+`? b` available separately to increase limits.
 
 When the repeat node's own `:max` is exhausted instead, use the repeat-specific
 operation to add more iterations without losing its saved history:
@@ -1092,18 +1122,25 @@ After opening a session, select its run row and press `?` for these actions.
 | Action | When to use it |
 | --- | --- |
 | `r` Resume | Continue a paused run from its unfinished step, keeping completed nodes. |
-| `t` Retry | Retry an unsuccessful run from its safe checkpoint with the same goal. |
-| `R` Rerun | Start a finished run from the first node with the same goal, chats, and configured limits. Consumed budget counters start at zero. |
-| `c` Continue | Give a finished run a new goal. A successful run starts another full cycle. An unsuccessful run continues from its safe checkpoint. |
+| `t` Retry checkpoint | Retry unsuccessful work in the same entry with the same goal, keeping completed steps. |
+| `c` Continue with goal/context | Revise the goal or add context in the same entry. An unsuccessful run resumes at its checkpoint. A successful one starts a full cycle with its existing chats. |
+| `R` New run from start | Start at the first node with a new entry, fresh chats and fresh budget counters. The original run stays available. |
 | `K` Abort / Cancel | Stop an unfinished run and record its cancellation. |
 
-From Lisp, `(gptel-runner-rerun run)` archives the preceding workflow
-outputs in `(gptel-runner-continuations run)`. Each new history entry has
-`:results` for named outputs and `:node-outcomes` for individual steps.
-Inputs, recorded decisions, and conversations stay with the same run.
-Pass `:reset-budget nil` to
-share the remaining budget with the previous cycle. A background invocation
-uses the same operation via `(gptel-runner-job-command invocation 'rerun)`.
+From Lisp, `(gptel-runner-rerun run)` returns a new run. It uses the same
+workflow, current goal, workspace, initial inputs, context and configured
+limits. Files already changed in the workspace stay changed. Each run has
+its own decisions, results, history and snapshot. Old local snapshots lack a
+separate record of launch inputs. For those, the runner excludes declared
+outputs and internal state and treats remaining manual values as inputs.
+
+Use `(gptel-runner-job-rerun invocation)` for a new background invocation.
+It uses the job revision captured for that run and leaves the schedule alone.
+For scripts that need the former in-place behavior, use
+`(gptel-runner-rerun run :in-place t)` or the existing worker command
+`(gptel-runner-job-command invocation 'rerun)`. Both archive the previous
+cycle in `gptel-runner-continuations` and reuse its chats and decisions.
+In that mode, `:reset-budget nil` keeps consumed counters.
 
 Persistent runs use a named workflow. Explicit node IDs make saved work
 easier to inspect. For generated IDs, recovery matches the workflow's node
@@ -1424,7 +1461,10 @@ include the invocation and worker generation to avoid cross-process collisions.
 
 The dashboard displays background invocations alongside local runs. Press
 `RET` on a node with pending tools to review its requests in the worker
-controls. On other agent nodes, `RET` opens the published conversation.
+controls. On a successful run or its last call, `RET` shows the final
+text result when available. Large saved call and output records over
+256 KiB open directly as read-only text. Other agent rows open the
+published conversation.
 You can always open a published chat with `? v`. The header says
 **Local chat copy**. You can send follow-ups in this copy, and its edits stay
 in your Emacs. To revise the answer used by the workflow, follow **Worker
@@ -1432,10 +1472,11 @@ controls** or use `? w` in the background dashboard. From there, **Feedback**
 asks the worker for a revision and **Accept** returns its answer to the
 workflow. Older invocations still open their saved text transcripts.
 
-A background run row opens its controls. The panel links to the node chats,
+Use `? w` for the worker controls on any background run. The panel links to the node chats,
 shows pending tool requests, and sends actions to the owning worker.
 Use `? m` on the run or node row to read its published handoffs, questions,
-and replies. From a waiting node, `? f` sends feedback to its worker.
+and replies. From a running node, `? S` sends steering to the live worker.
+From a waiting node, `? f` sends feedback to its worker.
 Use `n` and `p` to move between nodes, `TAB` to move between buttons, and
 `q` to return to the dashboard.
 
@@ -1454,9 +1495,11 @@ Choose **Reject & cancel node** to stop the owning node and its children.
 The panel shows submission receipts and worker errors. Use `? h` for the
 full receipt history, `? v` for the node's chat, and `? j` for child transcripts.
 
-For outside-directory file requests from `gptel-agent`, **Approve all + allow
-outside paths** (`A`) also remembers outside access in the conversations owning
-those requests.  It does not grant access to other nodes or future children.
+For outside-directory file requests from `gptel-agent`, choose **Approve +
+remember folder** on an individual request to remember just the displayed
+directory tree. **Approve all + allow outside paths** (`A`) grants access to
+all outside paths in the conversations owning those requests. Other nodes and
+future children keep their own permissions.
 Ordinary tool confirmations, project instruction checks, and file reviews remain
 active.  **Revoke outside access** restores per-operation approval.  These grants
 also end on pause, completion, restart, or a working-directory change and are
@@ -1528,6 +1571,10 @@ started with `background: true`, also finish before their owning request.
 An explicit `DiscussionReport` resumes the parent for synthesis; an ordinary
 child reply remains local, so ask for a report when its findings must affect
 the node's result.  Silent child completion releases the held parent answer.
+Killing a live subagent buffer and confirming cancellation sends one
+cancellation result to the parent. Pending approvals for that worker expire.
+Other workers can continue, and late tool results from the cancelled
+worker are ignored. Closing a window only hides its buffer.
 Cancelling or pausing a node stops its discussions and subagents.  Ordinary
 gptel conversations outside a runner retain their independent discussion
 behavior.

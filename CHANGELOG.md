@@ -36,9 +36,15 @@
   to kill the buffer. Feedback follows interrupted tool output and reasoning,
   preserving unsent drafts. Press `RET` on a dashboard node with pending tools
   to review and approve the requests for that node.
-- Rerun a finished workflow from its first node with the same goal, chats,
-  and fresh budget accounting via `gptel-runner-rerun` or `? R` on the
-  local or background run. Previous outputs remain in continuation history.
+- Start an independent local or background run with `? R`. The Lisp function
+  `gptel-runner-rerun` now returns a new run by default. Pass `:in-place t`
+  for the previous behavior. Retry a checkpoint with `? t` or revise the goal
+  and add context in the current run with `? c`.
+- Use `? S` on a live agent to queue steering for its next model request.
+  With the updated `gptel-agent`, remember individual outside folders from
+  the dashboard and continue after cancelling a blocked subagent.
+- Open completed text results directly, page through large journals, and
+  keep live tool callbacks out of event data.
 
 - Add a compact, collapsible dashboard tree and live background node panels
   with readable requests, direct controls, node navigation, and inline command

@@ -32,5 +32,24 @@
           (gptel-runner-delegation-test--settle)
           (should-not requests))))))
 
+(ert-deftest gptel-runner-delegation-steer-waiting-parent ()
+  (gptel-runner-delegation-test--with-run
+    (let* ((worker (gptel-runner-delegation-test--agent fsm t))
+           (child (gptel-agent--run-fsm worker)))
+      (gptel-runner-delegation-test--answer fsm "Provisional")
+      (should (eq (gptel-fsm-state fsm) 'AGWT))
+      (setq requests nil)
+      (gptel-runner-steer call "Compare the evidence")
+      (should-not requests)
+      (gptel-runner-delegation-test--answer child "Findings")
+      (gptel-runner-delegation-test--settle)
+      (should (equal requests (list fsm)))
+      (let ((data (prin1-to-string (plist-get (gptel-fsm-info fsm) :data))))
+        (should (string-search "Findings" data))
+        (should (string-search "Compare the evidence" data)))
+      (gptel-runner-delegation-test--answer fsm "Compared")
+      (should (eq (gptel-runner-run-state pipeline) 'succeeded))
+      (should (equal "Compared" (gptel-runner-call-result call))))))
+
 (provide 'gptel-runner-request-budget-delegation)
 ;;; gptel-runner-request-budget-delegation.el ends here

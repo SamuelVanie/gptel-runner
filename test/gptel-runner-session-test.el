@@ -315,7 +315,7 @@
         (gptel-make-preset 'structured :schema "new_field string")
         (setq run (gptel-runner-load-run snapshot))
         (should (eq 'gptel-agent (car (gethash 'draft (gptel-runner-run-chats run)))))
-        (gptel-runner-rerun run)
+        (gptel-runner-rerun run :in-place t)
         (should (equal (map-nested-elt (gptel-fsm-info (pop requests))
                                        '(:data :response_format :json_schema :schema :properties))
                        '(:saved_field (:type "integer"))))))))
@@ -1362,7 +1362,7 @@
             (should (string-search "Archived findings" (buffer-string))))
           (should-not requests)
           ;; Viewing history needs no old files, but new execution still does.
-          (gptel-runner-rerun run)
+          (gptel-runner-rerun run :in-place t)
           (should (eq (gptel-runner-run-state run) 'failed))
           (should-not requests))))))
 
