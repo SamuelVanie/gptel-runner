@@ -849,6 +849,9 @@ to visit the chat. Choose `a` to accept, or run
 `M-x gptel-runner-complete-call-from-buffer`. With a region selected in the
 chat, the selected text becomes the result. Otherwise the runner accepts
 the latest revision, or the proposed handoff if you have kept it as submitted.
+The background panel shows that default in **Result**. If a revision fails
+or is interrupted, the last complete proposal remains available. Partial
+output stays in the chat for inspection.
 Acceptance runs the parser and validator and releases the workflow continuation.
 
 For a named workflow, save the session while the gate is waiting. After
@@ -951,9 +954,10 @@ finite budget and continues from the safe checkpoint:
  :additional-requests 8)
 ```
 
-Recovery preserves completed nodes and blackboard values.  Each exhausted
-budget must be increased; the runner reports which keyword is missing rather
-than restarting only to fail at the same limit.
+Recovery preserves completed nodes and blackboard values. If a provider
+error consumed the last allowed call or request, use the same command to
+retry that step. Increase every exhausted budget. The runner reports any
+missing keyword before restarting.
 
 ### Retry unsuccessful work with the same goal
 
@@ -971,6 +975,12 @@ following sequence nodes remain gated until it succeeds.  The function accepts e
 object or the string ID displayed in the dashboard.  An optional `:callback`
 applies to the retry's next terminal transition.  Select a dashboard run or
 call row and choose `t` from its action menu for the same operation.
+
+When a repeat body is interrupted, retry and resume finish the current
+iteration before checking `:until` again. For example, if review approves
+a change and publication fails, retry resumes at publication. A completed
+parallel group keeps all its child outcomes, including failures collected
+by the group, when you retry a later step.
 
 For a reviewer that returned a valid `BLOCKED` verdict, the call itself may
 show `succeeded`: the enclosing repeat's `:stop-when` predicate blocked the
@@ -1533,6 +1543,10 @@ The programmatic control interface is:
 
 Commands are data records with durable receipts.  The worker validates the
 operation, target generation, and current state before applying a command.
+At startup the worker processes queued commands in submission order before
+starting workflow steps. A queued pause holds the first step until resume.
+A queued cancellation leaves the body unstarted and honors an explicit
+`:on-cancel 'finalize` cleanup.
 If a receipt was saved and the command fails to reach the worker's inbox,
 the receipt records `rejected` and the submission error. Once the command is
 published, submission returns its receipt even if lock cleanup reports an

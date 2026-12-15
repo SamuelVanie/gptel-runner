@@ -15,6 +15,11 @@
 (require 'gptel-runner-discussion)
 (require 'gptel-runner-output)
 
+(defvar gptel-runner--defer-run-start nil
+  "Optional predicate taking a run and deferring its initial dispatch.
+The caller must invoke `gptel-runner--start-execution' after the deferral
+ends if the run is still running.")
+
 (defun gptel-runner--make-node (kind properties &optional children)
   "Create a KIND node with PROPERTIES and CHILDREN, allocating an ID if needed."
   (let ((id (plist-get properties :id)))
@@ -83,7 +88,9 @@ execution of the subtree evaluates the predicate again."
 (defun gptel-runner-repeat-until (&rest properties)
   "Return a bounded repeat node described by PROPERTIES.
 The node requires `:body' and a positive `:max'.  `:until', `:stop-when', and
-`:progress-key' are functions accepting the current run.  `:collect-keys' and
+`:progress-key' are functions accepting the current run.  Check `:until' on
+fresh entry and after completed iterations.  An interrupted iteration resumes
+its body before checking `:until' again.  `:collect-keys' and
 `:save-history-as' retain ordered per-iteration blackboard snapshots.
 `:context' is inherited by every agent call in the body."
   (gptel-runner--make-node 'repeat properties (list (plist-get properties :body))))
@@ -652,12 +659,6 @@ Repeat-local progress is cleared; collected histories and limits are kept."
   (mapc (lambda (child) (gptel-runner--skip-subtree run child reason))
         (gptel-runner-node-children node)))
 
-(defun gptel-runner--subtree-ids (node)
-  "Return IDs for NODE and all descendants."
-  (cons (gptel-runner-node-id node)
-        (apply #'append (mapcar #'gptel-runner--subtree-ids
-                                (gptel-runner-node-children node)))))
-
 (defun gptel-runner--cancel-subtree-calls (run nodes reason)
   "Cancel unfinished work in RUN below NODES for REASON.
 NODES is one node or a list of sibling subtrees to cancel together.
@@ -1079,9 +1080,9 @@ Return the new history entry, or nil when NODE does not collect history."
          (progress-fn (plist-get props :progress-key))
          (progress-slot (list 'gptel-runner-progress
                               (gptel-runner-node-id node)))
-         (retry-slot (list 'gptel-runner-retry-repeat
-                           (gptel-runner-node-id node)))
-         (retry-body (gptel-runner-get run retry-slot))
+         (body-slot (list 'gptel-runner-retry-repeat
+                          (gptel-runner-node-id node)))
+         (body-started (gptel-runner-get run body-slot))
          (previous-key (gptel-runner-get run progress-slot)))
     (cl-labels
         ((finish (state value)
@@ -1093,7 +1094,7 @@ Return the new history entry, or nil when NODE does not collect history."
            (let* ((id (gptel-runner-node-id node))
                   (iteration (1+ (gptel-runner-iteration run id))))
              (puthash id iteration (gptel-runner-run-iterations run))
-             (remhash retry-slot (gptel-runner-run-blackboard run))
+             (remhash body-slot (gptel-runner-run-blackboard run))
              (gptel-runner--collect-repeat-history run node iteration)
              (gptel-runner--emit run 'iteration-completed node nil
                                  (list :iteration iteration :progress key))
@@ -1126,10 +1127,13 @@ Return the new history entry, or nil when NODE does not collect history."
                    maximum)
                (finish 'failed (list :type 'iteration-budget :max maximum))
              (unless resume-body (gptel-runner--reset-subtree run body))
+             ;; Partial outputs can already satisfy :until.  Keep the same
+             ;; checkpoint as a targeted retry until the iteration commits.
+             (puthash body-slot t (gptel-runner-run-blackboard run))
              (gptel-runner--execute-node run body #'after-body))))
       (gptel-runner--set-node-state run node 'running)
       (evaluate
-       (lambda (run) (and (not retry-body) until (funcall until run)))
+       (lambda (run) (and (not body-started) until (funcall until run)))
        (lambda (finished)
          (if finished
              (finish 'succeeded nil)
@@ -1420,8 +1424,7 @@ Return the new history entry, or nil when NODE does not collect history."
                                (plist-get (gptel-runner-run-finalization run) :body))
            (when (and (= generation (gptel-runner-run-generation run))
                       (eq (gptel-runner-run-state run) 'running))
-             (gptel-runner--start-duration-clock run)
-             (gptel-runner--execute-finalizer run))))))))
+             (gptel-runner--start-execution run))))))))
 
 (defun gptel-runner--execute-finalize (run node done)
   "Execute the body of finalization NODE in RUN, forwarding its result to DONE."
@@ -1504,6 +1507,23 @@ INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
         (dolist (entry inputs) (add (car entry) (cdr entry))))
        (t (user-error ":inputs must be an alist or hash table"))))
     table))
+
+(defun gptel-runner--start-execution (run)
+  "Start RUN's active clock and enter its workflow or pending finalizer."
+  (unless (and gptel-runner--defer-run-start
+               (funcall gptel-runner--defer-run-start run))
+    (let ((generation (gptel-runner-run-generation run)))
+      (gptel-runner--start-duration-clock run)
+      ;; Expiry can start finalization itself, invalidating this generation.
+      (when (and (= generation (gptel-runner-run-generation run))
+                 (eq (gptel-runner-run-state run) 'running))
+        (if (eq (plist-get (gptel-runner-run-finalization run) :phase) 'finalizing)
+            (gptel-runner--execute-finalizer run)
+          (gptel-runner--execute-node
+           run (gptel-runner-workflow-root (gptel-runner-run-workflow run))
+           (lambda (state value)
+             (when (eq (gptel-runner-run-state run) 'running)
+               (gptel-runner--finish-run run state value)))))))))
 
 (cl-defun gptel-runner-start
     (workflow &rest arguments
@@ -1618,12 +1638,7 @@ CALLBACK runs exactly once with the terminal run."
       (puthash (gptel-runner-run-id run) run gptel-runner--runs)
       (gptel-runner--emit run 'run-started nil nil
                           (list :goal goal :workspace directory))
-      (gptel-runner--start-duration-clock run)
-      (gptel-runner--execute-node
-       run root
-       (lambda (state value)
-         (when (eq (gptel-runner-run-state run) 'running)
-           (gptel-runner--finish-run run state value))))
+      (gptel-runner--start-execution run)
       (gptel-runner--checkpoint run)
       run)))
 
@@ -1642,46 +1657,39 @@ CALLBACK runs exactly once with the terminal run."
                       ('finally '(:body :catch))
                       ('complete '(:body :catch :finally))))))))
 
+(defun gptel-runner--prepare-repeat-for-resume (run node state)
+  "Prepare the body of repeat NODE in RUN for recovery from STATE."
+  (let* ((body (plist-get (gptel-runner-node-properties node) :body))
+         (body-state (gethash (gptel-runner-node-id body)
+                              (gptel-runner-run-node-states run))))
+    (cond
+     ((and (memq state '(blocked stalled)) (eq body-state 'succeeded))
+      (gptel-runner--reset-subtree run body))
+     ;; Older checkpoints only marked targeted retries.  Recover the
+     ;; interrupted iteration before resetting the body's node state.
+     ((memq body-state '(running failed blocked stalled cancelled))
+      (puthash (list 'gptel-runner-retry-repeat (gptel-runner-node-id node))
+               t (gptel-runner-run-blackboard run))))))
+
 (defun gptel-runner--prepare-node-states-for-resume (run &optional subtree)
   "Reset unfinished node states in RUN, retaining completed work in SUBTREE.
-SUBTREE defaults to the workflow root."
-  (let* ((root (or subtree (gptel-runner--source-root run)))
-         (completed (make-hash-table :test #'equal)))
+SUBTREE defaults to the workflow root.  A completed but blocked or stalled
+repeat starts a new body.  An interrupted body keeps its checkpoints."
+  (let ((states (gptel-runner-run-node-states run)))
     (cl-labels
         ((walk (node)
-           (dolist (child (gptel-runner--try-completed-children run node))
-             (dolist (id (gptel-runner--subtree-ids child))
-               (puthash id t completed)))
-           (mapc #'walk (gptel-runner-node-children node))))
-      (walk root))
-    (dolist (id (gptel-runner--subtree-ids root))
-      (let ((state (gethash id (gptel-runner-run-node-states run))))
-        (when (and state
-                   (not (or (gethash id completed) (memq state '(succeeded skipped)))))
-          (gptel-runner--reset-node-state run id))))))
-
-(defun gptel-runner--prepare-terminal-repeat-bodies (run root)
-  "Reset completed repeat bodies in RUN that made ROOT blocked or stalled.
-Other failed composite nodes retain their successful descendants so execution
-can resume at the narrowest safe checkpoint."
-  (cl-labels
-      ((walk
-        (node)
-        (if (and (eq (gptel-runner-node-kind node) 'repeat)
-                 (memq (gethash (gptel-runner-node-id node)
-                                (gptel-runner-run-node-states run))
-                       '(blocked stalled))
-                 (eq (gethash
-                      (gptel-runner-node-id
-                       (plist-get (gptel-runner-node-properties node) :body))
-                      (gptel-runner-run-node-states run))
-                     'succeeded))
-            (gptel-runner--reset-subtree
-             run (plist-get (gptel-runner-node-properties node) :body))
-          (dolist (child (gptel-runner-node-children node))
-            (unless (memq child (gptel-runner--try-completed-children run node))
-              (walk child))))))
-    (walk root)))
+           (let* ((id (gptel-runner-node-id node))
+                  (state (gethash id states)))
+             ;; Execution reuses a succeeded node as a whole, including
+             ;; any failed children retained by a parallel join.
+             (unless (memq state '(succeeded skipped))
+               (when (eq (gptel-runner-node-kind node) 'repeat)
+                 (gptel-runner--prepare-repeat-for-resume run node state))
+               (when state (gptel-runner--reset-node-state run id))
+               (let ((completed (gptel-runner--try-completed-children run node)))
+                 (dolist (child (gptel-runner-node-children node))
+                   (unless (memq child completed) (walk child))))))))
+      (walk (or subtree (gptel-runner--source-root run))))))
 
 (defun gptel-runner--supersede-paused-calls (run)
   "Mark every unfinished historical call skipped before resuming RUN."
@@ -1710,7 +1718,6 @@ When CALLBACK is non-nil, replace the previous terminal callback with it."
     (when (eq phase 'complete)
       (gptel-runner--rewind-subtree run finalizer)
       (setf (gptel-runner-run-finalization run) nil))
-    (gptel-runner--prepare-terminal-repeat-bodies run subtree)
     (gptel-runner--prepare-node-states-for-resume run subtree))
   (cl-incf (gptel-runner-run-generation run))
   (setf (gptel-runner-run-state run) 'running
@@ -1722,19 +1729,7 @@ When CALLBACK is non-nil, replace the previous terminal callback with it."
         (gptel-runner-run-active-count run) 0
         (gptel-runner-run-writer-active run) 0)
   (gptel-runner--emit run event nil nil data)
-  (let ((generation (gptel-runner-run-generation run)))
-    (gptel-runner--start-duration-clock run)
-    ;; An already exhausted body may have entered finalization while starting
-    ;; the clock.  That transition has dispatched its finalizer itself.
-    (when (and (= generation (gptel-runner-run-generation run))
-               (eq (gptel-runner-run-state run) 'running))
-      (if (eq (plist-get (gptel-runner-run-finalization run) :phase) 'finalizing)
-          (gptel-runner--execute-finalizer run)
-        (gptel-runner--execute-node
-         run (gptel-runner-workflow-root (gptel-runner-run-workflow run))
-         (lambda (state value)
-           (when (eq (gptel-runner-run-state run) 'running)
-             (gptel-runner--finish-run run state value)))))))
+  (gptel-runner--start-execution run)
   (gptel-runner--checkpoint run)
   run)
 
@@ -1805,15 +1800,44 @@ Require an integer when INTEGER-ONLY is non-nil."
            (<= (gptel-runner-run-duration-remaining run) 0)
            'duration)))))
 
+(defun gptel-runner--provider-failure-p (run node)
+  "Whether retrying failed NODE in RUN requires another provider attempt.
+Parallel minimums replace their children's errors with counts.  Follow
+only failed branches that recovery will revisit, excluding handled errors
+and finalizers with a separate budget."
+  (let* ((outcome (gethash (gptel-runner-node-id node)
+                           (gptel-runner-run-node-outcomes run)))
+         (failure (plist-get outcome :value)))
+    (when (and (eq (plist-get outcome :state) 'failed) (listp failure))
+      (pcase (plist-get failure :type)
+        ((or 'permanent 'request-error 'driver-error) t)
+        ('budget (memq (plist-get failure :kind) '(calls requests)))
+        ('minimum-successes
+         (let ((completed (gptel-runner--try-completed-children run node))
+               (finalizer (and (eq (gptel-runner-node-kind node) 'finalize)
+                               (plist-get (gptel-runner-node-properties node) :finally))))
+           (cl-some (lambda (child)
+                      (and (not (eq child finalizer))
+                           (not (memq child completed))
+                           (gptel-runner--provider-failure-p run child)))
+                    (gptel-runner-node-children node))))))))
+
 (defun gptel-runner--exhausted-budget-kinds (run)
   "Return run-level budget kinds exhausted by failed RUN.
 For snapshots written before terminal data was retained, infer exhaustion from
 finite limits whose accounting has reached the limit."
-  (let ((failure (gptel-runner--terminal-failure-data run))
-        (at-limit (gptel-runner--budget-kinds-at-limit run)))
+  (let* ((failure (gptel-runner--terminal-failure-data run))
+         (type (and (listp failure) (plist-get failure :type)))
+         (at-limit (gptel-runner--budget-kinds-at-limit run)))
     (cond
-     ((and (listp failure) (eq (plist-get failure :type) 'budget))
+     ((eq type 'budget)
       (delete-dups (cons (plist-get failure :kind) at-limit)))
+     ;; The compact snapshot classification can be just `other'.  Node
+     ;; outcomes preserve the provider diagnosis even after a worker exits.
+     ((and (or (memq 'calls at-limit) (memq 'requests at-limit))
+           (gptel-runner-run-workflow run)
+           (gptel-runner--provider-failure-p run (gptel-runner--source-root run)))
+      at-limit)
      (failure nil)
      (t at-limit))))
 
@@ -1886,7 +1910,7 @@ CALLBACK, when non-nil, replaces the callback for the next terminal state."
                      additional-calls))
          (duration (and (gptel-runner-budget-max-duration budget)
                         additional-duration))
-         (clock-running (and duration (eq state 'running))))
+         (clock-running (and duration (gptel-runner-run-active-started-at run))))
     (unless (or requests calls duration)
       (user-error "None of the requested budgets has a finite limit"))
     ;; Account for elapsed active time before replacing the duration timer.
@@ -2372,7 +2396,8 @@ the corresponding finite limits.  A running or paused run is updated in place
 without restarting calls or workflow nodes.  Extending active duration stops
 and replaces its deadline timer so the added time takes effect immediately.
 
-For a failed run, every exhausted limit must be extended.  Completed nodes and
+For a failed run, every exhausted limit must be extended, including when a
+provider failure used the last allowed call or request.  Completed nodes and
 blackboard values remain intact; unfinished nodes restart from their safe
 workflow checkpoint.  When CALLBACK is non-nil, use it for the run's next
 terminal transition.

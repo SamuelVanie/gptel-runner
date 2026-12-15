@@ -28,6 +28,8 @@
 (declare-function gptel--restore-state "gptel")
 (declare-function gptel--get-buffer-bounds "gptel")
 (declare-function gptel--restore-props "gptel")
+(declare-function gptel-markdown-cycle-block "gptel")
+(defvar gptel--markdown-block-map)
 (declare-function gptel-backend-name "gptel-request")
 (declare-function gptel--make-backend "gptel-request")
 (declare-function org-entry-get "org")
@@ -82,6 +84,7 @@
 (defvar gptel-default-mode)
 (defvar gptel-stream)
 (defvar gptel-tools)
+(defvar gptel--tool-names)
 (defvar gptel-use-tools)
 (defvar gptel-system-prompt)
 (defvar gptel--known-presets)
@@ -970,20 +973,99 @@ DEPTH limits recursion in malformed data."
                     "\n")
             (buffer-substring-no-properties (point-min) (point-max))))))))
 
+(defun gptel-runner-gptel--lookup-chat-tool (path)
+  "Look up saved tool PATH, loading the optional agent registry on demand.
+Legacy names have no category, so prefer an existing registration.  For
+qualified paths, never substitute a tool from a different category."
+  (or (ignore-errors (gptel-get-tool path))
+      (and (or (stringp path) (equal (car path) "gptel-agent"))
+           (require 'gptel-agent nil t)
+           (ignore-errors (gptel-get-tool path)))))
+
 (defun gptel-runner-gptel--resolve-chat-tool (reference enabled)
   "Resolve saved REFERENCE in the local registry.
 When ENABLED, require an explicitly selected supervision tool to be available."
   (let* ((supervised (and enabled (gptel-runner-gptel-supervised-tool-p reference)))
          (path (if (and supervised (stringp reference)) (list "gptel-agent" reference) reference))
-         (tool (ignore-errors (gptel-get-tool path))))
+         (tool (gptel-runner-gptel--lookup-chat-tool path)))
     (when (and supervised (not (gptel-tool-p tool)))
-      (when (require 'gptel-agent nil t)
-        (setq tool (ignore-errors (gptel-get-tool path))))
-      (unless (gptel-tool-p tool)
-        (user-error "Install gptel-agent with the saved workflow tool %S" reference)))
+      (user-error "Install gptel-agent with the saved workflow tool %S" reference))
     (if (gptel-tool-p tool) tool
       (display-warning 'gptel-runner (format "Missing saved tool %S" reference))
       nil)))
+
+(defun gptel-runner-gptel--tool-fences (start end)
+  "Return the outer fence positions of the tool role from START to END."
+  (save-excursion
+    (goto-char start)
+    (beginning-of-line)
+    (when (and (= start (line-end-position))
+               (looking-at "\\(`\\{3,\\}\\) ?tool\\_>"))
+      (let ((open (point)) (fence (match-string-no-properties 1)))
+        (goto-char end)
+        (when (looking-at (concat "\n" fence "[ \t]*$"))
+          (cons open (match-end 0)))))))
+
+(defun gptel-runner-gptel--cycle-saved-tool ()
+  "Toggle a saved tool block whose fences this gptel cannot parse."
+  (interactive)
+  (save-excursion
+    (beginning-of-line)
+    (let* ((closing (looking-at-p "`\\{3,\\}[ \t]*$"))
+           (start (if closing
+                      (and (not (bobp)) (previous-single-property-change (1- (point)) 'gptel))
+                    (line-end-position)))
+           (end (and start (next-single-property-change start 'gptel)))
+           (role (and start (get-text-property start 'gptel))))
+      (when (and start (or (not closing) (equal end (1- (point)))))
+        (if-let* ((fold (cl-find-if (lambda (ov) (overlay-get ov 'gptel-runner-tool-fold))
+                                    (overlays-at start))))
+            (delete-overlay fold)
+          ;; Recheck edited fences before hiding anything.  Legacy tool
+          ;; results without a call ID can have a plain symbol as their role.
+          (when-let* ((end)
+                      ((eq (if (consp role) (car role) role) 'tool))
+                      (fences (gptel-runner-gptel--tool-fences start end))
+                      (fold (make-overlay start (cdr fences))))
+            (overlay-put fold 'gptel-runner-tool-fold t)
+            (overlay-put fold 'evaporate t)
+            (overlay-put fold 'invisible t)
+            (overlay-put fold 'before-string (propertize "..." 'face 'shadow))))))))
+
+(defvar gptel-runner-gptel--saved-tool-map
+  (define-keymap "TAB" #'gptel-runner-gptel--cycle-saved-tool
+                 "<tab>" #'gptel-runner-gptel--cycle-saved-tool)
+  "Fallback bindings for tool fences unsupported by the local gptel.")
+
+(defun gptel-runner-gptel--fold-saved-tool (start close)
+  "Fold a tool from START to CLOSE at the current header and return its map."
+  (if (get-char-property start 'invisible)
+      gptel--markdown-block-map
+    ;; Never let gptel's fence search run into another turn.
+    (save-restriction
+      (narrow-to-region (point) (min (point-max) (1+ close)))
+      (gptel-markdown-cycle-block))
+    (let ((fold (cdr (get-char-property-and-overlay start 'invisible))))
+      (if (and fold (= (overlay-end fold) close))
+          gptel--markdown-block-map
+        ;; gptel 0.9.9.6 only understands triple backticks, and an
+        ;; embedded fence can also make it fold only part of a result.
+        (when fold (delete-overlay fold))
+        (gptel-runner-gptel--cycle-saved-tool)
+        gptel-runner-gptel--saved-tool-map))))
+
+(defun gptel-runner-gptel--restore-tool-folds ()
+  "Restore native folds and fence keymaps around saved tool roles."
+  (unless (derived-mode-p 'org-mode)
+    (save-excursion
+      (with-silent-modifications
+        (dolist (range (alist-get 'tool (gptel--get-buffer-bounds)))
+          (when-let* ((start (car range)) (end (cadr range))
+                      (fences (gptel-runner-gptel--tool-fences start end)))
+            (goto-char (car fences))
+            (let ((map (gptel-runner-gptel--fold-saved-tool start (cdr fences))))
+              (put-text-property (point) start 'keymap map)
+              (put-text-property (1+ end) (cdr fences) 'keymap map))))))))
 
 (defun gptel-runner-gptel-chat-from-record (record &optional external submitted rendered
                                                    preset workspace)
@@ -1055,6 +1137,7 @@ WORKSPACE is the owning node's directory and overrides the saved directory."
                                                      gptel--backend-name)))
             (when ceiling (gptel-agent-policy-inherit ceiling))
             (gptel--restore-props bounds)
+            (gptel-runner-gptel--restore-tool-folds)
             (gptel-runner-gptel-restore-submitted-end
              buffer (or submitted (plist-get record :sent-end)) rendered)
             (gptel-runner-gptel--restore-preset-context preset settings)
@@ -1125,6 +1208,7 @@ Use EXTERNAL ownership, PRESET and the node WORKSPACE."
          (target (or workspace (alist-get 'gptel-runner-directory settings)))
          (directory (and (stringp target) (file-name-absolute-p target)
                          (file-name-as-directory target)))
+         tool-names
          ;; Keep even independent imports externally owned while restoring:
          ;; mode hooks and failed-import cleanup must not autosave partial
          ;; settings or a transcript whose tool policy was rejected.
@@ -1144,9 +1228,16 @@ Use EXTERNAL ownership, PRESET and the node WORKSPACE."
                     ((or 'gptel-max-tokens 'gptel--num-messages-to-send) (natnump (cdr entry)))
                     ('gptel-temperature (numberp (cdr entry))))
               (set (make-local-variable (car entry)) (cdr entry))))
+          ;; Native gptel skips missing names.  Give it the chance to find
+          ;; optional tools before it applies the saved selection.
+          (setq tool-names (if (derived-mode-p 'org-mode)
+                               (split-string (or (org-entry-get (point-min) "GPTEL_TOOLS") ""))
+                             gptel--tool-names))
+          (mapc #'gptel-runner-gptel--lookup-chat-tool tool-names)
           ;; The native restorer checks for a visited file.  This chat
           ;; stays independent of the snapshot after restoration.
           (let ((buffer-file-name "gptel chat")) (gptel--restore-state))
+          (gptel-runner-gptel--restore-tool-folds)
           ;; The native reader already applied any saved named preset.
           ;; An inline workflow preset has no name in this format.
           (when (and (consp preset) (not gptel--preset))
@@ -1159,9 +1250,7 @@ Use EXTERNAL ownership, PRESET and the node WORKSPACE."
           (when gptel-use-tools
             ;; Native gptel skips missing tools.  An enabled delegated tool
             ;; still needs its original implementation when a chat reopens.
-            (dolist (ref (if (derived-mode-p 'org-mode)
-                             (split-string (or (org-entry-get (point-min) "GPTEL_TOOLS") ""))
-                           (alist-get 'gptel--tool-names settings)))
+            (dolist (ref tool-names)
               (when (gptel-runner-gptel-supervised-tool-p ref)
                 (let ((tool (gptel-runner-gptel--resolve-chat-tool ref t)))
                   (setq-local gptel-tools (cons tool (cl-remove ref gptel-tools
@@ -2042,6 +2131,13 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
     (plist-put (gptel-fsm-info fsm) :runner-feedback-posted t)
     (unless (eq state 'succeeded) (gptel--handle-post fsm)))
   (when (eq fsm (gptel-runner-call-fsm call))
+    ;; A pause invalidates GENERATION before aborting the current FSM.
+    ;; Keep its partial output visible, but exclude it from default Accept.
+    (when-let* (((not (eq state 'succeeded)))
+                (marker (plist-get (gptel-fsm-info fsm) :tracking-marker))
+                (buffer (gptel-runner-call-buffer call))
+                ((eq (marker-buffer marker) buffer)))
+      (gptel-runner-gptel-restore-submitted-end buffer (marker-position marker)))
     (setf (gptel-runner-call-driver-data call)
           (plist-put (gptel-runner-call-driver-data call) :feedback-active nil)))
   (when (and (= generation (gptel-runner-call-generation call))
@@ -2050,6 +2146,13 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
           (plist-put (gptel-runner-call-driver-data call) :feedback-active nil))
     (gptel-runner-gptel--stop-supervision call)
     (gptel-runner-gptel--retire-request call)
+    ;; The worker panel and checkpoints read the proposed result from CALL.
+    ;; Use the same response span as Accept, excluding the unsent draft.
+    (when-let* (((eq state 'succeeded))
+                (buffer (gptel-runner-call-buffer call))
+                ((buffer-live-p buffer))
+                (response (gptel-runner-gptel--last-response buffer)))
+      (setf (gptel-runner-call-result call) response))
     (setf (gptel-runner-call-state call) 'waiting-feedback
           (gptel-runner-call-tool-names call) nil)
     (gptel-runner-gptel--show-feedback-status call)

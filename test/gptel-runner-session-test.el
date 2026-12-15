@@ -680,6 +680,68 @@
         (should (equal "Ready after review" (gptel-runner-get run 'review)))
         (should-not requests)))))
 
+(ert-deftest gptel-runner-session-background-panel-shows-acceptance-candidate ()
+  (require 'gptel-runner-jobs-panel)
+  (dolist (scenario '(revision failure partial interrupted override))
+    (gptel-runner-session-test--with-run
+      (gptel-runner-defworkflow feedback-gate (:persist t :completion response)
+        (gptel-runner-agent-step :id 'review :agent 'reader :prompt "Review"
+                                 :pause-after t :save-as 'answer))
+      (let* ((gptel-runner-headless t)
+             (gptel-runner-job-directory gptel-runner-snapshot-directory)
+             (gptel-runner-jobs--run (gptel-runner-start 'feedback-gate))
+             (gptel-runner-jobs--invocation
+              (list :format 'runner-invocation :version gptel-runner-jobs--version
+                    :id "review" :epoch 1
+                    :directory (expand-file-name "runs/review/" gptel-runner-job-directory)))
+             (gptel-runner-jobs--exports (make-hash-table :test #'equal))
+             (gptel-runner-jobs--dirty nil)
+             (gptel-runner-dashboard-refresh-interval nil)
+             (call (car (gptel-runner-run-calls gptel-runner-jobs--run)))
+             (expected (if (eq scenario 'failure) "Original" "Revision"))
+             (override (and (eq scenario 'override) "Edited by reviewer")))
+        (gptel-runner-gptel-test--reply (pop requests) "Original" "stop")
+        (with-current-buffer (gptel-runner-call-buffer call)
+          (goto-char (point-max))
+          (insert "Private draft"))
+        (unless (eq scenario 'failure)
+          (gptel-runner-gptel-feedback call "Revise")
+          (gptel-runner-gptel-test--reply (pop requests) "Revision" "stop"))
+        (when (memq scenario '(failure partial interrupted))
+          (gptel-runner-gptel-feedback call "Try again")
+          (let* ((fsm (pop requests)) (info (gptel-fsm-info fsm)))
+            (unless (eq scenario 'failure)
+              (funcall (plist-get info :callback) "Incomplete" info))
+            (if (eq scenario 'interrupted)
+                (gptel-runner-pause-call call)
+              (setf (plist-get (gptel-fsm-info fsm) :error) "Offline")
+              (gptel--fsm-transition fsm 'ERRS))))
+        (should (eq (gptel-runner-call-state call) 'waiting-feedback))
+        (should-not (gptel-runner-get gptel-runner-jobs--run 'answer))
+        (gptel-runner-jobs--publish)
+        (with-temp-buffer
+          (gptel-runner-panel-mode)
+          (setq-local gptel-runner-background--target
+                      (list 'background-call "review" 1 (gptel-runner-call-id call)))
+          (gptel-runner-panel-refresh)
+          (should (search-forward "Accept response" nil t))
+          (should (search-forward (concat "Result\n" expected "\n\n") nil t))
+          (should-not (string-search "Private draft" (buffer-string))))
+        ;; A failed partial response stays in the chat for inspection, even
+        ;; across a checkpoint, but must not replace the proposed revision.
+        (when (eq scenario 'partial)
+          (let ((file (gptel-runner-run-snapshot-file gptel-runner-jobs--run)))
+            (gptel-runner-pause-run gptel-runner-jobs--run)
+            (gptel-runner-forget-run gptel-runner-jobs--run)
+            (setq gptel-runner-jobs--run (gptel-runner-load-run file)
+                  call (car (gptel-runner-run-calls gptel-runner-jobs--run)))
+            (with-current-buffer (gptel-runner-call-chat-buffer call)
+              (should (string-search "Incomplete" (buffer-string)))
+              (should (string-search "Private draft" (buffer-string))))))
+        (gptel-runner-complete-call-from-buffer override call)
+        (should (equal (gptel-runner-get gptel-runner-jobs--run 'answer)
+                       (or override expected)))))))
+
 (ert-deftest gptel-runner-session-background-publishes-editable-chat ()
   (gptel-runner-session-test--with-run
     (let* ((gptel-runner-jobs--run

@@ -1817,6 +1817,140 @@
           (kill-buffer chat)
           (when restored (kill-buffer restored)))))))
 
+(ert-deftest gptel-runner-gptel-restore-loads-optional-agent-tools-by-category ()
+  (gptel-runner-gptel-test--with-transport
+    (let* ((gptel--known-tools nil)
+           (other (gptel-make-tool :category "other" :name "Read"
+                                   :description "Unrelated." :function #'ignore))
+           (original-require (symbol-function 'require))
+           (record (list :version 1 :name "*runner optional tools*" :mode 'text-mode
+                         :point 1 :text "Draft" :directory temporary-file-directory
+                         :backend "runner-test" :settings '((gptel-use-tools . t))
+                         :tools '(("gptel-agent" "Read") ("gptel-agent" "Grep")
+                                  ("other" "Read"))))
+           loaded chat copy)
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feature &rest args)
+                   (if (not (eq feature 'gptel-agent))
+                       (apply original-require feature args)
+                     (should-not loaded)
+                     (setq loaded
+                           (mapcar (lambda (name)
+                                     (gptel-make-tool :category "gptel-agent" :name name
+                                                      :description "Saved." :function #'ignore))
+                                   '("Read" "Grep")))
+                     feature))))
+        (unwind-protect
+            (progn
+              (setq chat (gptel-runner-gptel-chat-from-record record t))
+              (should loaded)
+              (setq copy (gptel-runner-gptel-chat-from-text (gptel-runner-gptel-chat-text chat) t))
+              (dolist (buffer (list chat copy))
+                (should (equal (buffer-local-value 'gptel-tools buffer)
+                               (append loaded (list other)))))
+              ;; Earlier native footers carry only names.  Load an
+              ;; unregistered one before gptel drops the selection.
+              (kill-buffer copy)
+              (setq loaded nil gptel--known-tools nil
+                    copy (gptel-runner-gptel-chat-from-text
+                          "Q\n;; Local Variables:\n;; gptel--tool-names: (\"Grep\")\n;; End:\n" t))
+              (should loaded)
+              (should (equal (buffer-local-value 'gptel-tools copy) (cdr loaded))))
+          (when chat (kill-buffer chat))
+          (when copy (kill-buffer copy)))))))
+
+(ert-deftest gptel-runner-gptel-restore-optional-tools-without-agent ()
+  (gptel-runner-gptel-test--with-transport
+    (let* ((gptel--known-tools nil)
+           (other (gptel-make-tool :category "other" :name "Read"
+                                   :description "Unrelated." :function #'ignore))
+           (original-require (symbol-function 'require))
+           (record (list :version 1 :name "*runner no agent*" :mode 'text-mode
+                         :point 1 :text "Draft" :directory temporary-file-directory
+                         :tools '(("gptel-agent" "Read") ("other" "Read")))))
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feature &rest args)
+                   (unless (memq feature '(gptel-agent gptel-agent-policy-request))
+                     (apply original-require feature args)))))
+        (let ((chat (gptel-runner-gptel-chat-from-record record t)))
+          (unwind-protect
+              (should (equal (buffer-local-value 'gptel-tools chat) (list other)))
+            (kill-buffer chat)))
+        (should-error (gptel-runner-gptel-chat-from-record
+                       (append '(:policy-ceiling ((strict . "/"))) record) t)
+                      :type 'user-error)))))
+
+(defun gptel-runner-gptel-test--check-saved-fold (source fence original bounds)
+  "Check a saved SOURCE with FENCE against ORIGINAL text and role BOUNDS."
+  (let ((copy (gptel-runner-gptel-chat-from-text source t)))
+    (unwind-protect
+        (with-current-buffer copy
+          (should (eq major-mode 'text-mode))
+          (pcase-let* ((`(,start ,end . ,_) (cadr (assq 'tool bounds)))
+                       (close (1+ end)))
+            (goto-char start)
+            (beginning-of-line)
+            (should (invisible-p (1+ start)))
+            (should (invisible-p (1- end)))
+            (should-not (invisible-p (+ close (length fence) 1)))
+            (when (= (length fence) 3)
+              (should (eq (key-binding (kbd "TAB")) #'gptel-markdown-cycle-block)))
+            (call-interactively (key-binding (kbd "TAB")))
+            (should-not (invisible-p (1+ start)))
+            (goto-char close)
+            (call-interactively (key-binding (kbd "<tab>")))
+            (should (invisible-p (1- end)))
+            (search-forward "user text")
+            (should-not (invisible-p (point))))
+          (should (equal (gptel--get-buffer-bounds) bounds))
+          (should (equal (buffer-substring-no-properties (point-min) (point-max)) original)))
+      (kill-buffer copy))))
+
+(ert-deftest gptel-runner-gptel-restore-saved-tool-folds-and-tab ()
+  (gptel-runner-gptel-test--with-transport
+    (dolist (fence '("```" "`````"))
+      (let* ((gptel-default-mode 'text-mode)
+             (chat (gptel-runner-gptel--new-chat "*runner folds*" "Question"))
+             (body (concat "\n(:name \"Read\" :args nil)\n\n"
+                           (if (= (length fence) 3) "plain" "code\n```js\nx\n```\nmore")))
+             (heading (concat fence " tool (Read nil)")))
+        (unwind-protect
+            (with-current-buffer chat
+              (insert "\n\n" (propertize heading 'gptel 'ignore)
+                      (propertize body 'gptel (if (= (length fence) 3) '(tool . "call-1") '(tool)))
+                      (propertize (concat "\n" fence "\n") 'gptel 'ignore)
+                      (propertize "Answer" 'gptel 'response)
+                      "\n``` tool (ordinary example)\nuser text\n```\n")
+              (let ((text (gptel-runner-gptel-chat-text chat))
+                    (original (buffer-substring-no-properties (point-min) (point-max)))
+                    (bounds (gptel--get-buffer-bounds)))
+                (dolist (source (list text (replace-regexp-in-string
+                                            "^;; gptel-runner-chat: .*\n" "" text)))
+                  (gptel-runner-gptel-test--check-saved-fold source fence original bounds))))
+          (kill-buffer chat))))))
+
+(ert-deftest gptel-runner-gptel-restore-tool-fold-respects-edits-and-other-overlays ()
+  (with-temp-buffer
+    (text-mode)
+    (insert (propertize "``` tool (Read nil)" 'gptel 'ignore)
+            (propertize "\nresult\n```\nmore" 'gptel 'tool)
+            (propertize "\n```\n" 'gptel 'ignore)
+            "following text")
+    (gptel-runner-gptel--restore-tool-folds)
+    (goto-char (point-min))
+    (let* ((start (line-end-position))
+           (foreign (make-overlay start (+ start 2))))
+      (should (invisible-p (1- (next-single-property-change start 'gptel))))
+      (overlay-put foreign 'invisible 'unrelated)
+      (call-interactively (key-binding (kbd "TAB")))
+      (should (overlay-buffer foreign))
+      (should-not (invisible-p (+ start 3)))
+      (save-excursion
+        (goto-char (1+ (next-single-property-change start 'gptel)))
+        (delete-char 4))
+      (call-interactively (key-binding (kbd "TAB")))
+      (should-not (invisible-p (1- (point-max)))))))
+
 (ert-deftest gptel-runner-gptel-restore-requires-enabled-delegation-tool ()
   (gptel-runner-gptel-test--with-transport
     (let* ((gptel--known-tools nil)

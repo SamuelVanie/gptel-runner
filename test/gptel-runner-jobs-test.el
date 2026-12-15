@@ -438,6 +438,142 @@
                              (and (memq phase '(open closing))
                                   (eq owner-state 'dead))) t)))))))
 
+(defun gptel-runner-jobs-test--synchronous-job ()
+  "Create a job whose first step leaves a visible effect immediately."
+  (let ((init (expand-file-name "synchronous.el" gptel-runner-job-directory)))
+    (with-temp-file init
+      (prin1 '(gptel-runner-defworkflow synchronous ()
+                (gptel-runner-elisp-step
+                 :id 'work :function
+                 (lambda (_run _node)
+                   (write-region "ran" nil "effect" t 'silent))))
+             (current-buffer)))
+    (gptel-runner-jobs-test--job 'synchronous nil init)))
+
+(ert-deftest gptel-runner-jobs-startup-cancel-precedes-synchronous-work ()
+  (dolist (scenario '(((cancel pause resume cancel) (applied rejected rejected rejected))
+                      ((pause resume cancel) (applied applied applied))))
+    (gptel-runner-jobs-test--isolated
+      (let* ((gptel-runner-job-launch-function #'ignore)
+             (run (gptel-runner-job-run (gptel-runner-jobs-test--synchronous-job))))
+        (dolist (operation (car scenario))
+          (gptel-runner-job-command run operation))
+        (gptel-runner-jobs-test--launch run)
+        (setq run (gptel-runner-jobs-test--finished run))
+        (should (eq (plist-get run :state) 'cancelled))
+        (should-not (plist-get run :calls))
+        (should-not (file-exists-p (expand-file-name "effect" gptel-runner-job-directory)))
+        (should (equal (mapcar (lambda (r) (plist-get r :status))
+                               (reverse (gptel-runner-invocation-commands run)))
+                       (cadr scenario)))))))
+
+(ert-deftest gptel-runner-jobs-startup-ignores-init-workflows ()
+  (dolist (cancel '(t nil))
+    (gptel-runner-jobs-test--isolated
+      (let ((gptel-runner-job-launch-function #'ignore)
+            (init (expand-file-name "init.el" gptel-runner-job-directory))
+            (effect (expand-file-name "effect" gptel-runner-job-directory)))
+        (with-temp-file init
+          (prin1 '(progn
+                    (gptel-runner-start
+                     (gptel-runner-elisp-step :id 'helper :function #'ignore))
+                    (gptel-runner-defworkflow target ()
+                      (gptel-runner-elisp-step
+                       :id 'work :async t :function
+                       (lambda (_run _node resolve _reject)
+                         (write-region "ran" nil "effect" t 'silent)
+                         (run-at-time 0.05 nil resolve 'ok)
+                         nil))))
+                 (current-buffer)))
+        (let ((run (gptel-runner-job-run (gptel-runner-jobs-test--job 'target nil init))))
+          (when cancel (gptel-runner-job-command run 'cancel))
+          (gptel-runner-jobs-test--launch run)
+          (setq run (gptel-runner-jobs-test--finished run))
+          (if cancel
+              (progn
+                (should (eq (plist-get run :state) 'cancelled))
+                (should (eq (plist-get (car (gptel-runner-invocation-commands run))
+                                       :status) 'applied))
+                (should-not (file-exists-p effect)))
+            (should (eq (plist-get run :state) 'succeeded))
+            (should (= (length (plist-get run :calls)) 1))
+            (should (equal (with-temp-buffer (insert-file-contents effect) (buffer-string))
+                           "ran")))
+          (with-temp-buffer
+            (insert-file-contents (expand-file-name "events.el" (plist-get run :directory)))
+            (while (progn (skip-chars-forward " \t\r\n") (not (eobp)))
+              (should (equal (plist-get (read (current-buffer)) :run)
+                             (plist-get run :run-id))))))))))
+
+(ert-deftest gptel-runner-jobs-startup-cancel-runs-only-opted-in-cleanup ()
+  (gptel-runner-jobs-test--isolated
+    (let* ((gptel-runner-job-launch-function #'ignore)
+           (init (expand-file-name "cleanup.el" gptel-runner-job-directory)))
+      (with-temp-file init
+        (prin1 '(gptel-runner-defworkflow cleanup ()
+                  (gptel-runner-finalize
+                   :id 'root :on-cancel 'finalize :max-duration 10
+                   :body (gptel-runner-elisp-step :id 'work :function #'ignore)
+                   :finally (gptel-runner-elisp-step :id 'cleanup :function #'ignore)))
+               (current-buffer)))
+      (let ((run (gptel-runner-job-run (gptel-runner-jobs-test--job 'cleanup nil init))))
+        (gptel-runner-job-command run 'cancel)
+        (gptel-runner-jobs-test--launch run)
+        (setq run (gptel-runner-jobs-test--finished run))
+        (should (eq (plist-get run :state) 'cancelled))
+        (should (equal (mapcar (lambda (c) (plist-get c :node)) (plist-get run :calls))
+                       '(cleanup)))))))
+
+(ert-deftest gptel-runner-jobs-startup-pause-waits-for-resume ()
+  (gptel-runner-jobs-test--isolated
+    (let* ((gptel-runner-job-launch-function #'ignore)
+           (run (gptel-runner-job-run (gptel-runner-jobs-test--synchronous-job)))
+           (effect (expand-file-name "effect" gptel-runner-job-directory))
+           (pause (gptel-runner-job-command run 'pause)))
+      (gptel-runner-jobs-test--launch run)
+      (setq run (gptel-runner-jobs-test--wait
+                 run (lambda (r) (or (eq (plist-get r :phase) 'closed)
+                                     (eq (plist-get r :state) 'paused)))))
+      (should (eq (plist-get run :state) 'paused))
+      (should-not (plist-get run :calls))
+      (should-not (file-exists-p effect))
+      (gptel-runner-jobs-test--command run 'resume)
+      (should (eq (plist-get (gptel-runner-job-command-status run (plist-get pause :id))
+                             :status) 'applied))
+      (should (eq (plist-get (gptel-runner-jobs-test--finished run) :state) 'succeeded))
+      (should (equal (with-temp-buffer (insert-file-contents effect) (buffer-string))
+                     "ran")))))
+
+(ert-deftest gptel-runner-jobs-startup-recovery-drains-controls-before-provider ()
+  (gptel-runner-jobs-test--isolated
+    (let* ((gptel-runner-job-launch-function #'ignore)
+           (run (gptel-runner-job-run (gptel-runner-jobs-test--job)))
+           (pause (gptel-runner-job-command run 'pause)))
+      (gptel-runner-jobs-test--launch run)
+      (gptel-runner-jobs-test--wait
+       run (lambda (r) (eq (plist-get (gptel-runner-job-command-status
+                                       r (plist-get pause :id)) :status) 'applied)))
+      (delete-process (car gptel-runner-jobs-test--processes))
+      (accept-process-output nil 0.1)
+      ;; Hold the recovery launch as well.  Resume must not race the later
+      ;; cancel into starting even one fake provider request.
+      (gptel-runner-job-command run 'resume)
+      (gptel-runner-job-command run 'cancel)
+      (setq run (gptel-runner-invocation-get (plist-get run :id)))
+      (should (= (plist-get run :epoch) 2))
+      (gptel-runner-jobs-test--launch run)
+      (setq run (gptel-runner-jobs-test--finished run))
+      (should (eq (plist-get run :state) 'cancelled))
+      (should-not (plist-get run :calls))
+      (should (equal (mapcar (lambda (r) (plist-get r :status))
+                             (gptel-runner-invocation-commands run))
+                     '(applied applied applied)))
+      (let* ((file (expand-file-name "checkpoint.el" (plist-get run :directory)))
+             (saved (plist-get (gptel-runner-store--read-file file) :run))
+             (budget (plist-get saved :budget)))
+        (should (zerop (plist-get budget :calls)))
+        (should (zerop (plist-get budget :requests)))))))
+
 (ert-deftest gptel-runner-jobs-overlap-pause-feedback-and-restart ()
   (gptel-runner-jobs-test--isolated
    (let* ((job (gptel-runner-jobs-test--job 'background-example-feedback))

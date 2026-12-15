@@ -226,5 +226,72 @@ optionally tracks inner progress.  Both loops collect the worker's result."
           (should (= (length (gptel-runner-fake-driver-starts restored-driver)) 3))
           (gptel-runner-nested-repeat-test--assert-history restored))))))
 
+(ert-deftest gptel-runner-nested-repeat-finishes-interrupted-body-before-until ()
+  (dolist (recovery '(retry reload legacy-reload extend))
+    (ert-info ((format "Recovery: %s" recovery))
+      (gptel-runner-elisp-test--isolated
+        (gptel-runner-register-agent 'publisher)
+        (let* ((driver (gptel-runner-fake-driver-create))
+               (reload (memq recovery '(reload legacy-reload)))
+               (reviews 0)
+               checks
+               (approved (lambda (run)
+                           (push (gptel-runner-get run 'published) checks)
+                           (gptel-runner-get run 'approved))))
+          (gptel-runner-defworkflow publish-review ()
+            (gptel-runner-sequence
+             (gptel-runner-repeat-until
+              :id 'outer :max 1 :until approved
+              :body (gptel-runner-repeat-until
+                     :id 'inner :max 1 :until approved
+                     :collect-keys '(approved published) :save-history-as 'history
+                     :body (gptel-runner-sequence
+                            (gptel-runner-elisp-step
+                             :id 'review :save-as 'approved
+                             :function (lambda (_run _node) (cl-incf reviews) t))
+                            (gptel-runner-agent-step
+                             :id 'publish :agent 'publisher :prompt "Publish"
+                             :save-as 'published))))
+             (gptel-runner-elisp-step
+              :id 'after :function (lambda (run _node)
+                                     (gptel-runner-get run 'published)))))
+          (unless (eq recovery 'extend)
+            (gptel-runner-fake-queue driver 'publisher
+                                     (if reload '(:manual t)
+                                       '(:status permanent :value "offline"))))
+          (let ((run (gptel-runner-start 'publish-review :driver driver
+                                         :max-calls (if (eq recovery 'extend) 0 2))))
+            (should (gptel-runner-get run 'approved))
+            (should-not (gptel-runner-get run 'history))
+            (when reload
+              (when (eq recovery 'legacy-reload)
+                ;; Older snapshots only recorded an explicit :from-node.
+                (dolist (id '(inner outer))
+                  (remhash (list 'gptel-runner-retry-repeat id)
+                           (gptel-runner-run-blackboard run))))
+              (gptel-runner-pause-run run)
+              (gptel-runner-store-flush-pending)
+              (gptel-runner-forget-run run)
+              (setq driver (gptel-runner-fake-driver-create)
+                    run (gptel-runner-load-run
+                         (gptel-runner-run-snapshot-file run) nil driver)))
+            (gptel-runner-fake-queue driver 'publisher '(:manual t :value "live"))
+            (pcase recovery
+              ('retry (gptel-runner-retry run))
+              ((or 'reload 'legacy-reload) (gptel-runner-resume-run run))
+              ('extend (gptel-runner-extend run :additional-calls 1)))
+            (should (eq (gptel-runner-node-state run 'publish) 'running))
+            (should (= reviews 1))
+            (should-not (eq (gptel-runner-node-state run 'after) 'succeeded))
+            (should (equal checks '(nil nil)))
+            (gptel-runner-fake-release
+             driver (car (last (gptel-runner-fake-driver-starts driver))))
+            (should (eq (gptel-runner-run-state run) 'succeeded))
+            (should (equal (gptel-runner-node-result run 'after) "live"))
+            (should (equal checks '("live" "live" nil nil)))
+            (should (= (gptel-runner-iteration run 'outer) 1))
+            (should (equal (gptel-runner-get run 'history)
+                           '((:iteration 1 :values ((approved . t) (published . "live"))))))))))))
+
 (provide 'gptel-runner-nested-repeat-test)
 ;;; gptel-runner-nested-repeat-test.el ends here

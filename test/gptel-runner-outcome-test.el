@@ -200,6 +200,90 @@
             (should (equal (gptel-runner-node-outcome restored 'failed)
                            '(:node failed :state failed :value (:type elisp-error :error nil))))))))))
 
+(ert-deftest gptel-runner-outcomes-extend-failed-provider-after-reload ()
+  (dolist (scenario '(agent minimum minimum-reload))
+    (ert-info ((format "Provider recovery: %s" scenario))
+      (gptel-runner-outcome-test--isolated
+        (gptel-runner-register-agent 'worker)
+        (let ((driver (gptel-runner-fake-driver-create))
+              (step (gptel-runner-agent-step
+                     :id 'work :agent 'worker :prompt "Go" :save-as 'answer)))
+          (gptel-runner-defworkflow provider-recovery ()
+            (if (eq scenario 'agent) step
+              (gptel-runner-sequence
+               (gptel-runner-parallel :id 'group :policy 'minimum-successes
+                                      :minimum-successes 1 step))))
+          (gptel-runner-fake-queue driver 'worker '(:status permanent :value "offline"))
+          (let ((run (gptel-runner-start 'provider-recovery :driver driver :max-calls 1)))
+            (should (eq (gptel-runner-run-state run) 'failed))
+            (unless (eq scenario 'agent)
+              (should (eq (plist-get (gptel-runner-run-terminal-data run) :type)
+                          'minimum-successes)))
+            (unless (eq scenario 'minimum)
+              (let ((file (gptel-runner-outcome-test--save run)))
+                (gptel-runner-forget-run run)
+                (setq driver (gptel-runner-fake-driver-create)
+                      run (gptel-runner-load-run file nil driver))))
+            (should-error (gptel-runner-retry run) :type 'user-error)
+            (gptel-runner-fake-queue driver 'worker '(:value "recovered"))
+            (gptel-runner-extend run :additional-calls 1)
+            (should (eq (gptel-runner-run-state run) 'succeeded))
+            (should (equal (gptel-runner-get run 'answer) "recovered"))
+            (should (= (gptel-runner-budget-calls (gptel-runner-run-budget run)) 2))))))))
+
+(ert-deftest gptel-runner-outcomes-extend-ignores-completed-provider-failures ()
+  (gptel-runner-outcome-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let ((driver (gptel-runner-fake-driver-create)))
+      (gptel-runner-fake-queue driver 'worker '(:status permanent :value "collected"))
+      (let ((run (gptel-runner-start
+                  (gptel-runner-parallel
+                   :id 'group :policy 'minimum-successes :minimum-successes 1
+                   (gptel-runner-sequence
+                    (gptel-runner-parallel
+                     :policy 'collect
+                     (gptel-runner-agent-step :id 'worker :agent 'worker :prompt "Go"))
+                    (gptel-runner-elisp-step
+                     :function (lambda (_run _node) (error "local failure")))))
+                  :driver driver :max-calls 1)))
+        (should (eq (plist-get (gptel-runner-run-terminal-data run) :type)
+                    'minimum-successes))
+        (should-error (gptel-runner-extend run :additional-calls 1) :type 'user-error)
+        (should (= (gptel-runner-budget-max-calls (gptel-runner-run-budget run)) 1))))))
+
+(ert-deftest gptel-runner-outcomes-retry-keeps-completed-parallel-failures ()
+  (dolist (policy '(collect minimum-successes))
+    (gptel-runner-outcome-test--isolated
+      (let ((attempts 0) (fail t))
+        (let* ((run
+                (gptel-runner-start
+                 (gptel-runner-sequence
+                  (gptel-runner-parallel
+                   :id 'group :policy policy :minimum-successes 1
+                   (gptel-runner-elisp-step :id 'ok :function #'ignore)
+                   (gptel-runner-sequence
+                    :id 'failed-branch
+                    (gptel-runner-elisp-step
+                     :id 'failed-child
+                     :function (lambda (_run _node)
+                                 (cl-incf attempts)
+                                 (error "collected failure")))))
+                  (gptel-runner-elisp-step
+                   :id 'later :function (lambda (_run _node)
+                                          (when fail (error "retry me")))))))
+               (group (gptel-runner-node-result run 'group))
+               (failure (gptel-runner-node-error run 'failed-child)))
+          (should (eq (gptel-runner-node-state run 'later) 'failed))
+          (should (eq (plist-get failure :type) 'elisp-error))
+          (setq fail nil)
+          (gptel-runner-retry run)
+          (should (eq (gptel-runner-run-state run) 'succeeded))
+          (should (= attempts 1))
+          (should (equal (gptel-runner-node-result run 'group) group))
+          (dolist (id '(failed-branch failed-child))
+            (should (eq (gptel-runner-node-state run id) 'failed))
+            (should (equal (gptel-runner-node-error run id) failure))))))))
+
 (ert-deftest gptel-runner-outcomes-reset-for-repeat-retry-and-continuation ()
   (gptel-runner-outcome-test--isolated
     (let ((executions 0) fail)

@@ -1194,6 +1194,63 @@
         (should (eq (gptel-runner-run-state run) 'succeeded))
         (should (equal (gptel-runner-get run 'result) "second"))))))
 
+(ert-deftest gptel-runner-extend-provider-failure-at-last-call-or-request ()
+  (dolist (case '((permanent (:max-calls 1) (:additional-calls 1))
+                  (permanent (:max-requests 1) (:additional-requests 1))
+                  (permanent (:max-calls 1 :max-requests 1)
+                             (:additional-calls 1 :additional-requests 1))
+                  (transient (:max-calls 1) (:additional-calls 1))))
+    (ert-info ((format "Failure and limits: %S" case))
+      (gptel-runner-test--isolated
+        (gptel-runner-register-agent
+         'worker :retry-policy (gptel-runner-retry-policy-create :max-retries 0))
+        (let ((driver (gptel-runner-fake-driver-create)))
+          (gptel-runner-fake-queue driver 'worker
+                                   (list :status (car case) :value "offline")
+                                   '(:value "done"))
+          (let* ((run (apply #'gptel-runner-start
+                             (gptel-runner-test--step 'work 'worker 'answer)
+                             :driver driver (cadr case)))
+                 (budget (gptel-runner-run-budget run))
+                 (failure (gptel-runner-run-terminal-data run)))
+            (should (memq (plist-get failure :type) '(permanent request-error)))
+            (should-error (gptel-runner-retry run) :type 'user-error)
+            (cl-letf (((symbol-function 'gptel-runner-ui--run-at-point)
+                       (lambda () run)))
+              (should (gptel-runner-ui--extendable-run-at-point-p)))
+            (when (and (gptel-runner-budget-max-calls budget)
+                       (gptel-runner-budget-max-requests budget))
+              (should-error (gptel-runner-extend run :additional-calls 1)
+                            :type 'user-error)
+              (should (= (gptel-runner-budget-max-calls budget) 1)))
+            (should (equal (gptel-runner-run-terminal-data run) failure))
+            (apply #'gptel-runner-extend run (nth 2 case))
+            (should (eq (gptel-runner-run-state run) 'succeeded))
+            (should (equal (gptel-runner-get run 'answer) "done"))
+            (should (= (gptel-runner-budget-calls budget) 2))
+            (should (= (gptel-runner-budget-requests budget) 2))))))))
+
+(ert-deftest gptel-runner-extend-rejects-unrelated-failures ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let ((driver (gptel-runner-fake-driver-create)))
+      (gptel-runner-fake-queue driver 'worker '(:status permanent) '(:value "ok"))
+      (let ((run (gptel-runner-start (gptel-runner-test--step 'work 'worker)
+                                     :driver driver :max-calls 2)))
+        (should-error (gptel-runner-extend run :additional-calls 1) :type 'user-error)
+        (gptel-runner-retry run)
+        (should (eq (gptel-runner-run-state run) 'succeeded))))
+    (let* ((fail t)
+           (run (gptel-runner-start
+                 (gptel-runner-elisp-step
+                  :function (lambda (_run _node) (when fail (error "local failure"))))
+                 :max-calls 0 :max-requests 0)))
+      (should-error (gptel-runner-extend run :additional-calls 1 :additional-requests 1)
+                    :type 'user-error)
+      (setq fail nil)
+      (gptel-runner-retry run)
+      (should (eq (gptel-runner-run-state run) 'succeeded)))))
+
 (ert-deftest gptel-runner-extend-running-run-without-restarting-work ()
   (gptel-runner-test--isolated
     (gptel-runner-register-agent 'worker :preset 'p)

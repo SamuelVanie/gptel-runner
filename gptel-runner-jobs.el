@@ -1534,8 +1534,7 @@ Opaque runtime objects and circular references are represented by type."
   "Queue EVENT for durable inspection and request a manifest refresh."
   (when (and (null gptel-runner-jobs--run)
              (memq (gptel-runner-event-type event) '(run-started snapshot-loaded)))
-    ;; Capture synchronously dispatched runs as soon as they are registered,
-    ;; even if initialization of a later node throws before start returns.
+    ;; Establish worker ownership at registration, before dispatch.
     (setq gptel-runner-jobs--run
           (gptel-runner-find-run (gptel-runner-event-run-id event)))
     (when gptel-runner-jobs--run
@@ -1553,15 +1552,19 @@ Opaque runtime objects and circular references are represented by type."
              (append (plist-get gptel-runner-jobs--invocation :artifacts)
                      (gptel-runner-run-artifacts gptel-runner-jobs--run))
              :key (lambda (item) (plist-get item :file)) :test #'equal))))
-  (push (list :time (gptel-runner-event-time event)
-              :epoch (plist-get gptel-runner-jobs--invocation :epoch)
-              :run (gptel-runner-event-run-id event)
-              :node (gptel-runner-event-node-id event)
-              :call (gptel-runner-event-call-id event)
-              :type (gptel-runner-event-type event)
-              :data (gptel-runner-jobs--safe-value (gptel-runner-event-data event)))
-        gptel-runner-jobs--pending-events)
-  (setq gptel-runner-jobs--dirty t))
+  ;; Helper workflows may keep emitting events after initialization.
+  (when (and gptel-runner-jobs--run
+             (equal (gptel-runner-event-run-id event)
+                    (gptel-runner-run-id gptel-runner-jobs--run)))
+    (push (list :time (gptel-runner-event-time event)
+                :epoch (plist-get gptel-runner-jobs--invocation :epoch)
+                :run (gptel-runner-event-run-id event)
+                :node (gptel-runner-event-node-id event)
+                :call (gptel-runner-event-call-id event)
+                :type (gptel-runner-event-type event)
+                :data (gptel-runner-jobs--safe-value (gptel-runner-event-data event)))
+          gptel-runner-jobs--pending-events)
+    (setq gptel-runner-jobs--dirty t)))
 
 (defun gptel-runner-jobs--interaction (call interaction)
   "Register CALL's serializable INTERACTION for the observing dashboard."
@@ -1777,6 +1780,13 @@ Opaque runtime objects and circular references are represented by type."
       (error "Unsupported worker operation: %S" operation))
     (unless (and (proper-list-p args) (cl-evenp (length args)))
       (error "Command arguments must be a property list"))
+    ;; Pause and abort silently do nothing after a terminal transition.
+    ;; Reject obsolete controls before claiming any effect in the receipt.
+    (when (pcase operation
+            ('pause (not (eq (gptel-runner-run-state run) 'running)))
+            ('resume (not (eq (gptel-runner-run-state run) 'paused)))
+            ('cancel (gptel-runner--run-terminal-p run)))
+      (error "Cannot %s a %s run" operation (gptel-runner-run-state run)))
     ;; A stale selection can be rejected cleanly before the first decision.
     ;; After a tool callback runs, a failure may indicate partial application.
     (dolist (id (or (plist-get args :interaction-ids)
@@ -2060,6 +2070,30 @@ only if the worker has not already attempted to relinquish it."
               (t 'worker-error))
         (error-message-string err))))))
 
+(defun gptel-runner-jobs--initialize-run (job directory)
+  "Prepare JOB in DIRECTORY and handle startup controls before dispatch.
+Restart commands can also enter the workflow synchronously.  Defer all
+such entries for this run until the entire ordered inbox has been applied."
+  (let ((gptel-runner--defer-run-start
+         (lambda (run) (eq run gptel-runner-jobs--run)))
+        (checkpoint (expand-file-name "checkpoint.el" directory)))
+    (setq gptel-runner-jobs--run
+          (if (plist-get gptel-runner-jobs--invocation :restore)
+              (gptel-runner-load-run checkpoint)
+            (apply #'gptel-runner-start (plist-get job :workflow)
+                   :persist t (plist-get job :arguments))))
+    ;; Commit a recoverable starting point before acknowledging any command.
+    (gptel-runner-jobs--flush)
+    (gptel-runner-jobs--with-control-lock
+     gptel-runner-jobs--invocation
+     (lambda ()
+       (gptel-runner-jobs--abandoned-receipts)
+       (gptel-runner-jobs--commands))))
+  ;; Release the submission lock before running any user workflow code.
+  (when (eq (gptel-runner-run-state gptel-runner-jobs--run) 'running)
+    (gptel-runner--start-execution gptel-runner-jobs--run)
+    (gptel-runner-jobs--flush)))
+
 (defun gptel-runner-jobs-worker (directory &optional epoch)
   "Execute or restore the invocation in DIRECTORY and return its exit code.
 When EPOCH is non-nil, refuse admission to any other worker generation.
@@ -2084,7 +2118,7 @@ initialization or persistence error.  This function does not call `kill-emacs'."
          (gptel-runner-jobs--exports (make-hash-table :test #'equal))
          (gptel-runner-headless t)
          (gptel-runner-retain-worker-buffers t)
-         (gptel-runner-event-hook (cons #'gptel-runner-jobs--event gptel-runner-event-hook))
+         (gptel-runner-event-hook gptel-runner-event-hook)
          (gptel-runner-interaction-hook (cons #'gptel-runner-jobs--interaction gptel-runner-interaction-hook))
          (gptel-runner-call-admission-functions (cons #'gptel-runner-jobs--admit gptel-runner-call-admission-functions))
          (gptel-runner-call-release-hook (cons #'gptel-runner-jobs--release gptel-runner-call-release-hook))
@@ -2139,19 +2173,10 @@ initialization or persistence error.  This function does not call `kill-emacs'."
               (gptel-runner-jobs--preload preloads)
               ;; `load' expands dollar expressions even in absolute filenames.
               (load (string-replace "$" "$$" (plist-get job :init-file)) nil t)
-              (setq gptel-runner-jobs--run
-                    (if (plist-get gptel-runner-jobs--invocation :restore)
-                        (gptel-runner-load-run (expand-file-name "checkpoint.el" directory))
-                      (apply #'gptel-runner-start (plist-get job :workflow)
-                             :persist t (plist-get job :arguments))))
-              ;; The first synchronous node may finish before start returns.
-              ;; Redirect its already queued default snapshot before flushing.
-              (gptel-runner-store-cancel-save gptel-runner-jobs--run)
-              (setf (gptel-runner-run-snapshot-file gptel-runner-jobs--run)
-                    (expand-file-name "checkpoint.el" directory))
-              (gptel-runner-jobs--flush)
-              (gptel-runner-jobs--with-control-lock
-               gptel-runner-jobs--invocation #'gptel-runner-jobs--abandoned-receipts)
+              ;; Preloads and init files may start unrelated workflows.  Only
+              ;; the invocation's own registration may claim its checkpoint.
+              (push #'gptel-runner-jobs--event gptel-runner-event-hook)
+              (gptel-runner-jobs--initialize-run job directory)
               (while (not finished)
                 (gptel-runner-jobs--commands)
                 (gptel-runner--drain-queue gptel-runner-jobs--run)
