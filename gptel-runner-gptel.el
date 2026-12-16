@@ -90,6 +90,7 @@
 (defvar gptel--known-presets)
 (defvar gptel-directives)
 (defvar gptel--schema)
+(defvar gptel-agent-preset)
 (defvar gptel-agent-child-buffer-functions)
 (defvar gptel-agent-session-managed-externally)
 (defvar gptel-agent-session--excluded)
@@ -140,7 +141,26 @@
 
 (cl-defstruct (gptel-runner-gptel-driver
                (:constructor gptel-runner-gptel-driver-create))
-  "Driver backed by `gptel-request'.")
+  "Driver backed by `gptel-request'.
+SUBAGENT-PRESET is (VALUE) at launch, or nil if the option was unbound."
+  subagent-preset)
+
+(cl-defmethod gptel-runner-driver-for-run ((driver gptel-runner-gptel-driver))
+  "Capture the launching buffer's worker defaults on a copy of DRIVER.
+Presets may contain functions and backend objects.  Keep them out of
+checkpoints and use the loading Emacs's configuration on restore."
+  (let ((local (copy-gptel-runner-gptel-driver driver)))
+    (setf (gptel-runner-gptel-driver-subagent-preset local)
+          (when (boundp 'gptel-agent-preset) (list (copy-tree gptel-agent-preset))))
+    local))
+
+(defun gptel-runner-gptel--inherit-subagent-preset (call)
+  "Give CALL's chat its run's worker preset unless the chat has its own."
+  (when-let* (((not (local-variable-p 'gptel-agent-preset)))
+              (driver (gptel-runner-run-driver (gptel-runner-call-run call)))
+              ((gptel-runner-gptel-driver-p driver))
+              (preset (gptel-runner-gptel-driver-subagent-preset driver)))
+    (setq-local gptel-agent-preset (copy-tree (car preset)))))
 
 (defvar gptel-runner-gptel--cancelling nil)
 
@@ -700,6 +720,7 @@ Initialize gptel in DIRECTORY.  CALL supplies its own workspace and preset."
           (gptel (buffer-name buffer) nil text)
           (when workspace (setq-local default-directory workspace))
           (when call
+            (gptel-runner-gptel--inherit-subagent-preset call)
             (gptel-runner-gptel--apply-preset-locally
              (gptel-runner-agent-preset (gptel-runner-call-agent call))))
           (setq initialized buffer))
@@ -2003,6 +2024,8 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
 
 (defun gptel-runner-gptel--request-turn (call fsm schema callback)
   "Submit CALL's chat up to its prompt marker using FSM, SCHEMA and CALLBACK."
+  ;; A restored chat has no process-local delegation settings.
+  (gptel-runner-gptel--inherit-subagent-preset call)
   (save-restriction
     (widen)
     (goto-char gptel-runner-gptel--submitted-end)

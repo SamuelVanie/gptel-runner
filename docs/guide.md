@@ -1567,6 +1567,17 @@ Pipeline agent presets can include `Agent`, `Discussion`, and
 transforms so these tools receive their request-local dispatchers and allowed
 agent definitions.  This works in local runs and isolated job workers.
 
+When `gptel-agent-preset` is defined, Runner captures its value in the
+launching buffer for the whole run. A node's `:backend` and `:model` select
+the node's own model. Its `Agent` calls use the shared subagent preset by
+default, even after the launch buffer closes or a `let` binding ends.
+A node preset can set `:agent-preset` to a different preset or to `nil`.
+Per-worker settings and explicit `Agent.model` choices still take precedence.
+
+The shared preset stays in memory. Loading a checkpoint takes the default
+from the Emacs session loading it. For isolated jobs, configure
+`gptel-agent-preset` in the worker's init file.
+
 Delegation requires a gptel-agent version providing
 `gptel-agent-supervise`, `gptel-agent-supervision-stop`,
 `gptel-agent-supervision-retry`, and

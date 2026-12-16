@@ -2,6 +2,9 @@
 
 ## 0.1.0 - unreleased
 
+- Preserve the launch buffer's `gptel-agent-preset` for asynchronous worker
+  calls across pipeline nodes. Node-specific overrides still apply.
+
 - Run background jobs on Linux with systemd user timers, on macOS with
   launchd, and on Windows with Task Scheduler. Runner selects the scheduler
   automatically. The integration suite can run with plain gptel alone.

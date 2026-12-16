@@ -307,6 +307,14 @@ functions that need NODE's directory."
   (gptel-runner--node-workspace (gptel-runner--resolve-node run node)
                                 (gptel-runner-run-workspace run)))
 
+(cl-defgeneric gptel-runner-driver-for-run (driver)
+  "Return the driver for a new or restored run in the current environment.
+Drivers with launch-time settings can return a private copy of DRIVER.")
+
+(cl-defmethod gptel-runner-driver-for-run (driver)
+  "Reuse DRIVER unless it needs run-specific settings."
+  driver)
+
 (cl-defgeneric gptel-runner-driver-start (driver call complete observe)
   "Start CALL with DRIVER.
 COMPLETE accepts STATUS, VALUE, and optional METADATA.  OBSERVE accepts an

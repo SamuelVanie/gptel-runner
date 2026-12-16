@@ -443,11 +443,12 @@ With RUN-ONLY, include just run-wide context for a resumed discussion."
 
 (defun gptel-runner--resolve-driver (root driver)
   "Return DRIVER or the default for ROOT, loading the adapter for agent nodes."
-  (or driver gptel-runner-default-driver
-      (when (gptel-runner--needs-driver-p root)
-        (require 'gptel-runner-gptel)
-        (or gptel-runner-default-driver
-            (user-error "No gptel-runner driver configured")))))
+  (gptel-runner-driver-for-run
+   (or driver gptel-runner-default-driver
+       (when (gptel-runner--needs-driver-p root)
+         (require 'gptel-runner-gptel)
+         (or gptel-runner-default-driver
+             (user-error "No gptel-runner driver configured"))))))
 
 (defun gptel-runner--validate-workflow
     (root &optional allow-writes workspace contexts history-only)

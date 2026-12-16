@@ -163,6 +163,68 @@
   (car (buffer-local-value 'gptel-agent-discussion--children
                            (plist-get (gptel-fsm-info fsm) :buffer))))
 
+(defun gptel-runner-delegation-test--preset (scope overrides expected)
+  "Check EXPECTED worker settings after launch SCOPE ends, with node OVERRIDES."
+  (let ((gptel-default-mode 'text-mode)
+        (gptel--known-presets nil)
+        (gptel--known-backends nil)
+        (gptel--known-tools (copy-tree gptel--known-tools))
+        (gptel-agent--runs (make-hash-table :test #'equal))
+        (gptel-agent--run-history nil)
+        (gptel-agent-use-project-instructions nil)
+        (gptel-agent--agent-snapshot '(("worker" :system "Investigate")))
+        (gptel-agent-preset nil)
+        (shared '(:backend "Worker" :model delegated :temperature 0.25)))
+    (gptel-runner-gptel-test--with-transport
+      (gptel-make-openai "Node" :host "example.invalid" :models '(lead))
+      (gptel-make-openai "Worker" :host "example.invalid" :models '(delegated custom))
+      (apply #'gptel-make-preset 'shared shared)
+      (gptel-make-preset 'coordinator
+        :tools '("Agent") :prompt-transform-functions '(gptel-agent--localize-agent-tool))
+      (apply #'gptel-make-preset 'role :parents 'coordinator
+             :backend "Node" :model 'lead :temperature 0.5 overrides)
+      (gptel-runner-register-agent 'lead :preset 'role)
+      (cl-labels
+          ((start ()
+             (gptel-runner-start
+              (gptel-runner-sequence
+               (gptel-runner-agent-step :id 'plan :agent 'lead :prompt "Plan")
+               (gptel-runner-agent-step :id 'review :agent 'lead :prompt "Review"))
+              :driver (gptel-runner-gptel-driver-create) :completion 'response))
+           (settings (fsm)
+             (let* ((info (gptel-fsm-info fsm)) (data (plist-get info :data)))
+               (list (gptel-backend-name (plist-get info :backend))
+                     (plist-get data :model) (plist-get data :temperature)))))
+        (let ((run (pcase scope
+                     ('global (setq gptel-agent-preset shared) (start))
+                     ('local (with-temp-buffer (setq-local gptel-agent-preset shared) (start)))
+                     ('dynamic (let ((gptel-agent-preset 'shared)) (start))))))
+          ;; The second node is created after any launch-local binding has gone.
+          (gptel-runner-delegation-test--answer (pop requests) "Plan ready")
+          (let ((parent (pop requests)))
+            (should (equal (settings parent) '("Node" "lead" 0.5)))
+            (gptel-runner-delegation-test--tool
+             parent "Agent" (append '(:subagent_type "worker" :description "Check" :prompt "Inspect")
+                                    (when (eq scope 'dynamic) '(:model ""))))
+            (let ((child (pop requests)))
+              (should-not (eq parent child))
+              (should (equal (settings child) expected))
+              (gptel-runner-delegation-test--answer child "Evidence"))
+            (should (eq (pop requests) parent))
+            (gptel-runner-delegation-test--answer parent "Reviewed")
+            (should (eq (gptel-runner-run-state run) 'succeeded))))))))
+
+(ert-deftest gptel-runner-delegation-inherits-launch-subagent-preset ()
+  (dolist (scope '(global local dynamic))
+    (ert-info ((format "Launch scope: %s" scope))
+      (gptel-runner-delegation-test--preset scope nil '("Worker" "delegated" 0.25)))))
+
+(ert-deftest gptel-runner-delegation-node-overrides-launch-subagent-preset ()
+  (gptel-runner-delegation-test--preset
+   'local '(:agent-preset (:backend "Worker" :model custom :temperature 0.75))
+   '("Worker" "custom" 0.75))
+  (gptel-runner-delegation-test--preset 'dynamic '(:agent-preset nil) '("Node" "lead" 0.5)))
+
 (ert-deftest gptel-runner-delegation-subagents-blocking-and-background ()
   (dolist (background '(nil t))
     (gptel-runner-delegation-test--with-run
