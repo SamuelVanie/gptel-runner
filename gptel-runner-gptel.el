@@ -125,6 +125,8 @@
 ;; objects and callbacks stay out of scheduler records and persisted jobs.
 (declare-function gptel-agent-supervise "gptel-agent-tools")
 (declare-function gptel-agent-supervision-allow-outside-reads "gptel-agent-tools" (scope fsm))
+(declare-function gptel-agent-supervision-set-auto-approve-tools "gptel-agent-tools"
+                  (scope enabled &optional fsm))
 (declare-function gptel-agent-supervision-stop "gptel-agent-tools")
 (declare-function gptel-agent-supervision-retry "gptel-agent-tools")
 (declare-function gptel-agent-supervision-request-live-p "gptel-agent-tools")
@@ -165,7 +167,7 @@ checkpoints and use the loading Emacs's configuration on restore."
 (defvar gptel-runner-gptel--cancelling nil)
 
 (defvar gptel-runner-gptel--approval-owner nil
-  "Call, FSM and optional supervisor for the approval currently being drawn.")
+  "Call, FSM, optional supervisor and guarded tools currently being drawn.")
 
 (defvar gptel-runner-headless nil
   "Non-nil when runner interactions are handled without local UI.")
@@ -328,9 +330,16 @@ FOLDER must be one of the directories offered by this exact tool request."
                   (list (append (list :description interaction :fsm fsm
                                       :agent-supervision scope :info info :buffer buffer)
                                 private))))
-    (gptel-runner-gptel--sync-interactions call)
-    (run-hook-with-args 'gptel-runner-interaction-hook call
-                        (copy-tree interaction t))
+    (if (and (eq (plist-get interaction :kind) 'tool-approval)
+             (gptel-runner-auto-approve-tools-p (gptel-runner-call-run call)))
+        ;; Consume through the normal single-use path without advertising a
+        ;; pending request, or leaving a stale "Run tools?" in the mode line.
+        (progn
+          (plist-put info :tool-pending nil)
+          (gptel-runner-gptel-answer-interaction call (plist-get interaction :id) t))
+      (gptel-runner-gptel--sync-interactions call)
+      (run-hook-with-args 'gptel-runner-interaction-hook call
+                          (copy-tree interaction t)))
     interaction))
 
 (defun gptel-runner-gptel--pending-interaction (call tools &optional fsm scope overlay)
@@ -373,27 +382,56 @@ FOLDER must be one of the directories offered by this exact tool request."
          (plist-get pending :agent-supervision) (plist-get pending :question-batch) answers)
       (gptel-runner-gptel--sync-interactions call))))
 
+(defun gptel-runner-gptel--skip-tool-display-p (call info)
+  "Whether CALL should handle INFO's approval without a native preview."
+  (or gptel-runner-headless
+      (gptel-runner-auto-approve-tools-p (gptel-runner-call-run call))
+      ;; Native display falls back to a blocking minibuffer prompt here.
+      ;; Keep the request on the dashboard even when the chat is read-only.
+      (when-let* ((position (or (plist-get info :tracking-marker)
+                                (plist-get info :position)))
+                  ((markerp position))
+                  (buffer (marker-buffer position)))
+        (with-current-buffer buffer
+          (save-restriction
+            (widen)
+            (or buffer-read-only
+                (get-char-property (max (point-min) (1- position)) 'read-only)))))))
+
+(defun gptel-runner-gptel--approval-overlay (prompt info tools)
+  "Find the native overlay for INFO and TOOLS, with optional PROMPT."
+  (when-let* ((buffer (or (and (overlayp prompt) (overlay-buffer prompt))
+                          (and (markerp (plist-get info :position))
+                               (marker-buffer (plist-get info :position))))))
+    (with-current-buffer buffer
+      (save-restriction
+        (widen)
+        ;; Display advice can discard the return value.  In that case match
+        ;; the exact guarded callback, never just a tool name or a position.
+        (cl-find-if
+         (lambda (ov)
+           (and (eq (overlay-get ov 'info) info)
+                (or (and prompt (memq prompt (overlay-get ov 'prompt)))
+                    (cl-find (nth 2 (car tools)) (overlay-get ov 'gptel-tool)
+                             :key #'caddr :test #'eq))))
+         (if (and (overlayp prompt) (overlay-buffer prompt))
+             (overlays-in (max (point-min) (1- (overlay-start prompt)))
+                          (min (point-max) (1+ (overlay-end prompt))))
+           (overlays-in (point-min) (point-max))))))))
+
 (defun gptel-runner-gptel--display-tool-calls (original tools info &rest args)
   "Register the native approval drawn by ORIGINAL for TOOLS, INFO and ARGS."
   (let* ((call (plist-get info :context))
          (gptel-runner-gptel--approval-owner
           (and (gptel-runner-call-p call)
-               (list call (gptel-runner-call-fsm call) nil)))
+               (list call (gptel-runner-call-fsm call) nil tools)))
          ;; Supervision supplies the owner of a descendant during display.
          (prompt (apply original tools info args)))
-    (when (and gptel-runner-gptel--approval-owner (overlayp prompt)
-               (overlay-buffer prompt))
-      (pcase-let ((`(,owner ,fsm ,scope) gptel-runner-gptel--approval-owner))
+    (when gptel-runner-gptel--approval-owner
+      (pcase-let ((`(,owner ,fsm ,scope ,guarded) gptel-runner-gptel--approval-owner))
         (when-let* ((fsm)
                     ((eq (gptel-fsm-info fsm) info))
-                    (overlay
-                     (with-current-buffer (overlay-buffer prompt)
-                       ;; A tool-specific preview can have no inline text.
-                       (save-restriction
-                         (widen)
-                         (cl-find-if (lambda (ov) (memq prompt (overlay-get ov 'prompt)))
-                                     (overlays-in (max (point-min) (1- (overlay-start prompt)))
-                                                  (min (point-max) (1+ (overlay-end prompt)))))))))
+                    (overlay (gptel-runner-gptel--approval-overlay prompt info guarded)))
           ;; The overlay contains the guarded tool functions and editable
           ;; callbacks that gptel will use when accepted in the conversation.
           (gptel-runner-gptel--pending-interaction
@@ -497,6 +535,36 @@ created by these tools are never included.  Every execution rechecks liveness."
       (gptel-runner-gptel-answer-interaction
        call id t (and allow-outside (member id outside-ids))))))
 
+(defun gptel-runner-gptel--configure-auto-approval (call)
+  "Apply CALL's run setting to file reviews in its live supervision scope."
+  (when-let* (((fboundp 'gptel-agent-supervision-set-auto-approve-tools))
+              (scope (plist-get (gptel-runner-call-driver-data call) :agent-supervision)))
+    (let ((enabled (gptel-runner-auto-approve-tools-p (gptel-runner-call-run call)))
+          (fsm (gptel-runner-call-fsm call)))
+      (gptel-agent-supervision-set-auto-approve-tools
+       scope enabled
+       (and enabled fsm (not (memq (gptel-fsm-state fsm) '(DONE ABRT ERRS)))
+            (buffer-live-p (plist-get (gptel-fsm-info fsm) :buffer)) fsm)))))
+
+(cl-defmethod gptel-runner-driver-update-tool-approvals
+  ((_driver gptel-runner-gptel-driver) run)
+  "Update supervised edits and process outstanding tool approvals in RUN."
+  ;; A request in retry backoff keeps its supervisor while releasing its
+  ;; concurrency slot.  Update it too, before any pending tool can run.
+  (let ((calls (cl-loop for call in (gptel-runner-run-calls run)
+                        unless (gptel-runner--call-terminal-p call) collect call)))
+    (mapc #'gptel-runner-gptel--configure-auto-approval calls)
+    (dolist (call calls)
+      (dolist (pending (gptel-runner-gptel--interactions call))
+        ;; Earlier tools can finish a call, cancel a sibling or change the
+        ;; setting.  Recheck each ID and never answer a question batch.
+        (let* ((item (plist-get pending :description))
+               (id (plist-get item :id)))
+          (when (and (gptel-runner-auto-approve-tools-p run)
+                     (eq (or (plist-get item :kind) 'tool-approval) 'tool-approval)
+                     (gptel-runner-gptel-interaction-pending-p call id))
+            (gptel-runner-gptel-answer-interaction call id t)))))))
+
 (defun gptel-runner-gptel-revoke-outside-access (call)
   "Revoke outside file access granted through CALL's runner controls."
   (dolist (buffer (plist-get (gptel-runner-call-driver-data call)
@@ -587,11 +655,11 @@ Accept a live gptel tool, a (CATEGORY NAME) reference or a legacy NAME."
                   (cond
                    ((or (/= generation (gptel-runner-call-generation call))
                         (gptel-runner--call-terminal-p call)) t)
-                   (gptel-runner-headless
+                   ((gptel-runner-gptel--skip-tool-display-p call (gptel-fsm-info fsm))
                     (gptel-runner-gptel--pending-interaction call calls fsm scope)
                     t)
                    (t
-                    (setq gptel-runner-gptel--approval-owner (list call fsm scope))
+                    (setq gptel-runner-gptel--approval-owner (list call fsm scope calls))
                     nil)))
                 (when questions (list :on-question questions)))))))
     (plist-get (gptel-runner-call-driver-data call) :agent-supervision)))
@@ -1613,11 +1681,15 @@ when an asynchronous transform added a policy or a delegated tool."
     (when-let* (((gptel-runner-call-p call))
                 ((eq fsm (gptel-runner-call-fsm call)))
                 ((eq (gptel-runner-call-state call) 'running))
-                ((plist-get (gptel-runner-run-options (gptel-runner-call-run call))
-                            :allow-unconfirmed-tools))
-                ((fboundp 'gptel-agent-supervision-allow-outside-reads))
+                (run (gptel-runner-call-run call))
+                ((or (gptel-runner-auto-approve-tools-p run)
+                     (plist-get (gptel-runner-run-options run) :allow-unconfirmed-tools)))
                 (scope (gptel-runner-gptel--start-supervision call)))
-      (gptel-agent-supervision-allow-outside-reads scope fsm))
+      (when (and (plist-get (gptel-runner-run-options run) :allow-unconfirmed-tools)
+                 (fboundp 'gptel-agent-supervision-allow-outside-reads))
+        (gptel-agent-supervision-allow-outside-reads scope fsm))
+      (when (gptel-runner-auto-approve-tools-p run)
+        (gptel-runner-gptel--configure-auto-approval call)))
     (cond
      ((and (gptel-runner-call-p call)
            (eq fsm (plist-get (gptel-runner-call-driver-data call) :discussion-fsm)))
@@ -1726,8 +1798,9 @@ RAW is gptel's internal flag for already formatted transcript content."
        ;; and sometimes the entire run.  Only the renderer needs them.
        (let ((data (gptel-runner-gptel--tool-data (cdr response))))
          (funcall observe 'tool-calls data)
-         (funcall observe 'waiting-confirmation data))
-       (if gptel-runner-headless
+         (unless (gptel-runner-auto-approve-tools-p (gptel-runner-call-run call))
+           (funcall observe 'waiting-confirmation data)))
+       (if (gptel-runner-gptel--skip-tool-display-p call info)
            (gptel-runner-gptel--pending-interaction
             call (cdr response) (gptel-runner-call-fsm call))
          ;; The normal renderer adds its confirmation UI and callbacks.

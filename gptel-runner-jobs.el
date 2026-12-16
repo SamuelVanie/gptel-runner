@@ -121,7 +121,7 @@ On Windows the default is `gptel-runner-windows-scheduler-arguments'."
 (defconst gptel-runner-jobs--operations
   '(pause resume cancel retry rerun continue extend extend-repeat decision steer
 	  pause-call cancel-call feedback accept approve approve-all deny reject answer cancel-questions
-          revoke-outside))
+          revoke-outside auto-approve-tools))
 
 (defvar gptel-runner-headless nil)
 (defvar gptel-runner-interaction-hook nil)
@@ -379,11 +379,14 @@ workspace default after loading the initialization file."
                              (and feature (symbolp feature) (not (keywordp feature))))
                            preloads))
       (error "Job :preload-features must be auto or a list of feature symbols"))
-    (cl-loop for (key _value) on arguments by #'cddr
+    (cl-loop for (key value) on arguments by #'cddr
              unless (memq key '(:goal :workspace :inputs :max-requests :max-calls
 				      :max-concurrency :max-duration :allow-writes
-				      :allow-unconfirmed-tools :decision-memory :context :completion))
-             do (error "Unsupported durable job start argument: %S" key))
+				      :allow-unconfirmed-tools :auto-approve-tools
+                                      :decision-memory :context :completion))
+             do (error "Unsupported durable job start argument: %S" key)
+             when (and (eq key :auto-approve-tools) (not (booleanp value)))
+             do (error ":auto-approve-tools must be t or nil"))
     (unless (and (stringp emacs) (file-name-absolute-p emacs)
                  (file-executable-p emacs))
       (error "Job Emacs must be an absolute executable: %S" emacs))
@@ -1361,6 +1364,7 @@ the original checkpoint and the scheduled job definition untouched."
             ('cancel-questions (append '(:interaction-id :generation) call-keys))
             ('approve (append '(:interaction-id :generation :allow-outside :allow-folder) call-keys))
             ('approve-all (append '(:interaction-ids :generation :allow-outside) call-keys))
+            ('auto-approve-tools '(:run-epoch :generation :enabled))
             ('deny (append '(:interaction-ids :generation) call-keys))
             ('revoke-outside (cons :generation call-keys))
             ('reject (append '(:interaction-id :generation) call-keys))))
@@ -1376,7 +1380,7 @@ the original checkpoint and the scheduled job definition untouched."
                     (and (stringp value) (not (string-empty-p value))))
                    ((or :node :from-node)
                     (or (symbolp value) (stringp value) (integerp value)))
-                   ((or :reset-budget :allow-outside) (memq value '(nil t)))
+                   ((or :reset-budget :allow-outside :enabled) (memq value '(nil t)))
                    ((or :answers :context)
                     (and (consp value) (proper-list-p value)
                          (cl-every (lambda (s) (and (stringp s) (not (string-blank-p s))))
@@ -1397,13 +1401,14 @@ the original checkpoint and the scheduled job definition untouched."
                    ('extend-repeat '(:node :additional-iterations))
                    ((or 'pause-call 'cancel-call 'accept) call-keys)
                    ('revoke-outside (cons :generation call-keys))
+                   ('auto-approve-tools '(:run-epoch :generation :enabled))
                    ((or 'approve-all 'deny) (append '(:interaction-ids :generation) call-keys))
                    ('feedback (cons :feedback call-keys))
                    ('steer (append '(:text :generation) call-keys))
                    ('answer (append '(:interaction-id :generation :answers) call-keys))
                    ('cancel-questions (append '(:interaction-id :generation) call-keys))
                    ((or 'approve 'reject) (cons :interaction-id call-keys))))
-      (unless (plist-get arguments key)
+      (unless (if (eq key :enabled) (plist-member arguments key) (plist-get arguments key))
         (error "%s requires %S" operation key)))))
 
 (defun gptel-runner-jobs--submit-command (invocation command receipt)
@@ -1433,7 +1438,10 @@ Return a queued receipt; inspect completion with
 `gptel-runner-job-command-status'.  A stopped invocation is restored only
 inside a newly launched worker, never inside the caller's Emacs.
 All worker commands, including the legacy `rerun' operation, act in
-place.  Use `gptel-runner-job-rerun' to launch a separate invocation."
+place.  Use `gptel-runner-job-rerun' to launch a separate invocation.
+For `auto-approve-tools', pass :enabled t or nil, :run-epoch from the
+displayed invocation's :epoch, and its :generation.  Enabling approves
+pending and future tools across the entire live run."
   (gptel-runner-jobs--validate-command-arguments operation arguments)
   (when (stringp invocation) (setq invocation (gptel-runner-invocation-get invocation)))
   (let ((gptel-runner-job-directory (plist-get invocation :root))
@@ -1447,6 +1455,9 @@ place.  Use `gptel-runner-job-rerun' to launch a separate invocation."
 	   (when (and (plist-get arguments :call-epoch)
                       (/= (plist-get arguments :call-epoch) (plist-get invocation :epoch)))
              (error "This call belongs to an earlier worker generation"))
+           (when (and (plist-get arguments :run-epoch)
+                      (/= (plist-get arguments :run-epoch) (plist-get invocation :epoch)))
+             (error "This run belongs to an earlier worker generation"))
 	   (unless (gptel-runner-invocation-live-p invocation)
              (unless (memq operation '(resume retry rerun continue extend extend-repeat cancel))
                (error "This operation requires the original live worker"))
@@ -1701,6 +1712,8 @@ Opaque runtime objects and circular references are represented by type."
                               gptel-runner-jobs--interactions))
       (dolist (pair (list (cons :state (gptel-runner-run-state run))
                           (cons :run-id (gptel-runner-run-id run))
+                          (cons :generation (gptel-runner-run-generation run))
+                          (cons :auto-approve-tools (gptel-runner-auto-approve-tools-p run))
                           (cons :goal (gptel-runner-run-goal run))
                           (cons :context (plist-get (gptel-runner-run-options run) :context))
                           (cons :max-requests (plist-get (gptel-runner-run-options run) :max-requests))
@@ -1776,6 +1789,10 @@ Opaque runtime objects and circular references are represented by type."
                         (plist-get gptel-runner-jobs--invocation :id))
                  (= (plist-get command :epoch) (plist-get gptel-runner-jobs--invocation :epoch)))
       (error "Stale invocation ownership generation"))
+    (when (and (eq operation 'auto-approve-tools)
+               (or (/= (plist-get args :run-epoch) (plist-get command :epoch))
+                   (/= (plist-get args :generation) (gptel-runner-run-generation run))))
+      (error "Stale run generation"))
     (unless (memq operation gptel-runner-jobs--operations)
       (error "Unsupported worker operation: %S" operation))
     (unless (and (proper-list-p args) (cl-evenp (length args)))
@@ -1783,7 +1800,7 @@ Opaque runtime objects and circular references are represented by type."
     ;; Pause and abort silently do nothing after a terminal transition.
     ;; Reject obsolete controls before claiming any effect in the receipt.
     (when (pcase operation
-            ('pause (not (eq (gptel-runner-run-state run) 'running)))
+            ((or 'pause 'auto-approve-tools) (not (eq (gptel-runner-run-state run) 'running)))
             ('resume (not (eq (gptel-runner-run-state run) 'paused)))
             ('cancel (gptel-runner--run-terminal-p run)))
       (error "Cannot %s a %s run" operation (gptel-runner-run-state run)))
@@ -1827,6 +1844,7 @@ Opaque runtime objects and circular references are represented by type."
       ('approve-all
        (gptel-runner-gptel-approve-interactions
         call (plist-get args :interaction-ids) (plist-get args :allow-outside)))
+      ('auto-approve-tools (gptel-runner-set-auto-approve-tools run (plist-get args :enabled)))
       ('deny (gptel-runner-gptel-deny-interactions call (plist-get args :interaction-ids)))
       ('revoke-outside (gptel-runner-gptel-revoke-outside-access call))
       (_ (error "Unsupported worker operation: %S" operation)))))

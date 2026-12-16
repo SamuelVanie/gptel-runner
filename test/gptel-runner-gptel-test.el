@@ -2151,6 +2151,68 @@
             (should (eq (gptel-runner-call-state call) 'running))))
       (when (buffer-live-p buffer) (kill-buffer buffer)))))
 
+(ert-deftest gptel-runner-gptel-auto-approve-tools-start-and-revoke ()
+  (dolist (gptel-runner-headless '(nil t))
+    (gptel-runner-gptel-test--with-transport
+      (gptel-runner-register-agent 'writer :workspace-mode 'write)
+      (let* ((run (gptel-runner-start
+                   (gptel-runner-agent-step :id 'build :agent 'writer :prompt "Build")
+                   :allow-writes t :auto-approve-tools t))
+             (call (car (gptel-runner-run-calls run)))
+             (fsm (pop requests))
+             (buffer (gptel-runner-call-buffer call)))
+        (cl-letf (((symbol-function 'gptel--display-tool-calls)
+                   (lambda (&rest _) (ert-fail "Unexpected native approval"))))
+          (gptel-runner-gptel-test--reply
+           fsm nil "tool_calls" [(:id "read" :type "function"
+                                       :function (:name "runner_read" :arguments "{}"))]))
+        (should (eq (pop requests) fsm))
+        (should-not (gptel-runner-gptel-pending-interactions call))
+        (should (eq t (buffer-local-value 'gptel-confirm-tool-calls buffer)))
+        (gptel-runner-set-auto-approve-tools run nil)
+        (gptel-runner-gptel-test--handoff fsm "Done")
+        (should (eq (gptel-runner-call-state call) 'waiting-confirmation))
+        (gptel-runner-set-auto-approve-tools run t)
+        (should (eq (gptel-runner-run-state run) 'succeeded))
+        (should (equal (gptel-runner-call-result call) "Done"))
+        (should-not (gptel-runner-auto-approve-tools-p run))
+        (should (eq t (buffer-local-value 'gptel-confirm-tool-calls buffer)))))))
+
+(ert-deftest gptel-runner-gptel-dashboard-auto-approve-parallel-tools ()
+  (gptel-runner-gptel-test--with-transport
+    (gptel-runner-register-agent 'reader)
+    (let* ((gptel-confirm-tool-calls t)
+           (run (gptel-runner-start
+                 (gptel-runner-parallel
+                  (gptel-runner-agent-step :id 'a :agent 'reader :prompt "A")
+                  (gptel-runner-agent-step :id 'b :agent 'reader :prompt "B"))
+                 :max-concurrency 2 :completion 'response))
+           (calls (gptel-runner-run-calls run))
+           (batch [(:id "read" :type "function"
+                        :function (:name "runner_read" :arguments "{}"))]))
+      (should (= (length calls) 2))
+      (dolist (call calls)
+        (gptel-runner-gptel-test--reply (pop requests) nil "tool_calls" batch)
+        (should (gptel-runner-gptel-pending-interactions call)))
+      (save-window-excursion
+        (with-current-buffer (gptel-runner-review-tools (car calls))
+          (unwind-protect
+              (progn
+                (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) nil)))
+                  (call-interactively (key-binding (kbd "u"))))
+                (should-not (gptel-runner-auto-approve-tools-p run))
+                (should-not requests)
+                (search-forward "Auto-approve all tools for this run")
+                (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t)))
+                  (button-activate (button-at (1- (point)))))
+                (should (search-forward "Turn off auto-approval for this run" nil t)))
+            (kill-buffer (current-buffer)))))
+      (should (= (length requests) 2))
+      (dolist (call calls) (should-not (gptel-runner-gptel-pending-interactions call)))
+      (let ((next (pop requests)))
+        (gptel-runner-gptel-test--reply next nil "tool_calls" batch)
+        (should (eq (cadr requests) next))))))
+
 (ert-deftest gptel-runner-gptel-dashboard-and-chat-share-tool-approval ()
   (dolist (action '(dashboard native pause))
     (gptel-runner-gptel-test--with-transport

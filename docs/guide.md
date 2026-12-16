@@ -744,8 +744,10 @@ While a tool call is in progress, its agent-call row enters the
 that wait for user input, such as `AskUserQuestion`, visible without opening
 the agent transcript. For a background node with questions pending, press
 `RET` on the row and choose **Answer questions** in the node panel.
-When a node needs permission to run tools, its row shows
-the pending approval count. Press `RET`, click the row, or use `? y` to review
+When a node or one of its child discussions or subagents needs permission,
+both the node and run rows show pending approval counts. Press `RET` on
+the run to open the first waiting node, even when the tree is folded.
+On the node, press `RET`, click the row, or use `? y` to review
 the tool names, arguments, and requesting conversations together. Choose
 **Approve once** for one request or press `a` to approve all requests shown for
 that node. Use `? v` on the dashboard row to open the chat directly.
@@ -758,6 +760,35 @@ conversations keep their own permissions. Ordinary tool confirmations and
 file reviews still apply. Use **Revoke outside access** in the review to
 clear grants. They also expire on pause, completion, restart, or a working
 directory change.
+
+**Approve tools for the rest of a run.** On a running workflow or node,
+press `? u` in the dashboard or `u` in the tool review or background panel.
+Confirm once to approve every pending and future tool request in the run,
+including parallel nodes, subagents and child discussions. The run row
+shows `auto-approve`. Use the same key again to restore the usual confirmation
+settings for future requests.
+
+Use this only for trusted workflows. Tools can run shell commands and
+change files outside the workspace without prompting. With the updated
+`gptel-agent`, new edits skip file review. Existing review queues stay open
+and keep their staging behavior. Tool policies, questions and explicit
+workflow pauses such as `:pause-after t` still apply.
+
+To start with automatic approval, pass `:auto-approve-tools t` directly.
+Workflows with write steps still require `:allow-writes t`.
+
+```elisp
+(gptel-runner-start 'implement-review
+                    :goal "Update the parser and run the tests"
+                    :allow-writes t :auto-approve-tools t)
+```
+
+In Lisp, use `(gptel-runner-set-auto-approve-tools run t)` to turn it on
+or pass `nil` to turn it off. The setting follows the same run through
+pauses and checkpoints and expires when the run finishes. Other runs and
+ordinary chats keep their own settings. To opt in on every fresh launch,
+set the option in `gptel-runner-defworkflow` or a job's `:arguments`.
+Pass `:auto-approve-tools nil` at launch to override a workflow default.
 
 On a successful run or its last call, the result view shows plain text in
 chunks of 65,536 characters. Use **Show more** to read further. The local
@@ -1273,7 +1304,8 @@ prompts, outputs, tool results, and secrets; protect and delete them as sensitiv
 
 Run options include `:driver`, `:completion`, `:max-requests`, `:max-calls`,
 `:max-concurrency`, `:max-duration`, `:allow-writes`,
-`:allow-unconfirmed-tools`, `:decision-memory`, `:context`, and `:persist`.
+`:allow-unconfirmed-tools`, `:auto-approve-tools`, `:decision-memory`, `:context`,
+and `:persist`.
 Workflow defaults are used when an option is not provided.  A function passed
 as per-run `:context` must be readable Emacs Lisp data for persistent runs, so
 prefer a named function there.  `:decision-memory` is the
@@ -1561,6 +1593,9 @@ access using gptel-agent's scoped approval API.  The `deny` command takes
 `:call-id`, `:call-epoch`, `:generation`, and a list of `:interaction-ids`.
 The `reject` command cancels the owning call. Background workers follow
 the configured tool confirmation policy.
+The `auto-approve-tools` command changes one live invocation. Supply
+`:enabled t` or `:enabled nil`, `:run-epoch` from the invocation's `:epoch`,
+and the invocation's `:generation`. The saved job stays unchanged.
 
 Pipeline agent presets can include `Agent`, `Discussion`, and
 `DiscussionControl` from `gptel-agent`.  The runner applies the preset's prompt
@@ -1869,11 +1904,14 @@ unattended trigger.
   prompting. Outside edits and other file mutations still require approval.
   Pass `:allow-unconfirmed-tools nil` at startup to override a workflow's
   opt-in for one run.
+- Use `:auto-approve-tools t` to accept all tool requests, including outside
+  edits and child requests. This option is off by default.
 - A gptel preset can select a named gptel-agent argument policy with
   `:agent-tool-policy 'mr-review`. Define the policy in trusted Emacs
   configuration loaded by the worker. Its allow and deny rules apply even
-  with `:allow-unconfirmed-tools t`, including on a transport retry. A chat
-  checkpoint retains the policy names and their original workspace roots.
+  with `:allow-unconfirmed-tools t` or `:auto-approve-tools t`, including on a
+  transport retry. A chat checkpoint retains the policy names and their
+  original workspace roots.
   A node chat saved before its preset gained a policy resumes with its
   saved settings. Start a new invocation to use the newly protected preset.
   For tool-based completion the runner authorizes its own request's

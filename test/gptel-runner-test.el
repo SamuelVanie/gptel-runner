@@ -187,6 +187,30 @@
       (should (plist-get (gptel-runner-run-options automatic) :allow-unconfirmed-tools))
       (should-not (plist-get (gptel-runner-run-options guarded) :allow-unconfirmed-tools)))))
 
+(ert-deftest gptel-runner-auto-approve-tools-is-run-local ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'worker :workspace-mode 'write)
+    (gptel-runner-defworkflow trusted (:auto-approve-tools t)
+      (gptel-runner-test--step 'build 'worker))
+    (let ((driver (gptel-runner-fake-driver-create)))
+      (gptel-runner-fake-queue driver 'worker '(:manual t) '(:manual t) '(:manual t))
+      (should-error (gptel-runner-start 'trusted :driver driver) :type 'user-error)
+      (should-error (gptel-runner-start 'trusted :driver driver :allow-writes t
+                                        :auto-approve-tools "no") :type 'user-error)
+      (let ((first (gptel-runner-start 'trusted :driver driver :allow-writes t))
+            (second (gptel-runner-start 'trusted :driver driver :allow-writes t
+                                        :auto-approve-tools nil)))
+        (should (gptel-runner-auto-approve-tools-p first))
+        (should-not (gptel-runner-auto-approve-tools-p second))
+        (gptel-runner-set-auto-approve-tools (gptel-runner-run-id second) t)
+        (should (gptel-runner-auto-approve-tools-p second))
+        (gptel-runner-set-auto-approve-tools first nil)
+        (should-not (gptel-runner-auto-approve-tools-p first))
+        (should (gptel-runner-auto-approve-tools-p second))
+        (gptel-runner-fake-release driver (car (gptel-runner-run-calls second)) '(:value "done"))
+        (should-error (gptel-runner-set-auto-approve-tools second t) :type 'user-error)
+        (should-not (gptel-runner-auto-approve-tools-p (gptel-runner-rerun second)))))))
+
 (ert-deftest gptel-runner-node-workspaces-validate-before-dispatch ()
   (gptel-runner-test--isolated
     (gptel-runner-register-agent 'worker :preset 'p)

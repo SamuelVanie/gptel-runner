@@ -5,8 +5,8 @@
 
 ;;; Commentary:
 
-;; A readable, live view of one invocation or node.  Approval buttons capture
-;; exactly the displayed requests; refreshes never expand a submitted grant.
+;; A readable, live view of one invocation or node.  Ordinary approvals capture
+;; exactly the displayed requests.  Run-wide approval is a separate action.
 
 ;;; Code:
 
@@ -96,15 +96,29 @@ ANSWERS accompany `answer'."
       (gptel-runner-panel-refresh)
       (message "Submitted %s to the worker" operation))))
 
-(defun gptel-runner-panel--command (run call operation)
-  "Send a non-approval OPERATION for CALL in RUN and keep its receipt inline."
+(defun gptel-runner-panel--command (run call operation &optional arguments)
+  "Send OPERATION with ARGUMENTS for CALL in RUN and keep its receipt inline."
   (let* ((gptel-runner-background--target (gptel-runner-panel--target run call))
-         (receipt (gptel-runner-background-command operation)))
+         (receipt (gptel-runner-background-command operation arguments)))
     (if (eq operation 'rerun)
         (gptel-runner-background-open (gptel-runner-panel--target receipt nil))
       (push (list :node (plist-get call :node) :operation operation :receipt receipt)
             gptel-runner-panel--receipts)
       (gptel-runner-panel-refresh))))
+
+(defun gptel-runner-panel--auto-approve-button (run call)
+  "Offer a run-wide approval change for the displayed RUN and CALL."
+  (when (gptel-runner-jobs-ui--can-act-p 'auto-approve-tools run call)
+    ;; Capture the displayed choice.  A refresh in another panel must never
+    ;; turn a requested disable into permission to execute more tools.
+    (let* ((args (gptel-runner-jobs-ui--auto-approve-arguments run))
+           (action (lambda () (gptel-runner-panel--command run call 'auto-approve-tools args))))
+      (push (cons 'auto-approve-tools action) gptel-runner-panel--actions)
+      (gptel-runner-panel--button
+       (if (plist-get args :enabled) "Auto-approve all tools for this run"
+         "Turn off auto-approval for this run")
+       (cons 'auto-approve-tools args) action)
+      (insert "\n\n"))))
 
 (defun gptel-runner-panel--links (run call)
   "Insert inspection links and available controls for CALL in RUN."
@@ -329,7 +343,9 @@ ANSWERS accompany `answer'."
                                            (plist-get run :workflow)))
                         'face '(:inherit bold :height 1.25))
             (format "Run %s  ·  " (plist-get run :id))
-            (gptel-runner-ui--state (plist-get run :state)) "\n\n")
+            (gptel-runner-ui--run-state
+             (plist-get run :state) (plist-get run :auto-approve-tools)) "\n\n")
+    (gptel-runner-panel--auto-approve-button run call)
     (gptel-runner-panel--receipts run)
     (if call
         (progn
@@ -380,6 +396,12 @@ ANSWERS accompany `answer'."
   (interactive)
   (funcall (or (alist-get 'approve gptel-runner-panel--actions)
                (user-error "Open a node with pending approvals first"))))
+
+(defun gptel-runner-panel-toggle-auto-approve-tools ()
+  "Toggle automatic tool approval for the entire displayed run."
+  (interactive)
+  (funcall (or (alist-get 'auto-approve-tools gptel-runner-panel--actions)
+               (user-error "Open an active run first"))))
 
 (defun gptel-runner-panel-deny-all ()
   "Deny all pending requests displayed for this node and let the agent continue."
@@ -446,6 +468,7 @@ ANSWERS accompany `answer'."
     (set-keymap-parent map special-mode-map)
     (define-key map (kbd "g") #'gptel-runner-panel-refresh)
     (define-key map (kbd "a") #'gptel-runner-panel-approve-all)
+    (define-key map (kbd "u") #'gptel-runner-panel-toggle-auto-approve-tools)
     (define-key map (kbd "A") #'gptel-runner-panel-allow-outside)
     (define-key map (kbd "y") #'gptel-runner-panel-approve-selection)
     (define-key map (kbd "d") #'gptel-runner-panel-deny-selection)
@@ -460,7 +483,7 @@ ANSWERS accompany `answer'."
 (define-derived-mode gptel-runner-panel-mode special-mode "Runner-Node"
   "Inspect a background node and act on its displayed pending requests."
   (setq-local header-line-format
-              "  n/p Nodes   TAB Actions   a Approve all shown   A Allow outside   g Refresh   q Back")
+              "  n/p Nodes   TAB Actions   a Approve shown   u Auto-approve run   A Allow outside   g Refresh   q Back")
   (setq-local revert-buffer-function (lambda (&rest _) (gptel-runner-panel-refresh)))
   (setq-local truncate-lines nil)
   (add-hook 'kill-buffer-hook #'gptel-runner-panel--stop-timer nil t)

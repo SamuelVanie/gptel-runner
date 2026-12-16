@@ -359,6 +359,13 @@ send, including tool continuations, and finish the call on exhaustion.")
   "Default completed-call feedback behavior requires no driver action."
   nil)
 
+(cl-defgeneric gptel-runner-driver-update-tool-approvals (driver run)
+  "Apply RUN's changed tool approval setting to live requests in DRIVER.")
+
+(cl-defmethod gptel-runner-driver-update-tool-approvals (_driver _run)
+  "Drivers without tool confirmations need no action."
+  nil)
+
 (defun gptel-runner--id (prefix)
   "Return a new identifier beginning with PREFIX."
   (format "%s-%d" (if (member prefix '("run" "call"))
@@ -387,6 +394,36 @@ A copied buffer-local call is not proof of ownership."
 (defun gptel-runner--run-terminal-p (run)
   "Return non-nil when RUN is terminal."
   (gptel-runner--terminal-p (gptel-runner-run-state run)))
+
+(defun gptel-runner--resolve-run (run)
+  "Resolve RUN as a run object or a session-local string identifier."
+  (when (stringp run)
+    (setq run (gptel-runner-find-run run)))
+  (unless (gptel-runner-run-p run)
+    (user-error "Unknown gptel-runner run"))
+  run)
+
+(defun gptel-runner-auto-approve-tools-p (run)
+  "Whether RUN automatically approves tool requests across all its nodes."
+  (eq t (plist-get (gptel-runner-run-options run) :auto-approve-tools)))
+
+(defun gptel-runner-set-auto-approve-tools (run enabled)
+  "Set automatic tool approval for the rest of RUN and return RUN.
+RUN is a running workflow or its ID.  With ENABLED set to t, approve
+pending and future tools, including those in subagents and discussions.
+This can execute commands and modify files outside the workspace.
+With nil, restore normal confirmation for future requests."
+  (setq run (gptel-runner--resolve-run run))
+  (unless (eq (gptel-runner-run-state run) 'running)
+    (user-error "Select a running workflow"))
+  (unless (booleanp enabled) (user-error "Expected t or nil for automatic approval"))
+  (unless (eq enabled (gptel-runner-auto-approve-tools-p run))
+    ;; An approval can immediately advance the workflow and launch more nodes.
+    (setf (plist-get (gptel-runner-run-options run) :auto-approve-tools) enabled)
+    (gptel-runner--emit run 'auto-approve-tools-changed nil nil (list :enabled enabled))
+    (gptel-runner-driver-update-tool-approvals (gptel-runner-run-driver run) run)
+    (gptel-runner--checkpoint run))
+  run)
 
 (defun gptel-runner--empty-output-p (value)
   "Return non-nil when VALUE is not a usable agent output."
@@ -801,6 +838,9 @@ If REQUEST-RESERVED, release the unsent attempt before recording expiry."
 (defun gptel-runner--terminalize-run (run state &optional data)
   "Terminalize RUN as STATE once, recording DATA."
   (unless (gptel-runner--run-terminal-p run)
+    ;; A rerun or a new goal must not inherit a finished run's permission.
+    (when (gptel-runner-auto-approve-tools-p run)
+      (setf (plist-get (gptel-runner-run-options run) :auto-approve-tools) nil))
     (setf (gptel-runner-run-state run) state
           (gptel-runner-run-finished-at run) (float-time)
           (gptel-runner-run-terminal-data run) data)

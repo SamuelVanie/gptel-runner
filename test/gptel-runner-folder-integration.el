@@ -3,6 +3,65 @@
 (require 'gptel-runner-delegation-test)
 (require 'gptel-runner-ui)
 
+(ert-deftest gptel-runner-delegation-auto-approve-outside-edits ()
+  (let* ((dir (file-name-as-directory (file-truename (make-temp-file "runner-auto-" t))))
+         (gptel-agent-history-directory (expand-file-name "history/" dir))
+         (gptel-agent-review-apply-immediately nil)
+         (gptel-runner-delegation-test--tool-names '("Agent" "Discussion" "Write"))
+         (gptel-runner-delegation-test--start-arguments '(:auto-approve-tools t)))
+    (unwind-protect
+        (gptel-runner-delegation-test--with-run
+          (let* ((gptel-runner-headless nil)
+                 (worker (gptel-runner-delegation-test--agent fsm t))
+                 (child (gptel-agent--run-fsm worker))
+                 (chat (gptel-runner-delegation-test--discussion child))
+                 (nested (gptel-agent-discussion--chat-fsm chat)))
+            (cl-loop for request in (list fsm child nested) for n from 1
+                     for owner = (plist-get (gptel-fsm-info request) :buffer)
+                     for path = (expand-file-name (number-to-string n) dir) do
+                     (with-current-buffer owner
+                       (setq-local gptel-confirm-tool-calls t
+                                   gptel-pre-tool-call-functions '(smv/gptel-ediff-tool-call)))
+                     (gptel-runner-delegation-test--tool
+                      request "Write" (list :file_path path :content "approved"))
+                     (should-not interactions)
+                     (should-not (gptel-runner-gptel-pending-interactions call))
+                     (should-not (buffer-local-value 'gptel-agent-review--queue owner))
+                     (should-not (buffer-local-value 'gptel-agent-access--grant owner))
+                     (should (equal "approved" (with-temp-buffer
+                                                 (insert-file-contents path) (buffer-string)))))
+            (should-not (gptel-agent-discussion--chat-pending chat))
+            (gptel-runner-set-auto-approve-tools pipeline nil)
+            (gptel-runner-delegation-test--tool
+             nested "Write" (list :file_path (expand-file-name "blocked" dir) :content "pending"))
+            (should (plist-get (car interactions) :outside-access))
+            (should-not (file-exists-p (expand-file-name "blocked" dir)))))
+      (delete-directory dir t))))
+
+(ert-deftest gptel-runner-delegation-auto-approve-during-backoff ()
+  (let* ((dir (file-name-as-directory (file-truename (make-temp-file "runner-retry-" t))))
+         (file (expand-file-name "result" dir))
+         (gptel-agent-history-directory (expand-file-name "history/" dir))
+         (gptel-agent-review-apply-immediately nil)
+         (gptel-runner-delegation-test--tool-names '("Write"))
+         (gptel-runner-delegation-test--prompt-transforms nil))
+    (unwind-protect
+        (gptel-runner-delegation-test--with-run
+          (with-current-buffer parent
+            (setq-local gptel-confirm-tool-calls t
+                        gptel-pre-tool-call-functions '(smv/gptel-ediff-tool-call)))
+          (gptel-runner-gptel-test--reply fsm "Trying" "tool_calls")
+          (should (eq (gptel-runner-call-state call) 'retry-wait))
+          (gptel-runner-set-auto-approve-tools pipeline t)
+          (gptel-runner-gptel-test--retry call)
+          (gptel-runner-delegation-test--tool fsm "Write" (list :file_path file :content "done"))
+          (should-not interactions)
+          (should-not (buffer-local-value 'gptel-agent-review--queue parent))
+          (should (file-exists-p file))
+          (gptel-runner-delegation-test--answer fsm "Finished")
+          (should (eq (gptel-runner-run-state pipeline) 'succeeded)))
+      (delete-directory dir t))))
+
 (ert-deftest gptel-runner-delegation-dashboard-outside-folder ()
   (let* ((dir (file-name-as-directory (file-truename (make-temp-file "runner-folder-" t))))
          (first (expand-file-name "one" dir))

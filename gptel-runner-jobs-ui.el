@@ -68,6 +68,12 @@
           (equal (plist-get item :epoch) (plist-get call :epoch))))
    (plist-get run :interactions)))
 
+(defun gptel-runner-jobs-ui--run-interactions (run)
+  "Return the current worker's pending requests across all nodes of RUN."
+  (when (eq (plist-get run :state) 'running)
+    (cl-remove-if-not (lambda (item) (equal (plist-get item :epoch) (plist-get run :epoch)))
+                      (plist-get run :interactions))))
+
 (defun gptel-runner-jobs-ui--interaction-summary (pending)
   "Describe the questions and approval requests in PENDING."
   (let ((questions 0) (approvals 0))
@@ -101,7 +107,10 @@
                   (workflow . ,(format "%s" (plist-get run :workflow)))
                   (run . ,id)
                   (job . ,job)
-                  (state . ,(gptel-runner-ui--state (plist-get run :state)))
+                  (state . ,(if-let* ((pending (gptel-runner-jobs-ui--run-interactions run)))
+                                (gptel-runner-jobs-ui--interaction-summary pending)
+                              (gptel-runner-ui--run-state
+                               (plist-get run :state) (plist-get run :auto-approve-tools))))
                   (elapsed . ,(gptel-runner-jobs-ui--elapsed run)))))
          entries)
         (dolist (call (plist-get run :calls))
@@ -322,8 +331,13 @@ as on the dashboard, prefer the completed run's last text result to its chat."
   (interactive (list nil t))
   (let* ((selection (gptel-runner-jobs-ui--selection target))
          (run (car selection))
-         (call (nth 1 selection)))
+         (call (nth 1 selection))
+         (pending (and (null call) (car (gptel-runner-jobs-ui--run-interactions run)))))
     (cond
+     (pending
+      (gptel-runner-background-open
+       (list 'background-call (plist-get run :id)
+             (plist-get pending :epoch) (plist-get pending :call-id))))
      ((and call (gptel-runner-jobs-ui--call-interactions run call))
       (gptel-runner-background-open (nth 2 selection)))
      ((and prefer-result (gptel-runner-jobs-ui--final-result run call (nth 2 selection))))
@@ -463,6 +477,10 @@ publication order, reserving literal names even when they resemble labels."
 (defun gptel-runner-jobs-ui--can-act-p (operation run call)
   "Whether OPERATION fits the published state of RUN and selected CALL."
   (pcase operation
+    ('auto-approve-tools
+     (and (eq (plist-get run :state) 'running)
+          (natnump (plist-get run :generation))
+          (or (null call) (equal (plist-get call :epoch) (plist-get run :epoch)))))
     ('steer (and (eq (plist-get call :kind) 'agent)
                  (equal (plist-get call :epoch) (plist-get run :epoch))
                  (memq (plist-get call :state)
@@ -478,12 +496,19 @@ publication order, reserving literal names even when they resemble labels."
     (pcase-let ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection)))
       (gptel-runner-jobs-ui--can-act-p operation run call))))
 
+(defun gptel-runner-jobs-ui--auto-approve-arguments (run)
+  "Describe the requested change to the displayed RUN's tool approvals."
+  (list :run-epoch (plist-get run :epoch) :generation (plist-get run :generation)
+        :enabled (not (plist-get run :auto-approve-tools))))
+
 (defun gptel-runner-background-command (operation &optional arguments)
   "Send OPERATION with ARGUMENTS to the selected invocation's worker.
 When ARGUMENTS is nil, read the arguments needed by OPERATION.  The returned
 receipt acknowledges submission; only the worker can acknowledge application.
 The `rerun' action launches and returns a separate invocation instead.
-Question and approval actions open the node panel for review before submission."
+Individual question and approval actions open the node panel for review.
+The `auto-approve-tools' action asks for confirmation before enabling
+automatic approval across the whole run."
   (interactive
    (list (intern
           (completing-read
@@ -508,6 +533,7 @@ Question and approval actions open the node panel for review before submission."
     (unless arguments
       (setq arguments
             (pcase operation
+              ('auto-approve-tools (gptel-runner-jobs-ui--auto-approve-arguments run))
 	      ('resume (list :feedback (read-string "Resume feedback: ")))
 	      ('feedback (list :feedback (read-string "Feedback for the agent: ")))
               ('steer (list :text (read-string "Steer the running agent: ")))
@@ -534,6 +560,10 @@ Question and approval actions open the node panel for review before submission."
             arguments (plist-put arguments :call-epoch (plist-get call :epoch))))
     (when (memq operation '(steer revoke-outside))
       (setq arguments (plist-put arguments :generation (plist-get call :generation))))
+    (when (and (eq operation 'auto-approve-tools)
+               (plist-get arguments :enabled)
+               (not (gptel-runner-ui--confirm-auto-approve-tools (plist-get run :id))))
+      (user-error "Tool approval settings unchanged"))
     (let ((receipt (gptel-runner-job-command run operation arguments)))
       (message "Background command %s: %s"
 	       (plist-get receipt :id) (or (plist-get receipt :status) 'queued))
@@ -587,6 +617,10 @@ Question and approval actions open the node panel for review before submission."
 (defun gptel-runner-background-approve ()
   "Open the node panel to review pending tools together."
   (interactive) (gptel-runner-background-command 'approve))
+
+(defun gptel-runner-background-toggle-auto-approve-tools ()
+  "Toggle automatic tool approval for the selected background run."
+  (interactive) (gptel-runner-background-command 'auto-approve-tools))
 
 (defun gptel-runner-background-reject ()
   "Open the node panel to review and reject pending tools."
@@ -694,6 +728,8 @@ With prefix argument DELETE-CHECKPOINTS, also delete recovery checkpoints."
     ("f" "Agent feedback" gptel-runner-background-feedback)
     ("a" "Accept response" gptel-runner-background-accept)
     ("y" "Review pending tools" gptel-runner-background-approve)
+    ("u" "Toggle run-wide auto-approval" gptel-runner-background-toggle-auto-approve-tools
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'auto-approve-tools)))
     (":" "All actions" gptel-runner-background-command)]]
   [["Manage"
     ("x" "Forget run" gptel-runner-background-forget-run

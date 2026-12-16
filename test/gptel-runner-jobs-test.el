@@ -574,6 +574,45 @@
         (should (zerop (plist-get budget :calls)))
         (should (zerop (plist-get budget :requests)))))))
 
+(ert-deftest gptel-runner-jobs-auto-approval-applies-to-one-live-invocation ()
+  (gptel-runner-jobs-test--isolated
+    (should-error (gptel-runner-jobs-test--job nil nil nil '(:auto-approve-tools "yes")))
+    (let* ((job (gptel-runner-jobs-test--job
+                 'background-example-feedback nil nil '(:auto-approve-tools t)))
+           (run (gptel-runner-jobs-test--input (gptel-runner-job-run job))))
+      (should (plist-get run :auto-approve-tools))
+      (should-error (gptel-runner-job-command
+                     run 'auto-approve-tools '(:run-epoch 2 :generation 0 :enabled nil)))
+      (dolist (enabled '(nil t))
+        (gptel-runner-jobs-test--command
+         run 'auto-approve-tools (list :run-epoch (plist-get run :epoch)
+                                       :generation (plist-get run :generation)
+                                       :enabled enabled))
+        (setq run (gptel-runner-invocation-get (plist-get run :id)))
+        (should (eq (plist-get run :auto-approve-tools) enabled))
+        (should (plist-get (plist-get (gptel-runner-job-get (plist-get job :id)) :arguments)
+                           :auto-approve-tools)))
+      (gptel-runner-jobs-test--command run 'cancel)
+      (gptel-runner-jobs-test--finished run)
+      (should-error (gptel-runner-job-command
+                     run 'auto-approve-tools '(:run-epoch 1 :generation 0 :enabled t))))))
+
+(ert-deftest gptel-runner-jobs-auto-approval-rejects-invalid-and-stale-controls ()
+  (let ((gptel-runner-jobs--run (gptel-runner-run-create :state 'running :generation 4))
+        (gptel-runner-jobs--invocation '(:id "inv" :epoch 2))
+        (gptel-runner-jobs--command-started nil))
+    (dolist (args '((:run-epoch 2 :generation 4)
+                    (:run-epoch 2 :generation 4 :enabled all)
+                    (:run-epoch 2 :generation 4 :enabled t :call-id "c")
+                    (:run-epoch 2 :enabled t) (:generation 4 :enabled t)
+                    (:run-epoch 1 :generation 4 :enabled t)
+                    (:run-epoch 2 :generation 3 :enabled t)))
+      (should-error (gptel-runner-jobs--apply-command
+                     (list :operation 'auto-approve-tools :arguments args
+                           :invocation "inv" :epoch 2)))
+      (should-not gptel-runner-jobs--command-started))
+    (should-not (gptel-runner-auto-approve-tools-p gptel-runner-jobs--run))))
+
 (ert-deftest gptel-runner-jobs-overlap-pause-feedback-and-restart ()
   (gptel-runner-jobs-test--isolated
    (let* ((job (gptel-runner-jobs-test--job 'background-example-feedback))

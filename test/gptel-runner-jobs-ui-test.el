@@ -281,6 +281,27 @@
       (gptel-runner-jobs-ui--row-action 'open target)
       (should (equal opened target)))))
 
+(ert-deftest gptel-runner-jobs-ui-run-summarizes-and-opens-current-child-approvals ()
+  (let* ((gptel-runner-dashboard-columns '(state))
+         (run (list :id "job" :state 'running :epoch 2 :workflow 'review
+                    :calls '((:id "parent" :epoch 2 :state waiting-tool)
+                             (:id "other" :epoch 2 :state running))
+                    :interactions '((:call-id "old" :epoch 1)
+                                    (:call-id "parent" :epoch 2 :source-buffer "discussion")
+                                    (:call-id "other" :epoch 2 :source-buffer "agent"))))
+         opened)
+    (cl-letf (((symbol-function 'gptel-runner-jobs-ui--visible-invocations) (lambda () (list run)))
+              ((symbol-function 'gptel-runner-invocation-get) (lambda (_) run))
+              ((symbol-function 'gptel-runner-background-open)
+               (lambda (target) (setq opened target))))
+      (should (equal (mapcar #'cadr (gptel-runner-jobs-ui--entries))
+                     '(["2 approvals pending"] ["1 approval pending"] ["1 approval pending"])))
+      (gptel-runner-jobs-ui--row-action 'open '(background-run "job"))
+      (should (equal opened '(background-call "job" 2 "parent")))
+      (setf (plist-get run :interactions) nil
+            (plist-get run :auto-approve-tools) t)
+      (should (equal (cadar (gptel-runner-jobs-ui--entries)) ["running · auto-approve"])))))
+
 (ert-deftest gptel-runner-dashboard-reviews-only-displayed-tool-requests ()
   (let* ((node (gptel-runner-node-create :id 'inspect :kind 'agent))
          (call (gptel-runner-call-create :id "ui-test" :node node :state 'waiting-confirmation))

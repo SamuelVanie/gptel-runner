@@ -177,11 +177,20 @@ An elided value retains its complete unpropertized text as hover help."
   (propertize (format "%d approval%s pending" count (if (= count 1) "" "s"))
               'face 'warning))
 
+(defun gptel-runner-ui--run-state (state auto-approve)
+  "Format a run's STATE, indicating when AUTO-APPROVE is enabled."
+  (concat (gptel-runner-ui--state state)
+          (when auto-approve (propertize " · auto-approve" 'face 'warning))))
+
 (defun gptel-runner-ui--pending-approvals (call)
   "Return the actionable tool requests on local CALL."
-  (when (and call (eq (gptel-runner-call-state call) 'waiting-confirmation)
+  ;; A parent can be running or waiting for another tool while its child
+  ;; is asking for permission.  The adapter checks each request's liveness.
+  (when (and call (not (gptel-runner--call-terminal-p call))
              (fboundp 'gptel-runner-gptel-pending-interactions))
-    (gptel-runner-gptel-pending-interactions call)))
+    (cl-remove-if-not
+     (lambda (item) (eq (or (plist-get item :kind) 'tool-approval) 'tool-approval))
+     (gptel-runner-gptel-pending-interactions call))))
 
 (defun gptel-runner-ui--call-state (call)
   "Return CALL's dashboard state, including an active tool name."
@@ -253,7 +262,11 @@ An elided value retains its complete unpropertized text as hover help."
                 (list 'run (gptel-runner-run-id run))
                 (gptel-runner-run-id run)))
       (run . ,(gptel-runner-run-id run))
-      (state . ,(gptel-runner-ui--state (gptel-runner-run-state run)))
+      (state . ,(let ((count (cl-loop for call in (gptel-runner-run-active-calls run)
+                                      sum (length (gptel-runner-ui--pending-approvals call)))))
+                  (if (> count 0) (gptel-runner-ui--approval-count count)
+                    (gptel-runner-ui--run-state
+                     (gptel-runner-run-state run) (gptel-runner-auto-approve-tools-p run)))))
       (elapsed . ,(gptel-runner-ui--elapsed run))
       (attempts . "-")
       (iteration . "-")
@@ -833,6 +846,27 @@ When NODE is nil, include every participant.  VISIT opens a node chat."
 (defvar-local gptel-runner-ui--approval-call nil)
 (defvar-local gptel-runner-ui--displayed-approval-ids nil)
 
+(defun gptel-runner-ui--confirm-auto-approve-tools (id)
+  "Ask to approve all current and future tools in the run with ID."
+  (yes-or-no-p
+   (format (concat "Auto-approve all pending and future tools for %s, including "
+                   "child agents, shell commands and edits outside the workspace? ") id)))
+
+(defun gptel-runner-dashboard-toggle-auto-approve-tools ()
+  "Toggle automatic tool approval for the entire selected run."
+  (interactive)
+  (let* ((run (or (and gptel-runner-ui--approval-call
+                       (gptel-runner-call-run gptel-runner-ui--approval-call))
+                  (gptel-runner-ui--run-at-point)
+                  (user-error "Select a running workflow")))
+         (enabled (not (gptel-runner-auto-approve-tools-p run))))
+    (unless (eq (gptel-runner-run-state run) 'running)
+      (user-error "Select a running workflow"))
+    (when (or (not enabled)
+              (gptel-runner-ui--confirm-auto-approve-tools (gptel-runner-run-id run)))
+      (gptel-runner-set-auto-approve-tools run enabled)
+      (revert-buffer))))
+
 (defun gptel-runner-ui--insert-folder-buttons (interaction approve)
   "Offer each displayed folder in INTERACTION to APPROVE separately."
   (dolist (folder (plist-get interaction :outside-folders))
@@ -870,6 +904,14 @@ For one request, GRANT can be a displayed folder or t for all outside paths."
             "  ·  " (if ids (gptel-runner-ui--approval-count (length ids))
                       "No pending tool approvals")
             "\n\n")
+    (let ((run (gptel-runner-call-run call)))
+      (when (and run (eq (gptel-runner-run-state run) 'running))
+        (insert-text-button
+         (if (gptel-runner-auto-approve-tools-p run)
+             "Turn off auto-approval for this run"
+           "Auto-approve all tools for this run")
+         'follow-link t 'action (lambda (_) (gptel-runner-dashboard-toggle-auto-approve-tools)))
+        (insert "\n\n")))
     (when (plist-get (gptel-runner-call-driver-data call) :outside-access-buffers)
       (insert-text-button "Revoke outside access" 'follow-link t
                           'action (lambda (_)
@@ -898,9 +940,10 @@ For one request, GRANT can be a displayed folder or t for all outside paths."
 (define-derived-mode gptel-runner-tool-review-mode special-mode "Runner-Tools"
   "Review the tool requests on a local node."
   (setq-local revert-buffer-function #'gptel-runner-ui--refresh-tool-review
-              header-line-format "  TAB Actions   a Approve shown   g Refresh   q Back"))
+              header-line-format "  TAB Actions   a Approve shown   u Auto-approve run   g Refresh   q Back"))
 
 (define-key gptel-runner-tool-review-mode-map (kbd "a") #'gptel-runner-ui--approve-tools)
+(define-key gptel-runner-tool-review-mode-map (kbd "u") #'gptel-runner-dashboard-toggle-auto-approve-tools)
 (define-key gptel-runner-tool-review-mode-map (kbd "TAB") #'forward-button)
 (define-key gptel-runner-tool-review-mode-map (kbd "<backtab>") #'backward-button)
 
@@ -972,6 +1015,10 @@ Use the dashboard menu to open the full chat or event journal directly."
            (final (gptel-runner-ui--final-text-call run call)))
       (cond
        ((gptel-runner-ui--pending-approvals call) (gptel-runner-review-tools call))
+       ((and run (null call)
+             (setq call (cl-find-if #'gptel-runner-ui--pending-approvals
+                                    (gptel-runner-run-calls run))))
+        (gptel-runner-review-tools call))
        (final
         (gptel-runner-ui--show-result
          (format "*gptel-runner result:%s*" (gptel-runner-run-id run))
@@ -1357,6 +1404,10 @@ With prefix argument DELETE-SNAPSHOTS, also delete their durable snapshots."
     ("k" "Abort call" gptel-runner-dashboard-abort-call
      :inapt-if-not gptel-runner-ui--abortable-call-at-point-p)]
    ["Run"
+    ("u" "Toggle run-wide auto-approval" gptel-runner-dashboard-toggle-auto-approve-tools
+     :inapt-if-not (lambda ()
+                     (when-let* ((run (gptel-runner-ui--run-at-point)))
+                       (eq (gptel-runner-run-state run) 'running))))
     ("P" "Pause and save" gptel-runner-dashboard-pause-run
      :inapt-if-not gptel-runner-ui--pausable-run-at-point-p)
     ("r" "Resume" gptel-runner-dashboard-resume-run

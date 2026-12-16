@@ -2,6 +2,13 @@
 
 ## 0.1.0 - unreleased
 
+- Show pending child tool approvals on the node and run rows, including
+  when the parent is busy or the chat cannot show an inline prompt.
+  Press `? u` on the dashboard or `u` in a tool review or background panel
+  to approve pending and future tools for one run. Start in this mode
+  with `:auto-approve-tools t`. This includes outside edits and delegated
+  work. Questions and tool policies still apply.
+
 - Preserve the launch buffer's `gptel-agent-preset` for asynchronous worker
   calls across pipeline nodes. Node-specific overrides still apply.
 

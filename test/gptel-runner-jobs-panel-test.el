@@ -14,7 +14,7 @@
                    :tools ((:name "Read" :args (:file_path "/outside/a"))))))
           (second '(:id "i2" :call-id "c1" :epoch 2 :generation 3
                     :source-buffer "child" :tools ((:name "Shell" :args (:command "ls")))))
-          (run (list :id "run1" :workflow 'demo :state 'running
+          (run (list :id "run1" :workflow 'demo :state 'running :epoch 2 :generation 0
                      :calls (list call)
                      :interactions (list first second
                                          '(:id "old" :call-id "c1" :epoch 1)
@@ -61,6 +61,34 @@
     (setf (plist-get call :outside-access) t)
     (gptel-runner-panel-refresh)
     (should (string-match-p "Revoke outside access" (buffer-string)))))
+
+(ert-deftest gptel-runner-panel-auto-approval-is-explicit-and-run-wide ()
+  (gptel-runner-panel-test--with-panel
+    (let ((confirm nil) (prompts 0))
+      (cl-letf (((symbol-function 'yes-or-no-p)
+                 (lambda (_prompt) (cl-incf prompts) confirm)))
+        (search-forward "Auto-approve all tools for this run")
+        (should-error (button-activate (button-at (1- (point)))) :type 'user-error)
+        (should-not sent)
+        (setq confirm t)
+        (call-interactively (key-binding (kbd "u")))
+        (should (equal sent '((auto-approve-tools :run-epoch 2 :generation 0 :enabled t))))
+        (should (string-match-p "auto-approve-tools · queued" (buffer-string)))
+        (setq-local gptel-runner-background--target '(background-run "run1"))
+        (setf (plist-get run :auto-approve-tools) t
+              (plist-get run :interactions) nil)
+        (gptel-runner-panel-refresh)
+        (goto-char (point-min))
+        (search-forward "Turn off auto-approval for this run")
+        ;; A change elsewhere must not turn a displayed disable into an enable.
+        (setf (plist-get run :auto-approve-tools) nil)
+        (button-activate (button-at (1- (point))))
+        (should (equal (car sent) '(auto-approve-tools :run-epoch 2 :generation 0 :enabled nil)))
+        (should (= prompts 2))
+        (setf (plist-get run :state) 'succeeded)
+        (gptel-runner-panel-refresh)
+        (should-error (call-interactively (key-binding (kbd "u"))) :type 'user-error)
+        (should (= (length sent) 2))))))
 
 (ert-deftest gptel-runner-panel-decides-child-request-at-point-once ()
   (dolist (key '("y" "d"))

@@ -1530,7 +1530,7 @@ INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
     (workflow &rest arguments
               &key goal workspace inputs driver max-requests max-calls
               max-concurrency max-duration allow-writes completion
-              allow-unconfirmed-tools decision-memory persist context callback
+              allow-unconfirmed-tools auto-approve-tools decision-memory persist context callback
               &allow-other-keys)
   "Start WORKFLOW with keyword ARGUMENTS and return its run.
 Agent calls are asynchronous; admitted Elisp steps run synchronously.
@@ -1548,6 +1548,10 @@ explicitly non-nil for any workflow containing a write step.
 Non-nil ALLOW-UNCONFIRMED-TOOLS skips gptel tool confirmations, including
 approval for reads outside the working directory.  It defaults to the
 workflow's setting.  Pass nil to restore the usual policy for this run.
+AUTO-APPROVE-TOOLS set to t automatically accepts all tool confirmations,
+including outside edits and tools in subagents and child discussions.
+It defaults to the workflow's setting, normally nil.  Tool policies,
+questions, and explicit workflow pauses still apply.
 DECISION-MEMORY controls automatic propagation of recorded decisions and
 defaults to non-nil.
 CONTEXT adds run-wide starting context to the workflow's own context.
@@ -1556,7 +1560,7 @@ ordinary final reply as its output.  Agent steps may override this option.
 PERSIST enables versioned snapshots at workflow checkpoints.
 CALLBACK runs exactly once with the terminal run."
   (ignore workspace max-requests max-calls max-concurrency max-duration
-          allow-unconfirmed-tools decision-memory completion)
+          allow-unconfirmed-tools auto-approve-tools decision-memory completion)
   (let* ((definition
           (cond ((gptel-runner-workflow-p workflow) workflow)
                 ((symbolp workflow)
@@ -1591,6 +1595,8 @@ CALLBACK runs exactly once with the terminal run."
                 :allow-writes allow-writes
                 :allow-unconfirmed-tools
                 (gptel-runner--option :allow-unconfirmed-tools arguments defaults nil)
+                :auto-approve-tools
+                (gptel-runner--option :auto-approve-tools arguments defaults nil)
                 :completion (gptel-runner--option :completion arguments defaults 'handoff)
                 :decision-memory (gptel-runner--option
                                   :decision-memory arguments defaults t)
@@ -1607,6 +1613,8 @@ CALLBACK runs exactly once with the terminal run."
       (user-error "Run workspace is not a directory: %s" directory))
     (unless (memq (plist-get options :completion) '(handoff response))
       (user-error ":completion must be handoff or response"))
+    (unless (booleanp (plist-get options :auto-approve-tools))
+      (user-error ":auto-approve-tools must be t or nil"))
     (when (and (plist-get options :persist)
                (null (gptel-runner-workflow-name definition)))
       (user-error "Persistent runs require a named workflow"))
@@ -1763,14 +1771,6 @@ Require an integer when INTEGER-ONLY is non-nil."
                        (or (not integer-only) (integerp value)))))
     (user-error "%s must be %s"
                 name (if integer-only "a positive integer" "positive"))))
-
-(defun gptel-runner--resolve-run (run)
-  "Resolve RUN as a run object or a session-local string identifier."
-  (when (stringp run)
-    (setq run (gptel-runner-find-run run)))
-  (unless (gptel-runner-run-p run)
-    (user-error "Unknown gptel-runner run"))
-  run)
 
 (defun gptel-runner--terminal-failure-data (run)
   "Return RUN's retained or session-local terminal failure data."
