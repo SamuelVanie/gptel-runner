@@ -1701,24 +1701,42 @@ repeat starts a new body.  An interrupted body keeps its checkpoints."
       (walk (or subtree (gptel-runner--source-root run))))))
 
 (defun gptel-runner--supersede-paused-calls (run)
-  "Mark every unfinished historical call skipped before resuming RUN."
-  (dolist (call (gptel-runner-run-calls run))
-    (unless (or (gptel-runner--call-terminal-p call)
-                (memq call gptel-runner--resuming-chats))
-      (setf (gptel-runner-call-state call) 'skipped
-            (gptel-runner-call-finished-at call) (float-time)
-            (gptel-runner-call-on-complete call) nil)
+  "Retire unfinished calls in RUN except chats being reattached."
+  (let (skipped cancel)
+    ;; Invalidate the whole batch before teardown or a call-skipped observer
+    ;; can deliver a result or start another turn on a sibling's old chat.
+    (dolist (call (gptel-runner-run-calls run))
+      (unless (or (gptel-runner--call-terminal-p call)
+                  (memq call gptel-runner--resuming-chats))
+        (cl-incf (gptel-runner-call-generation call))
+        (setf (gptel-runner-call-on-complete call) nil)
+        (if (memq (gptel-runner-call-state call) '(paused waiting-feedback))
+            (progn
+              (setf (gptel-runner-call-state call) 'skipped
+                    (gptel-runner-call-finished-at call) (float-time))
+              (push call skipped))
+          ;; A live attempt needs driver cancellation, timer and slot release.
+          (push call cancel))))
+    (dolist (call (nreverse cancel))
+      (gptel-runner-abort-call call 'superseded-by-resume))
+    (dolist (call (nreverse skipped))
       (gptel-runner--emit run 'call-skipped
                           (gptel-runner-call-node call) call
                           'superseded-by-resume))))
 
-(defun gptel-runner--restart-run (run event data &optional callback)
+(cl-defun gptel-runner--restart-run (run event data &optional callback)
   "Restart RUN from a safe checkpoint and emit EVENT containing DATA.
 When CALLBACK is non-nil, replace the previous terminal callback with it."
   (when callback
     (setf (gptel-runner-run-callback run) callback
           (gptel-runner-run-callback-called run) nil))
-  (gptel-runner--supersede-paused-calls run)
+  (let ((generation (gptel-runner-run-generation run)))
+    (gptel-runner--supersede-paused-calls run)
+    ;; An observer may have cancelled or resumed RUN, or started a revision
+    ;; in one of the chats reserved for discussion.
+    (when (or (/= generation (gptel-runner-run-generation run))
+              (gptel-runner-run-active-calls run))
+      (cl-return-from gptel-runner--restart-run run)))
   (let* ((root (gptel-runner--source-root run))
          (phase (plist-get (gptel-runner-run-finalization run) :phase))
          (finalizer (and (eq (gptel-runner-node-kind root) 'finalize)
@@ -1728,26 +1746,27 @@ When CALLBACK is non-nil, replace the previous terminal callback with it."
       (gptel-runner--rewind-subtree run finalizer)
       (setf (gptel-runner-run-finalization run) nil))
     (gptel-runner--prepare-node-states-for-resume run subtree))
-  (cl-incf (gptel-runner-run-generation run))
   (setf (gptel-runner-run-state run) 'running
         (gptel-runner-run-paused-at run) nil
         (gptel-runner-run-finished-at run) nil
         (gptel-runner-run-terminal-data run) nil
-        (gptel-runner-run-active-calls run) nil
-        (gptel-runner-run-queue run) nil
-        (gptel-runner-run-active-count run) 0
-        (gptel-runner-run-writer-active run) 0)
-  (gptel-runner--emit run event nil nil data)
-  (gptel-runner--start-execution run)
-  (gptel-runner--checkpoint run)
+        (gptel-runner-run-queue run) nil)
+  (let ((generation (cl-incf (gptel-runner-run-generation run))))
+    (gptel-runner--emit run event nil nil data)
+    (when (gptel-runner--continuation-current-p run generation nil)
+      (gptel-runner--start-execution run)
+      (gptel-runner--checkpoint run)))
   run)
 
 (defun gptel-runner-resume-run (run &optional feedback callback)
   "Resume paused RUN with optional human FEEDBACK and CALLBACK.
 Completed nodes remain complete.  The first unfinished agent prompt receives
-FEEDBACK, and execution restarts from the workflow AST's safe checkpoint."
+FEEDBACK, and execution restarts from the workflow AST's safe checkpoint.
+Wait for any active review requests to finish before resuming."
   (unless (eq (gptel-runner-run-state run) 'paused)
     (user-error "Run %s is not paused" (gptel-runner-run-id run)))
+  (when (gptel-runner-run-active-calls run)
+    (user-error "Wait for active feedback to finish before resuming"))
   (when feedback
     (puthash 'gptel-runner-resume-feedback feedback
              (gptel-runner-run-blackboard run)))
@@ -2546,9 +2565,11 @@ for the extended run's next terminal transition."
         (gptel-runner--accept-agent-result call (cdr parsed) value))
       (setf (gptel-runner-call-on-complete call) nil)
       (gptel-runner--finish-call call 'succeeded value)
-      ;; Parallel reviewers can both have finished answers waiting for a human.
-      ;; Restarting now would supersede the other reviewer's pending acceptance.
+      ;; A reviewer revising an answer holds an active slot even while the
+      ;; run is paused.  It returns to waiting-feedback after its last tool
+      ;; or provider round.  Only the last acceptance may resume the run.
       (if (and (eq (gptel-runner-run-state run) 'paused)
+               (not (gptel-runner-run-active-calls run))
                (not (cl-find 'waiting-feedback (gptel-runner-run-calls run)
                              :key #'gptel-runner-call-state)))
           (gptel-runner-resume-run run)

@@ -207,5 +207,72 @@ Invoke the duration callback explicitly, so no wall-clock sleep is needed."
         (funcall resolve 'finished)
         (should (eq (gptel-runner-run-state run) 'failed))))))
 
+(ert-deftest gptel-runner-flow-generation-resume-retires-siblings-before-hooks ()
+  (dolist (action '(resume abort))
+    (gptel-runner-dispatch-test--isolated
+      (gptel-runner-register-agent 'reviewer)
+      (gptel-runner-defworkflow reviewing (:max-concurrency 2)
+        (gptel-runner-parallel
+         (gptel-runner-agent-step :id 'a :agent 'reviewer :prompt "A" :pause-after t)
+         (gptel-runner-agent-step :id 'b :agent 'reviewer :prompt "B" :pause-after t)))
+      (let* ((driver (gptel-runner-fake-queue
+                      (gptel-runner-fake-driver-create) 'reviewer
+                      '(:value "A") '(:value "B") '(:manual t) '(:manual t)))
+             (run (gptel-runner-start 'reviewing :driver driver))
+             (calls (copy-sequence (gptel-runner-run-calls run)))
+             observed)
+        (gptel-runner-pause-run run)
+        (let ((gptel-runner-event-hook
+               (list (lambda (event)
+                       (when (and (eq 'call-skipped (gptel-runner-event-type event))
+                                  (not observed))
+                         (setq observed (mapcar #'gptel-runner-call-state calls))
+                         (if (eq action 'resume)
+                             (gptel-runner-resume-run run)
+                           (gptel-runner-abort-run run)))))))
+          (gptel-runner-resume-run run))
+        (should (equal observed '(skipped skipped)))
+        (should-not (cl-some #'gptel-runner-call-on-complete calls))
+        (should (eq (gptel-runner-run-state run)
+                    (if (eq action 'resume) 'running 'cancelled)))
+        (should (= (length (gptel-runner-fake-driver-starts driver))
+                   (if (eq action 'resume) 4 2)))
+        (should (= (gptel-runner-run-active-count run)
+                   (if (eq action 'resume) 2 0)))))))
+
+(ert-deftest gptel-runner-flow-generation-restart-cancels-live-attempt-first ()
+  (gptel-runner-dispatch-test--isolated
+    (gptel-runner-register-agent 'reviewer :workspace-mode 'write)
+    (let* ((driver (gptel-runner-fake-queue
+                    (gptel-runner-fake-driver-create) 'reviewer
+                    '(:manual t) '(:manual t)))
+           (run (gptel-runner-start
+                 (gptel-runner-agent-step :agent 'reviewer :prompt "Review" :save-as 'result)
+                 :driver driver :allow-writes t))
+           (old (car (gptel-runner-run-calls run)))
+           (pending (gptel-runner-fake-driver-pending driver))
+           (generation (gptel-runner-call-generation old))
+           released)
+      ;; Exercise the restart boundary independently of the public resume
+      ;; guard, with a driver that still owns a request and a writer slot.
+      (setf (gptel-runner-run-state run) 'paused)
+      (let ((gptel-runner-call-release-hook
+             (list (lambda (call) (push call released)))))
+        (gptel-runner--restart-run run 'run-resumed nil))
+      (should (eq (gptel-runner-call-state old) 'cancelled))
+      (should (equal released (list old)))
+      (should-not (gethash (gptel-runner-call-id old) pending))
+      (should (= 1 (gptel-runner-fake-driver-max-active driver)))
+      (should (= 1 (gptel-runner-run-writer-active run)))
+      (should (> (gptel-runner-call-generation old) generation))
+      (gptel-runner--driver-result old generation 'success "Obsolete" nil)
+      (should-not (gptel-runner-get run 'result))
+      (gptel-runner-fake-release driver (cadr (gptel-runner-run-calls run))
+                                 '(:value "Current"))
+      (should (eq 'succeeded (gptel-runner-run-state run)))
+      (should (equal "Current" (gptel-runner-get run 'result)))
+      (should (zerop (gptel-runner-fake-driver-active driver)))
+      (should (zerop (gptel-runner-run-writer-active run))))))
+
 (provide 'gptel-runner-flow-generation-test)
 ;;; gptel-runner-flow-generation-test.el ends here
