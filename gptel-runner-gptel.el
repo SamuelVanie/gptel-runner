@@ -3294,7 +3294,9 @@ RESPONSE and OVERLAY are the arguments accepted by
   (unless (advice-member-p #'gptel-runner-gptel--track-send 'gptel-request)
     (advice-add 'gptel-request :around #'gptel-runner-gptel--track-send))
   (unless (advice-member-p #'gptel-runner-gptel--around-abort 'gptel-abort)
-    (advice-add 'gptel-abort :around #'gptel-runner-gptel--around-abort))
+    ;; Identify the managed call before Agent can abort it and expose a sibling.
+    (advice-add 'gptel-abort :around #'gptel-runner-gptel--around-abort
+                '((depth . -100))))
   (unless (advice-member-p #'gptel-runner-gptel--dispatch-tools 'gptel--handle-tool-use)
     (advice-add 'gptel--handle-tool-use :around #'gptel-runner-gptel--dispatch-tools
                 '((depth . -100))))
