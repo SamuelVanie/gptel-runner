@@ -1,4 +1,4 @@
-;;; gptel-runner-store-interruption-test.el --- Interrupted checkpoints -*- lexical-binding: t; -*-
+;;; gptel-runner-store-unwind-test.el --- Interrupted checkpoints -*- lexical-binding: t; -*-
 
 (require 'gptel-runner-store-test)
 
@@ -89,5 +89,5 @@
     (should (eq (gptel-runner-store-save-status run) 'clean))
     (should-not (timer))))
 
-(provide 'gptel-runner-store-interruption-test)
-;;; gptel-runner-store-interruption-test.el ends here
+(provide 'gptel-runner-store-unwind-test)
+;;; gptel-runner-store-unwind-test.el ends here
