@@ -2,6 +2,36 @@
 
 (require 'gptel-runner-delegation-test)
 
+(ert-deftest gptel-runner-delegation-dismissal-replies-to-child-and-wakes-parent ()
+  (gptel-runner-delegation-test--with-run
+    (let* ((gptel-runner-headless nil)
+           (worker (gptel-runner-delegation-test--agent fsm nil))
+           (child (gptel-agent--run-fsm worker))
+           (buffer (gptel-agent--run-child-buffer worker)))
+      (with-current-buffer buffer (setq-local gptel-confirm-tool-calls t))
+      (gptel-runner-delegation-test--tool child "delegation_probe" nil)
+      (should (eq (gptel-runner-call-state call) 'waiting-confirmation))
+      (setq requests nil)
+      (let* ((pending (car (gptel-runner-gptel--interactions call)))
+             (overlay (plist-get pending :overlay)))
+        (should (eq child (plist-get pending :fsm)))
+        ;; A worker can present its approval in the parent's chat.
+        (with-current-buffer (overlay-buffer overlay)
+          (goto-char (overlay-start overlay))
+          (call-interactively #'gptel--reject-tool-calls))
+        (should-not (overlay-buffer overlay))
+        (should-not (gptel-runner-gptel--interactions call)))
+      (should-not executions)
+      (should (equal requests (list child)))
+      (should (string-search "Tool call rejected by user."
+                             (prin1-to-string (plist-get (gptel-fsm-info child) :data))))
+      (gptel-runner-delegation-test--answer (pop requests) "Declined")
+      (gptel-runner-delegation-test--settle)
+      (should (equal requests (list fsm)))
+      (gptel-runner-delegation-test--answer (pop requests) "Continued")
+      (should (eq (gptel-runner-run-state pipeline) 'succeeded))
+      (should (zerop (gptel-runner-run-active-count pipeline))))))
+
 (ert-deftest gptel-runner-delegation-close-worker-during-approval ()
   (dolist (background '(nil t))
     (dolist (headless '(nil t))

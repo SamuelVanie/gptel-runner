@@ -12,6 +12,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'cl-macs)
 (require 'json)
 (require 'text-property-search)
 (require 'gptel-runner-core)
@@ -48,6 +49,7 @@
 (declare-function gptel-request "gptel-request")
 (declare-function gptel-abort "gptel-request")
 (declare-function gptel-make-fsm "gptel-request")
+(declare-function gptel-fsm-p "gptel-request")
 (declare-function gptel-fsm-info "gptel-request")
 (declare-function gptel-fsm-state "gptel-request")
 (declare-function gptel-fsm-handlers "gptel-request")
@@ -67,6 +69,9 @@
 (declare-function gptel-mode "gptel")
 (declare-function gptel-tool-name "gptel-request")
 (declare-function gptel-tool-category "gptel-request")
+(declare-function gptel-tool-function "gptel-request")
+(declare-function gptel-tool-async "gptel-request")
+(declare-function gptel--copy-tool "gptel-request")
 (declare-function gptel--make-tool "gptel-request")
 (declare-function gptel--parse-directive "gptel-request")
 (declare-function gptel--accept-tool-calls "gptel")
@@ -165,10 +170,20 @@ checkpoints and use the loading Emacs's configuration on restore."
               (preset (gptel-runner-gptel-driver-subagent-preset driver)))
     (setq-local gptel-agent-preset (copy-tree (car preset)))))
 
-(defvar gptel-runner-gptel--cancelling nil)
+(defvar gptel-runner-gptel--starting nil
+  "FSM whose synchronous setup is still protected by its caller.")
 
 (defvar gptel-runner-gptel--approval-owner nil
   "Call, FSM, optional supervisor and guarded tools currently being drawn.")
+
+(defvar gptel-runner-gptel--dispatch-owner nil
+  "Call and pending entry during dispatch of a consumed dashboard approval.")
+
+(defvar gptel-runner-gptel--approval-callbacks
+  (make-hash-table :test #'eq :weakness 'key)
+  "Map each retained tool callback to its originating call and interaction ID.
+Native inspection or extension code can pass the edited calls without the
+overlay.  Keep the ownership check as long as that callback is reachable.")
 
 (defvar gptel-runner-headless nil
   "Non-nil when runner interactions are handled without local UI.")
@@ -210,21 +225,30 @@ must route replies back to that owning process.")
                       (plist-get (plist-get pending :description) :id))))
     overlay))
 
+(defmacro gptel-runner-gptel--cleanup (&rest body)
+  "Run cleanup BODY without letting one failure block other teardown."
+  (declare (indent 0))
+  `(condition-case err
+       (progn ,@body)
+     ((error quit) (message "Runner request cleanup failed: %S" err))))
+
 (defun gptel-runner-gptel--dismiss-preview (pending)
   "Remove PENDING's native prompt and release its tool-specific previews."
   (when-let* ((overlay (gptel-runner-gptel--interaction-overlay pending)))
     (with-current-buffer (overlay-buffer overlay)
       (save-restriction
         (widen)
-        (if (fboundp 'gptel--cleanup-tool-call-overlay)
-            (gptel--cleanup-tool-call-overlay overlay)
-          ;; Older gptel releases expose preview teardown on the overlay.
-          (dolist (teardown (overlay-get overlay 'previews))
-            (when (car teardown) (apply teardown)))
-          (let ((inhibit-read-only t))
-            (dolist (prompt (overlay-get overlay 'prompt))
-              (when (overlay-buffer prompt)
-                (delete-region (overlay-start prompt) (overlay-end prompt)))))
+        (unwind-protect
+            (if (fboundp 'gptel--cleanup-tool-call-overlay)
+                (gptel--cleanup-tool-call-overlay overlay)
+              ;; Older gptel releases expose preview teardown on the overlay.
+              (dolist (teardown (overlay-get overlay 'previews))
+                (when (car teardown)
+                  (gptel-runner-gptel--cleanup (apply teardown))))
+              (let ((inhibit-read-only t))
+                (dolist (prompt (overlay-get overlay 'prompt))
+                  (when (overlay-buffer prompt)
+                    (delete-region (overlay-start prompt) (overlay-end prompt))))))
           (delete-overlay overlay))))))
 
 (defun gptel-runner-gptel--interaction-live-p (call pending)
@@ -232,6 +256,7 @@ must route replies back to that owning process.")
   (let ((description (plist-get pending :description))
         (fsm (plist-get pending :fsm)))
     (and (not (gptel-runner--call-terminal-p call))
+         (not (plist-get (plist-get pending :info) :runner-retired))
          (= (gptel-runner-call-generation call)
             (plist-get description :generation))
          (buffer-live-p (or (plist-get pending :buffer)
@@ -326,6 +351,9 @@ FOLDER must be one of the directories offered by this exact tool request."
     (when-let* ((overlay (plist-get private :overlay)))
       (overlay-put overlay 'gptel-runner-interaction
                    (cons call (plist-get interaction :id))))
+    (dolist (tool (plist-get private :tools))
+      (puthash (nth 2 tool) (cons call (plist-get interaction :id))
+               gptel-runner-gptel--approval-callbacks))
     (gptel-runner-gptel--set-interactions
      call (append (gptel-runner-gptel--interactions call)
                   (list (append (list :description interaction :fsm fsm
@@ -439,6 +467,139 @@ FOLDER must be one of the directories offered by this exact tool request."
            owner (overlay-get overlay 'gptel-tool) fsm scope overlay))))
     prompt))
 
+(defun gptel-runner-gptel--tool-live-p (call fsm generation scope)
+  "Whether CALL can execute a tool for FSM in GENERATION and optional SCOPE."
+  (and (= generation (gptel-runner-call-generation call))
+       (let ((state (gptel-runner-run-state (gptel-runner-call-run call))))
+         (or (eq state 'running)
+             (and (eq state 'paused)
+                  (plist-get (gptel-runner-call-driver-data call) :feedback-active))))
+       (gptel-runner-call-fsm call)
+       (gptel-runner-gptel--request-live-p call (gptel-runner-call-fsm call))
+       (eq (gptel-fsm-state fsm) 'TOOL)
+       (not (plist-get (gptel-fsm-info fsm) :runner-retired))
+       (if scope
+           (gptel-agent-supervision-request-live-p scope fsm)
+         (eq fsm (gptel-runner-call-fsm call)))))
+
+(defvar gptel-runner-gptel--tool-owner nil
+  "Current dispatch's (CALL FSM GENERATION SCOPE), or `external' for other chats.
+A discussion can inherit copies of its parent's tools.  Bind ownership at
+invocation so it never inherits the parent's callbacks or lifetime.")
+
+(defun gptel-runner-gptel--invoke-tool (tool &rest args)
+  "Invoke TOOL with ARGS once, delivering at most one asynchronous result."
+  (let ((owner gptel-runner-gptel--tool-owner)
+        ;; An edited or inherited tool can already contain a dispatch guard.
+        (gptel-runner-gptel--tool-owner 'external))
+    (cond
+     ((eq owner 'external) (apply (gptel-tool-function tool) args))
+     ((and owner (apply #'gptel-runner-gptel--tool-live-p owner))
+      (if (not (gptel-tool-async tool))
+          (apply (gptel-tool-function tool) args)
+        (let* ((root (gptel-runner-call-fsm (car owner)))
+               (info (gptel-fsm-info (cadr owner)))
+               (batch (plist-get info :runner-tool-batch))
+               (callback (pop args))
+               finished
+               (finish
+                (lambda (value)
+                  (when (and (not finished) (apply #'gptel-runner-gptel--tool-live-p owner)
+                             (eq batch (plist-get info :runner-tool-batch)))
+                    (setq finished t)
+                    ;; A broken result processor cannot safely be retried.
+                    (condition-case err
+                        (funcall callback value)
+                      ((error quit) (gptel-runner-gptel--fail-request root err)))))))
+          (condition-case err
+              (apply (gptel-tool-function tool) finish args)
+            (error
+             (unless finished
+               (funcall finish
+                        (format "Error starting %s: %s. Check for side effects before retrying."
+                                (gptel-tool-name tool) (error-message-string err))))))))))))
+
+(defun gptel-runner-gptel--guard-tool (tool)
+  "Make a request-local copy of TOOL with a dispatch guard."
+  (let ((copy (gptel--copy-tool tool)))
+    ;; Resolve the slot at runtime.  Runner also compiles without gptel.
+    (setf (cl-struct-slot-value (type-of copy) 'function copy)
+          (apply-partially #'gptel-runner-gptel--invoke-tool tool))
+    copy))
+
+(defun gptel-runner-gptel--dispatch-tools (original fsm)
+  "Run ORIGINAL once per live runner tool batch in FSM.
+Guard the actual invocations as well, since the first tool or a
+confirmation predicate can cancel the call while dispatch is on stack."
+  (let* ((info (gptel-fsm-info fsm))
+         (call (plist-get info :context))
+         (batch (plist-get info :tool-use))
+         (gptel-runner-gptel--tool-owner
+          (if (gptel-runner-call-p call)
+              (list call fsm (gptel-runner-call-generation call) nil)
+            'external)))
+    (cond
+     ((eq gptel-runner-gptel--tool-owner 'external) (funcall original fsm))
+     ((and (apply #'gptel-runner-gptel--tool-live-p gptel-runner-gptel--tool-owner)
+           (not (eq batch (plist-get info :runner-tool-batch))))
+      (plist-put info :runner-tool-batch batch)
+      (let ((guarded (plist-get info :runner-guarded-tools))
+            (names (mapcar (lambda (item) (plist-get item :name)) batch)))
+        ;; A skill may add or replace tools between rounds.  Guard only
+        ;; selected instances, preserving private handoff policy grants.
+        (plist-put info :tools
+                   (mapcar (lambda (tool)
+                             (if (or (memq tool guarded)
+                                     (not (member (gptel-tool-name tool) names))
+                                     (and (equal (gptel-tool-category tool) "gptel-runner")
+                                          (gptel-runner-gptel--routing-tool-p tool)))
+                                 tool
+                               (gptel-runner-gptel--guard-tool tool)))
+                           (plist-get info :tools)))
+        (prog1 (funcall original fsm)
+          ;; Remember the final decorated instances, including any wrappers
+          ;; installed by the tool's own package during dispatch.
+          (plist-put info :runner-guarded-tools
+                     (cl-loop for tool in (plist-get info :tools)
+                              when (or (memq tool guarded)
+                                       (member (gptel-tool-name tool) names))
+                              collect tool))))))))
+
+(defun gptel-runner-gptel--dispatch-interaction (call pending decision allow-outside folder)
+  "Apply CALL's DECISION for PENDING with optional ALLOW-OUTSIDE or FOLDER."
+  (let* ((description (plist-get pending :description))
+         (tools (plist-get pending :tools))
+         (live (lambda ()
+                 (gptel-runner-gptel--tool-live-p
+                  call (plist-get pending :fsm) (plist-get description :generation)
+                  (plist-get pending :agent-supervision)))))
+    (when (funcall live)
+      (with-current-buffer (plist-get pending :buffer)
+        (gptel-runner-gptel--observe
+         call 'waiting-tool (mapcar (lambda (item) (plist-get item :name))
+                                     (plist-get description :tools)))
+        (when (funcall live)
+          (let ((gptel-runner-gptel--dispatch-owner
+                 (and (eq decision 'approve) (cons call pending))))
+            (cond
+             ((eq decision 'deny)
+              (dolist (tool tools)
+                (when (funcall live)
+                  (funcall (nth 2 tool) "Tool call rejected by user."))))
+             ((or allow-outside folder)
+              ;; Retain owners for revocation, never for persistence or
+              ;; inheritance by another call or child conversation.
+              (setf (gptel-runner-call-driver-data call)
+                    (plist-put
+                     (gptel-runner-call-driver-data call) :outside-access-buffers
+                     (cl-adjoin (current-buffer)
+                                (plist-get (gptel-runner-call-driver-data call)
+                                           :outside-access-buffers))))
+              (if folder
+                  (gptel-agent-allow-outside-folder folder tools)
+                (gptel-agent-allow-outside-access tools)))
+             (t (gptel--accept-tool-calls tools)))))))))
+
 (defun gptel-runner-gptel--answer-interaction (call interaction-id decision
                                                   &optional allow-outside folder)
   "Apply DECISION to CALL's live INTERACTION-ID once.
@@ -458,40 +619,28 @@ all outside paths, while FOLDER grants access only to that directory tree."
     ;; Consume before executing: synchronous tools may create a new gate.
     (gptel-runner-gptel--set-interactions
      call (remq pending (gptel-runner-gptel--interactions call)))
-    (gptel-runner-gptel--dismiss-preview pending)
-    (gptel-runner--emit
-     (gptel-runner-call-run call) 'interaction-answered
-     (gptel-runner-call-node call) call
-     (list :id interaction-id :approved (eq decision 'approve) :decision decision
-           :allow-outside (and allow-outside t) :allow-folder folder))
-    (if (eq decision 'cancel)
-        (gptel-runner-abort-call call 'tool-rejected)
-      (with-current-buffer (or (plist-get pending :buffer)
-                               (gptel-runner-call-buffer call))
-        (gptel-runner-gptel--observe
-         call 'waiting-tool
-         (mapcar (lambda (tool) (plist-get tool :name))
-                 (plist-get description :tools)))
-        (unwind-protect
-            (cond
-             ((eq decision 'deny)
-              ;; Give each tool its result in the requesting conversation.
-              (dolist (tool (plist-get pending :tools))
-                (funcall (nth 2 tool) "Tool call rejected by user.")))
-             ((or allow-outside folder)
-              ;; Retain owners for revocation, never for persistence or
-              ;; inheritance by another call or child conversation.
-              (setf (gptel-runner-call-driver-data call)
-                    (plist-put
-                     (gptel-runner-call-driver-data call) :outside-access-buffers
-                     (cl-adjoin (current-buffer)
-                               (plist-get (gptel-runner-call-driver-data call)
-                                          :outside-access-buffers))))
-              (if folder
-                  (gptel-agent-allow-outside-folder folder (plist-get pending :tools))
-                (gptel-agent-allow-outside-access (plist-get pending :tools))))
-             (t (gptel--accept-tool-calls (plist-get pending :tools))))
-          (gptel-runner-gptel--sync-interactions call))))
+    (let ((root (gptel-runner-call-fsm call))
+          (generation (plist-get description :generation)))
+      (condition-case err
+          (unwind-protect
+              (progn
+                (gptel-runner-gptel--dismiss-preview pending)
+                (gptel-runner--emit
+                 (gptel-runner-call-run call) 'interaction-answered
+                 (gptel-runner-call-node call) call
+                 (list :id interaction-id :approved (eq decision 'approve) :decision decision
+                       :allow-outside (and allow-outside t) :allow-folder folder))
+                (unless (eq decision 'cancel)
+                  (gptel-runner-gptel--dispatch-interaction
+                   call pending decision allow-outside folder)))
+            (when (= generation (gptel-runner-call-generation call))
+              (if (eq decision 'cancel)
+                  (gptel-runner-abort-call call 'tool-rejected)
+                (gptel-runner-gptel--sync-interactions call))))
+        ((error quit)
+         ;; A consumed approval must never leave the owner waiting for it.
+         (when root (gptel-runner-gptel--fail-request root err))
+         (signal (car err) (cdr err)))))
     call))
 
 (defun gptel-runner-gptel-answer-interaction (call interaction-id approve
@@ -572,7 +721,8 @@ created by these tools are never included.  Every execution rechecks liveness."
                              :outside-access-buffers))
     (when (and (buffer-live-p buffer)
                (fboundp 'gptel-agent-revoke-outside-access))
-      (with-current-buffer buffer (gptel-agent-revoke-outside-access))))
+      (gptel-runner-gptel--cleanup
+        (with-current-buffer buffer (gptel-agent-revoke-outside-access)))))
   (setf (gptel-runner-call-driver-data call)
         (plist-put (gptel-runner-call-driver-data call) :outside-access-buffers nil)))
 
@@ -667,15 +817,17 @@ Accept a live gptel tool, a (CATEGORY NAME) reference or a legacy NAME."
 
 (defun gptel-runner-gptel--stop-supervision (call)
   "Release CALL's optional agent supervisor and pending approvals."
-  (dolist (entry (gptel-runner-gptel--interactions call))
-    (gptel-runner-gptel--dismiss-preview entry))
-  (gptel-runner-gptel-revoke-outside-access call)
-  (when-let* ((scope (plist-get (gptel-runner-call-driver-data call)
-                                :agent-supervision)))
+  (let ((pending (gptel-runner-gptel--interactions call))
+        (scope (plist-get (gptel-runner-call-driver-data call) :agent-supervision)))
+    ;; Revoke every approval before a teardown callback can reenter Emacs.
+    (gptel-runner-gptel--set-interactions call nil)
     (setf (gptel-runner-call-driver-data call)
           (plist-put (gptel-runner-call-driver-data call) :agent-supervision nil))
-    (gptel-agent-supervision-stop scope))
-  (gptel-runner-gptel--set-interactions call nil))
+    (dolist (entry pending)
+      (gptel-runner-gptel--cleanup (gptel-runner-gptel--dismiss-preview entry)))
+    (gptel-runner-gptel--cleanup (gptel-runner-gptel-revoke-outside-access call))
+    (when scope
+      (gptel-runner-gptel--cleanup (gptel-agent-supervision-stop scope)))))
 
 (defun gptel-runner-gptel--check-api ()
   "Load gptel and validate the supported request API shape."
@@ -690,6 +842,9 @@ Accept a live gptel tool, a (CATEGORY NAME) reference or a legacy NAME."
                       gptel--update-tool-ask gptel--update-tool-call
                       gptel--update-status gptel--update-wait
                       gptel--accept-tool-calls gptel--display-tool-calls
+                      gptel--reject-tool-calls gptel--steer-tool-calls
+                      gptel--inspect-accept-tool-calls gptel--process-tool-call
+                      gptel--copy-tool gptel--make-tool gptel--handle-tool-use
                       gptel--handle-pre-tool
                       gptel--handle-post-tool gptel--handle-tool-steer
                       gptel--tool-steer-p))
@@ -1661,7 +1816,7 @@ to the restored input on the next WAIT."
       (plist-put info :transformer (gptel--stream-convert-markdown->org position)))
     (dolist (key '(:runner-curl-exit-code :runner-provider-error :runner-stream-stalled
                    :runner-incomplete-response :runner-output-start :runner-output-chunks
-                   :runner-sent-history :partial_json))
+                   :runner-sent-history :runner-result-calls :partial_json))
       (when (plist-get info key) (plist-put info key nil)))
     (when (or (not (gptel-runner-call-p call))
               (condition-case err
@@ -1700,13 +1855,9 @@ to the restored input on the next WAIT."
      :function
      (lambda (text)
        (cond
-        ((not (and (= generation (gptel-runner-call-generation call))
-                   (eq fsm (gptel-runner-call-fsm call))
-                   (eq (gptel-fsm-state fsm) 'TOOL)
+        ((not (and (gptel-runner-gptel--tool-live-p call fsm generation nil)
                    (eq (current-buffer) (gptel-runner-call-buffer call))
-                   (eq gptel-runner--call call)
-                   (memq (gptel-runner-call-state call)
-                         '(running waiting-tool waiting-confirmation))))
+                   (eq gptel-runner--call call)))
          "This tool belongs to a different workflow turn.")
         ((not (and (length= (plist-get info :tool-use) 1)
                    (equal name (plist-get (car (plist-get info :tool-use)) :name))))
@@ -1937,6 +2088,44 @@ Use the rendered text because a mode can transform the incoming chunks."
                        (cons (buffer-substring-no-properties start end)
                              (plist-get info :runner-output-chunks)))))))))
 
+(defun gptel-runner-gptel--process-tool-result (original fsm tool item result)
+  "Record the identity of FSM's ITEM when ORIGINAL accepts its TOOL RESULT.
+The native display callback omits IDs.  Save calls in the same order as
+the results, even for identical arguments and out-of-order completions."
+  (let* ((info (gptel-fsm-info fsm))
+         (call (plist-get info :context)))
+    (if (not (gptel-runner-call-p call))
+        (funcall original fsm tool item result)
+      ;; A retained callback must not count towards a later batch.
+      (when (and (gptel-runner-gptel--request-live-p call fsm)
+                 (memq (gptel-fsm-state fsm) '(TPRE TOOL))
+                 (memq item (plist-get info :tool-use))
+                 (not (plist-get item :result)))
+        (plist-put info :runner-result-calls (cons item (plist-get info :runner-result-calls)))
+        ;; gptel's unknown-tool error already lists the available tools.
+        ;; Give hooks and rendering a descriptor without registering a tool.
+        (funcall original fsm
+                 (or tool (gptel--make-tool :name (or (plist-get item :name) "Unknown tool")
+                                            :include t))
+                 item result)))))
+
+(defun gptel-runner-gptel--render-tool-results (response info)
+  "Render RESPONSE with the individual tool call IDs saved in INFO."
+  (let ((calls (plist-get info :runner-result-calls)))
+    (if (not calls)
+        (gptel-runner-gptel--insert-response response info)
+      (plist-put info :runner-result-calls nil)
+      (dolist (entry (cdr response))
+        ;; Native lookup uses only the name, including for automatic
+        ;; display.  Limit its view to this result, sharing output markers
+        ;; and passing the original request back to the insertion callback.
+        (let ((display-info
+               (cl-list* :tool-use (list (pop calls)) :tools (list (car entry))
+                         :callback (lambda (text _info &optional raw)
+                                     (funcall (plist-get info :callback) text info raw))
+                         info)))
+          (gptel-runner-gptel--insert-response (list 'tool-result entry) display-info))))))
+
 (defun gptel-runner-gptel--callback (call observe response info &optional raw)
   "Use OBSERVE to record gptel RESPONSE and INFO for CALL.
 RAW is gptel's internal flag for already formatted transcript content."
@@ -1945,7 +2134,8 @@ RAW is gptel's internal flag for already formatted transcript content."
     (unless raw
       (push response (gptel-runner-call-response-parts call))
       (funcall observe 'response response))
-    (gptel-runner-gptel--render-part response info raw))
+    (unless (plist-get info :runner-retired)
+      (gptel-runner-gptel--render-part response info raw)))
    ;; Streaming completion ends one HTTP response, not the agent's tool loop.
    ((memq response '(nil abort t)) nil)
    ((consp response)
@@ -1953,7 +2143,8 @@ RAW is gptel's internal flag for already formatted transcript content."
       ('reasoning
        (when (stringp (cdr response))
          (funcall observe 'reasoning (cdr response)))
-       (gptel-runner-gptel--render-part response info))
+       (unless (plist-get info :runner-retired)
+         (gptel-runner-gptel--render-part response info)))
       ('tool-call
        ;; Native tool entries contain callbacks closing over the live FSM
        ;; and sometimes the entire run.  Only the renderer needs them.
@@ -1961,25 +2152,38 @@ RAW is gptel's internal flag for already formatted transcript content."
          (funcall observe 'tool-calls data)
          (unless (gptel-runner-auto-approve-tools-p (gptel-runner-call-run call))
            (funcall observe 'waiting-confirmation data)))
-       (if (gptel-runner-gptel--skip-tool-display-p call info)
-           (gptel-runner-gptel--pending-interaction
-            call (cdr response) (gptel-runner-call-fsm call))
-         ;; The normal renderer adds its confirmation UI and callbacks.
-         (gptel-runner-gptel--insert-response response info)))
+       ;; An observer may have cancelled the request or started a new turn.
+       (unless (plist-get info :runner-retired)
+         (if (gptel-runner-gptel--skip-tool-display-p call info)
+             (gptel-runner-gptel--pending-interaction
+              call (cdr response) (gptel-runner-call-fsm call))
+           ;; The normal renderer adds its confirmation UI and callbacks.
+           (gptel-runner-gptel--insert-response response info))))
       ('tool-result
        (funcall observe 'tool-results
                 (gptel-runner-gptel--tool-data (cdr response) t))
-       (gptel-runner-gptel--insert-response response info))
+       (unless (plist-get info :runner-retired)
+         (gptel-runner-gptel--render-tool-results response info)))
       (_ (funcall observe 'response-part response))))
    (t (funcall observe 'response-part response)))
-  (gptel-runner-gptel--sync-interactions call))
+  (unless (plist-get info :runner-retired)
+    (gptel-runner-gptel--sync-interactions call)))
 
-(defun gptel-runner-gptel--post-once (call fsm)
-  "Run gptel post-processing for a failed or cancelled CALL and FSM once."
-  (unless (plist-get (gptel-runner-call-driver-data call) :posted)
-    (setf (gptel-runner-call-driver-data call)
-          (plist-put (gptel-runner-call-driver-data call) :posted t))
-    (gptel--handle-post fsm)))
+(defun gptel-runner-gptel--prepare-cleanups (info key)
+  "Make INFO's cleanup list at KEY single-use and drain it on errors.
+Both native post-insert and error cleanup stop at the first signal.  Keep
+their normal execution context and re-signal only after all callbacks ran."
+  (when-let* ((posts (plist-get info key)))
+    (plist-put info key
+               (list (lambda (request)
+                       (let ((remaining posts) failure)
+                         (setq posts nil)
+                         (plist-put request key nil)
+                         (dolist (post remaining)
+                           (condition-case err
+                               (funcall post request)
+                             ((error quit) (unless failure (setq failure err)))))
+                         (when failure (signal (car failure) (cdr failure)))))))))
 
 (defun gptel-runner-gptel--complete-function (call)
   "Return the current scheduler completion closure for CALL."
@@ -2024,6 +2228,7 @@ RAW is gptel's internal flag for already formatted transcript content."
   "Handle successful terminal state for runner FSM."
   (let* ((info (gptel-fsm-info fsm))
          (call (plist-get info :context))
+         (complete (gptel-runner-gptel--complete-function call))
          (transfer (and (gptel-runner-gptel--transferred-p info)
                         (plist-get info :runner-transfer)))
          (value (or (cdr transfer)
@@ -2036,7 +2241,7 @@ RAW is gptel's internal flag for already formatted transcript content."
                 (marker (or (plist-get info :tracking-marker) (plist-get info :position))))
       (gptel-runner-gptel-restore-submitted-end
        (plist-get info :buffer) (marker-position marker)))
-    (funcall (gptel-runner-gptel--complete-function call)
+    (funcall complete
              (or (car transfer)
                  (if (eq fsm (plist-get (gptel-runner-call-driver-data call) :discussion-fsm))
                      'discussion 'success))
@@ -2062,13 +2267,16 @@ RAW is gptel's internal flag for already formatted transcript content."
 (defun gptel-runner-gptel--error (fsm)
   "Handle error state for runner FSM, preserving it for transient retries."
   ;; A second cleanup transition must not complete the same attempt twice.
-  (unless (eq (car (plist-get (gptel-fsm-info fsm) :history)) 'ERRS)
-    (gptel-runner-gptel--request-error fsm)))
+  (let ((info (gptel-fsm-info fsm)))
+    (unless (or (plist-get info :runner-retired)
+                (eq (car (plist-get info :history)) 'ERRS))
+      (gptel-runner-gptel--request-error fsm))))
 
 (defun gptel-runner-gptel--request-error (fsm)
   "Report FSM's failed request and retain its context for a possible retry."
   (let* ((info (gptel-fsm-info fsm))
          (call (plist-get info :context))
+         (complete (gptel-runner-gptel--complete-function call))
          (metadata (gptel-runner-gptel--status-metadata info))
          (status (plist-get metadata :http-status))
          (retryable (gptel-runner--retryable-p call status metadata))
@@ -2089,8 +2297,7 @@ RAW is gptel's internal flag for already formatted transcript content."
                  summary)
        (concat " Error: " summary))
      (if retryable 'warning 'error))
-    (unless retryable (gptel-runner-gptel--post-once call fsm))
-    (funcall (gptel-runner-gptel--complete-function call)
+    (funcall complete
              (if (and (not (plist-get metadata :permanent))
                       (or retryable (plist-get metadata :retryable) (null status)
                           (memq status gptel-runner--retryable-statuses)))
@@ -2102,13 +2309,66 @@ RAW is gptel's internal flag for already formatted transcript content."
   "Handle aborted terminal state for runner FSM."
   (let* ((info (gptel-fsm-info fsm))
          (call (plist-get info :context)))
-    (gptel-runner-gptel--update-status info " Abort" 'error)
-    (gptel-runner-gptel--post-once call fsm)
-    (if (plist-get (gptel-runner-call-driver-data call) :pausing)
-        (setf (gptel-runner-call-driver-data call)
-              (plist-put (gptel-runner-call-driver-data call) :pausing nil))
-      (funcall (gptel-runner-gptel--complete-function call)
-               'cancelled nil nil))))
+    ;; Scheduler cancellation and pause already own the terminal decision.
+    (unless (plist-get info :runner-retired)
+      (funcall (gptel-runner-gptel--complete-function call) 'cancelled nil nil))))
+
+(defun gptel-runner-gptel--fail-request (fsm err)
+  "Fail the current runner FSM permanently after a local error ERR.
+Hooks and dispatch can fail outside driver startup, even after a tool has
+already run.  Never replay such a turn as a transient provider failure."
+  (when-let* ((fsm)
+              (info (gptel-fsm-info fsm))
+              (call (plist-get info :context))
+              ((gptel-runner-call-p call))
+              ((eq fsm (gptel-runner-call-fsm call)))
+              ((memq (gptel-runner-call-state call)
+                     '(running waiting-tool waiting-confirmation)))
+              ((not (or (plist-get info :runner-retired)
+                        (plist-get info :runner-failing)))))
+    (plist-put info :runner-failing t)
+    (plist-put info :runner-setup-error t)
+    (plist-put info :error (error-message-string err))
+    ;; Prefer the normal terminal chain, including delegated worker cleanup.
+    ;; Fall back to the owner if a handler itself failed or was replaced.
+    (unless (eq (gptel-fsm-state fsm) 'ERRS)
+      (gptel-runner-gptel--cleanup (gptel--fsm-transition fsm 'ERRS)))
+    (when (and (eq fsm (gptel-runner-call-fsm call))
+               (not (plist-get info :runner-retired)))
+      (if (plist-get (gptel-runner-call-driver-data call) :feedback-active)
+          (gptel-runner-gptel--feedback-finished
+           call (gptel-runner-call-generation call) 'failed fsm)
+        (funcall (gptel-runner-gptel--complete-function call)
+                 'permanent err '(:permanent t))))))
+
+(defun gptel-runner-gptel--request-live-p (call fsm)
+  "Whether CALL can still process responses or transitions from FSM."
+  (let ((info (gptel-fsm-info fsm)))
+    (and (eq fsm (gptel-runner-call-fsm call))
+         (not (or (plist-get info :runner-retired)
+                  (plist-get info :runner-finishing)))
+         (memq (gptel-runner-call-state call) '(running waiting-tool waiting-confirmation)))))
+
+(defun gptel-runner-gptel--guard-request-step (original fsm &rest args)
+  "Protect asynchronous runner setup and transitions through ORIGINAL.
+Pass FSM and ARGS through untouched for ordinary gptel requests."
+  (let* ((info (gptel-fsm-info fsm))
+         (call (plist-get info :context)))
+    (cond
+     ((not (gptel-runner-call-p call)) (apply original fsm args))
+     ((plist-get info :runner-retired)
+      ;; Only explicit terminal teardown can advance a disarmed machine.
+      (when (memq (car args) '(ABRT ERRS)) (apply original fsm args)))
+     ((not (gptel-runner-gptel--request-live-p call fsm)) nil)
+     ((eq fsm gptel-runner-gptel--starting)
+      ;; The scheduler or transactional feedback setup owns rollback.
+      (apply original fsm args))
+     (t
+      (condition-case err
+          (apply original fsm args)
+        ((error quit)
+         (gptel-runner-gptel--fail-request fsm err)
+         (signal (car err) (cdr err))))))))
 
 (defun gptel-runner-gptel--request-budget-exhausted (call fsm)
   "Stop CALL and FSM with a request budget failure before another send."
@@ -2124,14 +2384,11 @@ RAW is gptel's internal flag for already formatted transcript content."
     (setf (gptel-runner-call-driver-data call)
           (plist-put (gptel-runner-call-driver-data call) :feedback-active nil))
     (plist-put (gptel-fsm-info fsm) :error failure)
-    (gptel-runner-gptel--retire-request call)
-    (gptel--fsm-transition fsm 'ERRS)
     (unwind-protect
         (progn
-          (gptel-runner-gptel--stop-supervision call)
+          (gptel-runner-gptel--retire-request call 'ERRS)
           (gptel-runner-gptel--update-status
-           (gptel-fsm-info fsm) " Error: request budget exhausted" 'error)
-          (gptel--handle-post fsm))
+           (gptel-fsm-info fsm) " Error: request budget exhausted" 'error))
       (gptel-runner--finish-call call 'failed failure))))
 
 (defun gptel-runner-gptel--send-request (fsm handlers)
@@ -2160,10 +2417,23 @@ RAW is gptel's internal flag for already formatted transcript content."
                        (not (gptel-runner--call-terminal-p call))
                        (eq fsm (gptel-runner-call-fsm call))
                        (gptel-runner--check-duration run t)))
-          (mapc (lambda (handler) (funcall handler fsm)) handlers)
-          (when run (gptel-runner-gptel--watch-stream fsm))
-          (when (eq (gptel-fsm-state fsm) 'WAIT)
-            (gptel--update-wait fsm))))))))
+          (unwind-protect
+              (condition-case err
+                  (dolist (handler handlers)
+                    (unless (plist-get (gptel-fsm-info fsm) :runner-retired)
+                      (funcall handler fsm)))
+                ((error quit)
+                 ;; An outer supervisor may catch this signal and enter ERRS.
+                 ;; A setup hook is not a transient provider failure.
+                 (plist-put (gptel-fsm-info fsm) :runner-setup-error t)
+                 (signal (car err) (cdr err))))
+            ;; Transport creation can yield before its handle is registered.
+            (when (plist-get (gptel-fsm-info fsm) :runner-retired)
+              (gptel-runner-gptel--cleanup (gptel-runner-gptel--detach-transport fsm))))
+          (unless (plist-get (gptel-fsm-info fsm) :runner-retired)
+            (when run (gptel-runner-gptel--watch-stream fsm))
+            (when (eq (gptel-fsm-state fsm) 'WAIT)
+              (gptel--update-wait fsm)))))))))
 
 (defun gptel-runner-gptel--post-insert (fsm terminal-handler)
   "Run native post-insert for FSM, then its current TERMINAL-HANDLER.
@@ -2172,6 +2442,9 @@ Skip completion when a hook has cancelled, paused or replaced the request."
   (let* ((call (plist-get (gptel-fsm-info fsm) :context))
          (generation (and (gptel-runner-call-p call)
                           (gptel-runner-call-generation call))))
+    ;; User hooks can yield to a stale filter or an old tool callback.
+    (plist-put (gptel-fsm-info fsm) :runner-finishing t)
+    (gptel-runner-gptel--prepare-cleanups (gptel-fsm-info fsm) :post)
     (unwind-protect
         (gptel--handle-post-insert fsm)
       ;; Hooks run before completion and can synchronously start another turn.
@@ -2217,6 +2490,9 @@ When supplied, TERMINAL-HANDLER handles all three terminal states."
     (dolist (state '(TYPE TPRE TRET TSTR))
       (setf (alist-get state handlers)
             (copy-sequence (alist-get state gptel-send--handlers))))
+    (push (lambda (fsm)
+            (gptel-runner-gptel--prepare-cleanups (gptel-fsm-info fsm) :post-tool))
+          (alist-get 'TRET handlers))
     (setf (alist-get 'WAIT handlers)
           ;; A separate guard cannot short-circuit gptel's handler list.
           ;; Enclose the entire native send chain in the budget gate.
@@ -2239,24 +2515,77 @@ When supplied, TERMINAL-HANDLER handles all three terminal states."
     (gptel-make-fsm :table table
                     :handlers handlers)))
 
-(defun gptel-runner-gptel--retire-request (call)
-  "Disarm CALL's finished request before another turn can reuse this chat."
-  (when-let* ((fsm (gptel-runner-call-fsm call)))
-    (let ((info (gptel-fsm-info fsm)))
-      ;; A paused stream may never deliver the native end-of-reasoning
-      ;; callback.  Close its display block before inserting a user prompt.
-      (when (and (plist-get info :runner-open-reasoning)
-                 (buffer-live-p (plist-get info :buffer)))
-        (gptel-runner-gptel--insert-response '(reasoning . t) info))
-      ;; A delegated tool-only turn may advance the parent's request
-      ;; position to reserve its child display before any response arrives.
-      (gptel-runner-gptel--note-rendered-end info))
-    (dolist (key '(:runner-output-start :runner-output-chunks :runner-sent-history))
-      (plist-put (gptel-fsm-info fsm) key nil))
-    ;; A late async tool result can advance its old FSM even after abort.
-    ;; Each runner FSM owns its handler table.  Keep its request data for
-    ;; inspection while preventing another send or insertion into the chat.
-    (dolist (entry (gptel-fsm-handlers fsm)) (setcdr entry nil))))
+(defun gptel-runner-gptel--detach-transport (fsm)
+  "Remove and stop only the registered transports owned by FSM.
+A tool round can start another send before the previous sentinel unwinds."
+  (let ((entries (cl-loop for entry in gptel--request-alist
+                          when (and (eq (cadr entry) fsm) (functionp (cddr entry)))
+                          collect entry)))
+    (dolist (entry entries)
+      (setq gptel--request-alist (delq entry gptel--request-alist)))
+    (dolist (entry entries)
+      (let* ((handle (car entry))
+             (process (and (processp handle) handle))
+             (buffer (if process (process-buffer process) handle)))
+        ;; An abort function can signal or run arbitrary buffer hooks.
+        (when process
+          (gptel-runner-gptel--cleanup (set-process-sentinel process #'ignore))
+          (gptel-runner-gptel--cleanup (set-process-filter process #'ignore)))
+        (gptel-runner-gptel--cleanup (funcall (cddr entry)))
+        (when (and process (process-live-p process))
+          (gptel-runner-gptel--cleanup (delete-process process)))
+        (when (and (buffer-live-p buffer)
+                   (not (eq buffer (plist-get (gptel-fsm-info fsm) :buffer))))
+          (gptel-runner-gptel--cleanup
+            (let (kill-buffer-query-functions) (kill-buffer buffer))))))))
+
+(defun gptel-runner-gptel--retire-request (call &optional state)
+  "Disarm CALL before cleanup and optionally force terminal STATE.
+Leave the request data available for inspection.  A failed startup can
+have an uninitialized FSM, a temporary prompt, or an active transport."
+  (let* ((fsm (gptel-runner-call-fsm call))
+         (info (and fsm (gptel-fsm-info fsm)))
+         (prompt (plist-get info :data)))
+    (unless (plist-get info :runner-retired)
+      (when info
+        (plist-put info :runner-retired t)
+        (plist-put info :callback #'ignore))
+      (when fsm
+        ;; Keep only the abort path long enough for an optional supervisor
+        ;; to close its request-local gate.  No tool or send may reenter.
+        (dolist (entry (gptel-fsm-handlers fsm))
+          (unless (and (eq state 'ABRT) (eq (car entry) 'ABRT))
+            (setcdr entry nil)))
+        (when (and info state (not (eq state (gptel-fsm-state fsm))))
+          (gptel-runner-gptel--cleanup (gptel--fsm-transition fsm state)))
+        (dolist (entry (gptel-fsm-handlers fsm)) (setcdr entry nil))
+        (gptel-runner-gptel--cleanup (gptel-runner-gptel--detach-transport fsm)))
+      (gptel-runner-gptel--cleanup (gptel-runner-gptel--stop-supervision call))
+      (when info
+        (when (eq (gptel-fsm-state fsm) 'ABRT)
+          (gptel-runner-gptel--cleanup
+            (gptel-runner-gptel--update-status info " Abort" 'error)))
+        ;; A paused stream can lose the end-of-reasoning callback.
+        (when (and (plist-get info :runner-open-reasoning)
+                   (buffer-live-p (plist-get info :buffer)))
+          (gptel-runner-gptel--cleanup
+            (gptel-runner-gptel--insert-response '(reasoning . t) info)))
+        (gptel-runner-gptel--cleanup (gptel-runner-gptel--note-rendered-end info))
+        (dolist (key '(:runner-output-start :runner-output-chunks :runner-sent-history
+                       :runner-result-calls))
+          (plist-put info key nil))
+        ;; Cancellation or a failed tool hook can bypass the TRET cleanup.
+        (gptel-runner-gptel--prepare-cleanups info :post-tool)
+        (dolist (post (plist-get info :post-tool))
+          (gptel-runner-gptel--cleanup (funcall post info)))
+        (unwind-protect
+            (unless (and (eq (gptel-fsm-state fsm) 'DONE) (not (plist-get info :post)))
+              (setf (gptel-runner-call-driver-data call)
+                    (plist-put (gptel-runner-call-driver-data call) :posted t))
+              (gptel-runner-gptel--prepare-cleanups info :post)
+              (gptel--handle-post fsm))
+          (when (and (buffer-live-p prompt) (not (eq prompt (plist-get info :buffer))))
+            (gptel-runner-gptel--cleanup (kill-buffer prompt))))))))
 
 (defun gptel-runner-gptel--release-chats (event)
   "Release node chats after the run's terminal EVENT when retention is disabled."
@@ -2296,40 +2625,54 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
     (copy-tree (or (gptel-runner-agent-schema (gptel-runner-call-agent call))
                    gptel--schema) t)))
 
-(defun gptel-runner-gptel--request-turn (call fsm schema callback)
-  "Submit CALL's chat up to its prompt marker using FSM, SCHEMA and CALLBACK."
+(defun gptel-runner-gptel--request-turn (call fsm schema observe)
+  "Submit CALL's chat up to its prompt marker using FSM, SCHEMA and OBSERVE."
   ;; A restored chat has no process-local delegation settings.
   (gptel-runner-gptel--inherit-subagent-preset call)
   (save-restriction
     (widen)
     (goto-char gptel-runner-gptel--submitted-end)
-    (let ((mark-active nil))
+    (let ((generation (gptel-runner-call-generation call))
+          (mark-active nil)
+          (gptel-runner-gptel--starting fsm))
       (gptel-request nil
         :buffer (current-buffer) :stream gptel-stream :context call :fsm fsm
         :schema schema :transforms gptel-prompt-transform-functions
-        :callback callback))))
+        :callback
+        (lambda (response info &optional raw)
+          (when (and (= generation (gptel-runner-call-generation call))
+                     (gptel-runner-gptel--request-live-p call fsm))
+            (condition-case err
+                (gptel-runner-gptel--callback call observe response info raw)
+              ((error quit)
+               (gptel-runner-gptel--fail-request fsm err)
+               (signal (car err) (cdr err))))))))))
 
 (cl-defmethod gptel-runner-driver-start
   ((_driver gptel-runner-gptel-driver) call complete observe)
   "Start CALL through gptel and report with COMPLETE and OBSERVE."
   (gptel-runner-gptel--check-api)
-  (let* ((buffer (gptel-runner-gptel--worker-buffer call))
+  (let* ((generation (gptel-runner-call-generation call))
+         (buffer (gptel-runner-gptel--worker-buffer call))
          (discussion (gptel-runner-handoff-p (gptel-runner-call-run call)
                                              (gptel-runner-call-node call)))
-         (generation (gptel-runner-call-generation call))
          (completed nil)
          (wrapped
           (lambda (status &optional value metadata)
-            (unless completed
+            (when (and (not completed) (= generation (gptel-runner-call-generation call)))
               (setq completed t)
               ;; Completing can synchronously dispatch the same node again.
               ;; Its new turn must be able to claim this conversation.
-              (unless (and (eq status 'transient)
-                           (gptel-runner--retryable-p
-                            call (plist-get metadata :http-status) metadata))
-                (gptel-runner-gptel--stop-supervision call)
-                (gptel-runner-gptel--retire-request call))
-              (funcall complete status value metadata)))))
+              (unwind-protect
+                  (unless (and (eq status 'transient)
+                               (gptel-runner--retryable-p
+                                call (plist-get metadata :http-status) metadata))
+                    (gptel-runner-gptel--retire-request call))
+                (funcall complete status value metadata))))))
+    ;; Chat creation can yield to hooks before a request even exists.
+    (unless (and (= generation (gptel-runner-call-generation call))
+                 (eq (gptel-runner-call-state call) 'running))
+      (user-error "The call ended while preparing its chat"))
     (setf (gptel-runner-call-driver-data call)
           (plist-put (gptel-runner-call-driver-data call)
                      :complete wrapped))
@@ -2359,42 +2702,21 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
             (setf (gptel-runner-call-driver-data call)
                   (plist-put (gptel-runner-call-driver-data call) :discussion-fsm fsm)))
           (gptel-runner-gptel--request-turn
-           call fsm (gptel-runner-gptel--request-schema call)
-           (lambda (response info &optional raw)
-             (when (and (= generation (gptel-runner-call-generation call))
-                        (not (gptel-runner--call-terminal-p call)))
-               (gptel-runner-gptel--callback call observe response info raw)))))))))
+           call fsm (gptel-runner-gptel--request-schema call) observe))))))
 
 (cl-defmethod gptel-runner-driver-cancel
   ((_driver gptel-runner-gptel-driver) call)
-  "Cancel CALL using its unique worker buffer."
-  (gptel-runner-gptel--stop-supervision call)
-  (when (buffer-live-p (gptel-runner-call-buffer call))
-    (let ((gptel-runner-gptel--cancelling t))
-      (gptel-abort (gptel-runner-call-buffer call)))
-    (when (and (not (gptel-runner--call-terminal-p call))
-               (gptel-runner-call-fsm call)
-               (not (eq (gptel-fsm-state (gptel-runner-call-fsm call))
-                        'ABRT)))
-      ;; During retry backoff or confirmation there may be no process for
-      ;; `gptel-abort' to find, so explicitly enter the same ABRT handler.
-      (gptel--fsm-transition (gptel-runner-call-fsm call) 'ABRT))
-    (gptel-runner-gptel--retire-request call)))
+  "Cancel CALL even if its buffer is gone or its setup was interrupted."
+  (when (plist-get (gptel-runner-call-driver-data call) :feedback-active)
+    (gptel-runner-gptel--cleanup
+      (gptel-runner-gptel--end-feedback call (gptel-runner-call-fsm call) 'cancelled)))
+  (gptel-runner-gptel--retire-request call 'ABRT))
 
 (cl-defmethod gptel-runner-driver-pause
-  ((_driver gptel-runner-gptel-driver) call)
-  "Stop CALL's provider work while retaining its transcript for feedback."
-  (gptel-runner-gptel--stop-supervision call)
-  (setf (gptel-runner-call-driver-data call)
-        (plist-put (gptel-runner-call-driver-data call) :pausing t))
-  (when (buffer-live-p (gptel-runner-call-buffer call))
-    (let ((gptel-runner-gptel--cancelling t))
-      (gptel-abort (gptel-runner-call-buffer call)))
-    (when (and (gptel-runner-call-fsm call)
-               (not (eq (gptel-fsm-state (gptel-runner-call-fsm call))
-                        'ABRT)))
-      (gptel--fsm-transition (gptel-runner-call-fsm call) 'ABRT))
-    (gptel-runner-gptel--retire-request call)
+  ((driver gptel-runner-gptel-driver) call)
+  "Use DRIVER to stop CALL while retaining its transcript for feedback."
+  (unwind-protect
+      (gptel-runner-driver-cancel driver call)
     (gptel-runner-gptel--show-feedback-status call)))
 
 (defun gptel-runner-gptel--show-feedback-status (call)
@@ -2422,46 +2744,48 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
             (buffer-substring-no-properties
              (prop-match-beginning match) (prop-match-end match))))))))
 
+(defun gptel-runner-gptel--end-feedback (call fsm state)
+  "Close the feedback turn for CALL and FSM in STATE."
+  (setf (gptel-runner-call-driver-data call)
+        (plist-put (gptel-runner-call-driver-data call) :feedback-active nil))
+  ;; Keep partial output visible, but exclude it from default Accept.
+  (when-let* (((not (eq state 'succeeded)))
+              (marker (plist-get (gptel-fsm-info fsm) :tracking-marker))
+              (buffer (gptel-runner-call-buffer call))
+              ((eq (marker-buffer marker) buffer)))
+    (gptel-runner-gptel-restore-submitted-end buffer (marker-position marker))))
+
 (defun gptel-runner-gptel--feedback-finished (call generation state fsm)
   "Finish CALL's feedback request at GENERATION in STATE using FSM."
-  (unless (plist-get (gptel-fsm-info fsm) :runner-feedback-posted)
-    (plist-put (gptel-fsm-info fsm) :runner-feedback-posted t)
-    (unless (eq state 'succeeded) (gptel--handle-post fsm)))
-  (when (eq fsm (gptel-runner-call-fsm call))
-    ;; A pause invalidates GENERATION before aborting the current FSM.
-    ;; Keep its partial output visible, but exclude it from default Accept.
-    (when-let* (((not (eq state 'succeeded)))
-                (marker (plist-get (gptel-fsm-info fsm) :tracking-marker))
-                (buffer (gptel-runner-call-buffer call))
-                ((eq (marker-buffer marker) buffer)))
-      (gptel-runner-gptel-restore-submitted-end buffer (marker-position marker)))
-    (setf (gptel-runner-call-driver-data call)
-          (plist-put (gptel-runner-call-driver-data call) :feedback-active nil)))
   (when (and (= generation (gptel-runner-call-generation call))
-             (not (gptel-runner--call-terminal-p call)))
-    (setf (gptel-runner-call-driver-data call)
-          (plist-put (gptel-runner-call-driver-data call) :feedback-active nil))
-    (gptel-runner-gptel--stop-supervision call)
-    (gptel-runner-gptel--retire-request call)
-    ;; The worker panel and checkpoints read the proposed result from CALL.
-    ;; Use the same response span as Accept, excluding the unsent draft.
-    (when-let* (((eq state 'succeeded))
-                (buffer (gptel-runner-call-buffer call))
-                ((buffer-live-p buffer))
-                (response (gptel-runner-gptel--last-response buffer)))
-      (setf (gptel-runner-call-result call) response))
-    (setf (gptel-runner-call-state call) 'waiting-feedback
-          (gptel-runner-call-tool-names call) nil)
-    (gptel-runner-gptel--show-feedback-status call)
-    (gptel-runner--deactivate-call call)
-    (gptel-runner--emit
-     (gptel-runner-call-run call)
-     (if (eq state 'succeeded) 'feedback-completed 'feedback-failed)
-     (gptel-runner-call-node call) call
-     (list :state state
-           :error (plist-get (gptel-fsm-info fsm) :error)))
-    (gptel-runner--checkpoint (gptel-runner-call-run call) t)
-    (gptel-runner--drain-queue (gptel-runner-call-run call))))
+             (eq fsm (gptel-runner-call-fsm call))
+             (not (gptel-runner--call-terminal-p call))
+             (not (plist-get (gptel-fsm-info fsm) :runner-retired)))
+    (gptel-runner-gptel--cleanup (gptel-runner-gptel--end-feedback call fsm state))
+    (unwind-protect
+        (gptel-runner-gptel--retire-request call)
+      ;; A cleanup hook can cancel the call or start another feedback turn.
+      (when (and (= generation (gptel-runner-call-generation call))
+                 (eq fsm (gptel-runner-call-fsm call))
+                 (not (gptel-runner--call-terminal-p call)))
+        (setf (gptel-runner-call-state call) 'waiting-feedback
+              (gptel-runner-call-tool-names call) nil)
+        (gptel-runner-gptel--cleanup
+          (when-let* (((eq state 'succeeded))
+                      (buffer (gptel-runner-call-buffer call))
+                      ((buffer-live-p buffer))
+                      (response (gptel-runner-gptel--last-response buffer)))
+            (setf (gptel-runner-call-result call) response))
+          (gptel-runner-gptel--show-feedback-status call))
+        (gptel-runner--deactivate-call call)
+        (unwind-protect
+            (gptel-runner--emit
+             (gptel-runner-call-run call)
+             (if (eq state 'succeeded) 'feedback-completed 'feedback-failed)
+             (gptel-runner-call-node call) call
+             (list :state state :error (plist-get (gptel-fsm-info fsm) :error)))
+          (gptel-runner--checkpoint (gptel-runner-call-run call) t)
+          (gptel-runner--drain-queue (gptel-runner-call-run call)))))))
 
 (defun gptel-runner-gptel-feedback (call text)
   "Asynchronously ask paused CALL to respond to feedback TEXT.
@@ -2516,25 +2840,6 @@ At a human approval gate the new response awaits explicit acceptance using
                         (list :text text))
     (gptel-runner--drain-queue run)
     call))
-
-(defun gptel-runner-gptel--discard-feedback-request (fsm)
-  "Cancel abandoned FSM's transport and release its request resources."
-  (let* ((info (gptel-fsm-info fsm))
-         (prompt (plist-get info :data))
-         (request (cl-find fsm gptel--request-alist :key #'cadr)))
-    ;; A post-request hook may signal after transport registration.  Abort
-    ;; exactly this FSM, even if another request now uses the same buffer.
-    (when request
-      (setq gptel--request-alist (delq request gptel--request-alist))
-      (ignore-error (error quit) (funcall (cddr request))))
-    (unwind-protect
-        (when (and info (not (plist-get info :runner-feedback-posted)))
-          (plist-put info :runner-feedback-posted t)
-          (gptel--handle-post fsm))
-      ;; Before prompt transforms finish, :data is gptel's temporary buffer.
-      ;; A signalled transform bypasses its disposal in gptel--realize-query.
-      (when (and (buffer-live-p prompt) (not (eq prompt (plist-get info :buffer))))
-        (kill-buffer prompt)))))
 
 (defun gptel-runner-gptel--undo-feedback (changes original-tick)
   "Undo failed feedback CHANGES and update mode caches after ORIGINAL-TICK."
@@ -2598,6 +2903,10 @@ At a human approval gate the new response awaits explicit acceptance using
             (let ((inhibit-quit t))
               (unless (gptel-runner--can-start-p run call)
                 (user-error "Feedback cannot start while its workspace or concurrency slot is busy"))
+              (unless (and (= generation (1+ (gptel-runner-call-generation call)))
+                           (eq previous-state (gptel-runner-call-state call)))
+                (gptel-runner--release-admission call)
+                (user-error "The call changed while admitting feedback"))
               (push call (gptel-runner-run-active-calls run))
               (cl-incf (gptel-runner-run-active-count run))
               (when writer (cl-incf (gptel-runner-run-writer-active run)))
@@ -2613,10 +2922,7 @@ At a human approval gate the new response awaits explicit acceptance using
             (when (funcall current-request-p)
               (gptel-runner-gptel--start-supervision call)
               (gptel-runner-gptel--request-turn
-               call fsm (gptel-runner-gptel--request-schema call t)
-               (lambda (response info &optional raw)
-                 (when (funcall current-request-p)
-                   (gptel-runner-gptel--callback call observe response info raw)))))
+               call fsm (gptel-runner-gptel--request-schema call t) observe))
             (setq started t))
         ;; A hook may have completed, cancelled or replaced this turn.
         ;; Only the owner can roll back its prompt and release the slot.
@@ -2624,21 +2930,23 @@ At a human approval gate the new response awaits explicit acceptance using
             (when (buffer-live-p buffer) (accept-change-group changes))
           (cl-incf (gptel-runner-call-generation call))
           ;; Preserve the setup error or quit even if cleanup hooks fail.
-          (ignore-error (error quit) (gptel-runner-gptel--retire-request call))
-          (ignore-error (error quit) (gptel-runner-gptel--stop-supervision call))
-          (when (buffer-live-p buffer)
-            (ignore-error (error quit)
-              (gptel-runner-gptel--undo-feedback changes original-tick))
-            (setq gptel-runner-gptel--submitted-end submitted
-                  gptel-runner-gptel--rendered-end rendered)
-            (when (eq gptel--fsm-last fsm) (setq gptel--fsm-last previous-last)))
-          (setf (gptel-runner-call-fsm call) previous-fsm
-                (gptel-runner-call-state call) previous-state
-                (gptel-runner-call-driver-data call) previous-data)
-          (ignore-error (error quit) (gptel-runner--deactivate-call call))
-          (ignore-error (error quit) (gptel-runner-gptel--discard-feedback-request fsm))
-          (gptel-runner--checkpoint run t)
-          (gptel-runner--drain-queue run)))))
+          (ignore-error (error quit) (gptel-runner-gptel--retire-request call 'ABRT))
+          (if (or (/= (1+ generation) (gptel-runner-call-generation call))
+                  (not (eq fsm (gptel-runner-call-fsm call)))
+                  (gptel-runner--call-terminal-p call))
+              (when (buffer-live-p buffer) (accept-change-group changes))
+            (when (buffer-live-p buffer)
+              (ignore-error (error quit)
+                (gptel-runner-gptel--undo-feedback changes original-tick))
+              (setq gptel-runner-gptel--submitted-end submitted
+                    gptel-runner-gptel--rendered-end rendered)
+              (when (eq gptel--fsm-last fsm) (setq gptel--fsm-last previous-last)))
+            (setf (gptel-runner-call-fsm call) previous-fsm
+                  (gptel-runner-call-state call) previous-state
+                  (gptel-runner-call-driver-data call) previous-data)
+            (gptel-runner--deactivate-call call)
+            (gptel-runner--checkpoint run t)
+            (gptel-runner--drain-queue run))))))
   call)
 
 (defun gptel-runner-complete-call-from-buffer (&optional result call)
@@ -2802,43 +3110,163 @@ BUFFER may be a buffer or its name."
 (defun gptel-runner-gptel--around-abort (original &optional buffer)
   "Integrate ORIGINAL `gptel-abort' with runner worker BUFFER."
   (let* ((target (or buffer (current-buffer)))
-         (call (gptel-runner--buffer-call target)))
-    (when (and call (not gptel-runner-gptel--cancelling)
-               (memq (gptel-runner-call-state call)
-                     '(running retry-wait waiting-tool waiting-confirmation))
-               (not (gptel-runner--call-terminal-p call)))
-      (gptel-runner-abort-call call 'gptel-abort))
-    (funcall original target)))
+         (call (gptel-runner--buffer-call target))
+         (managed (and call (memq (gptel-runner-call-state call)
+                                  '(running retry-wait waiting-tool waiting-confirmation)))))
+    (when managed (gptel-runner-abort-call call 'gptel-abort))
+    ;; Never let the native buffer-wide abort pick up a sibling or a new
+    ;; request that was started by a synchronous completion callback.
+    (unless (and managed
+                 (cl-some (lambda (entry)
+                            (eq target (plist-get (gptel-fsm-info (cadr entry)) :buffer)))
+                          gptel--request-alist))
+      (funcall original target))))
+
+(defun gptel-runner-gptel--around-reject-tool-calls (original &optional calls overlay)
+  "Resolve a runner dismissal, or pass CALLS and OVERLAY to ORIGINAL."
+  (if-let* ((owner (gptel-runner-gptel--approval-interaction calls overlay)))
+      ;; Native dismissal only removes the UI.  Resolve the stored batch in
+      ;; its own conversation, including when invoked from an inspection UI.
+      (gptel-runner-gptel--answer-interaction (car owner) (cdr owner) 'deny)
+    (funcall original calls overlay)))
+
+(defun gptel-runner-gptel--around-steer-tool-calls (original &optional calls overlay info)
+  "Steer the owner of CALLS and OVERLAY, passing other INFO to ORIGINAL."
+  (if-let* ((owner (gptel-runner-gptel--approval-interaction calls overlay)))
+      ;; Reading can yield to cancellation or a dashboard decision.  Check
+      ;; again before changing the request shared by successive tool rounds.
+      (let* ((message (read-string "Reject with instructions: " nil nil
+                                   "Tool call rejected by user."))
+             (pending (gptel-runner-gptel-check-interaction (car owner) (cdr owner)
+                                                            'tool-approval)))
+        (plist-put (plist-get pending :info) :steering-message message)
+        (gptel-runner-gptel--answer-interaction (car owner) (cdr owner) 'deny))
+    (funcall original calls overlay info)))
+
+(defun gptel-runner-gptel--check-inspection (&rest _)
+  "Validate edited tools before native inspection modifies the request."
+  (when (and (buffer-modified-p) (gptel-fsm-p gptel--fsm-last))
+    (let* ((display (plist-get (gptel-fsm-info gptel--fsm-last) :tool-display))
+           (edits (cl-loop for overlay in (overlays-in (point-min) (point-max))
+                           when (overlay-get overlay 'gptel-overlay)
+                           collect (overlay-get overlay 'gptel-tool))))
+      (gptel-runner-gptel--approval-interaction (or edits (car display)) (cadr display)))))
+
+(defun gptel-runner-gptel--dispatching-approval (owner)
+  "Return OWNER's already claimed dashboard entry during its dispatch."
+  (when-let* ((entry gptel-runner-gptel--dispatch-owner)
+              ((eq (car owner) (car entry)))
+              ((equal (cdr owner) (plist-get (plist-get (cdr entry) :description) :id))))
+    (cdr entry)))
+
+(defun gptel-runner-gptel--approval-interaction (calls overlay)
+  "Return the runner owner of CALLS and OVERLAY, or nil for another chat.
+Reject mixed and repeated callbacks before claiming any of the batch.
+Native inspection can replace tool specs and arguments, but preserves the
+identity of each result callback."
+  (let ((owner (and (overlayp overlay) (overlay-get overlay 'gptel-runner-interaction)))
+        seen external)
+    (dolist (item calls)
+      (let* ((callback (nth 2 item))
+             (entry (gethash callback gptel-runner-gptel--approval-callbacks)))
+        (cond
+         ((not entry) (setq external t))
+         ((or (memq callback seen)
+              (and owner (not (and (eq (car owner) (car entry))
+                                   (equal (cdr owner) (cdr entry))))))
+          (user-error "Invalid or mixed runner approvals"))
+         (t (setq owner entry) (push callback seen)))))
+    (when owner
+      (when external (user-error "Cannot mix runner and ordinary approvals"))
+      (unless (or (gptel-runner-gptel--dispatching-approval owner)
+                  (gptel-runner-gptel-interaction-pending-p (car owner) (cdr owner)))
+        (user-error "This tool request is no longer pending")))
+    owner))
 
 (defun gptel-runner-gptel--around-accept-tool-calls
     (original &optional response overlay)
   "Mark a confirmed runner tool active before calling ORIGINAL.
 RESPONSE and OVERLAY are the arguments accepted by
 `gptel--accept-tool-calls'."
-  (let* ((interaction (and (overlayp overlay) (overlay-get overlay 'gptel-runner-interaction)))
-         (target (or (and interaction (plist-get (overlay-get overlay 'info) :buffer))
+  (let* ((owner (gptel-runner-gptel--approval-interaction response overlay))
+         (dispatched (gptel-runner-gptel--dispatching-approval owner))
+         (interaction (unless dispatched owner))
+         (call (or (car owner)
+                   (gptel-runner--buffer-call (and (overlayp overlay) (overlay-buffer overlay)))))
+         (pending (or dispatched (and interaction
+                                      (gptel-runner-gptel--live-interaction call (cdr interaction)))))
+         (overlay (or overlay (and interaction (plist-get pending :overlay))))
+         (target (or (plist-get pending :buffer)
                      (and (overlayp overlay) (overlay-buffer overlay))
                      (current-buffer)))
-         (call (or (car interaction)
-                   (gptel-runner--buffer-call target))))
+         (gptel-runner-gptel--dispatch-owner nil)
+         (gptel-runner-gptel--tool-owner
+          (if pending
+              (list call (plist-get pending :fsm)
+                    (plist-get (plist-get pending :description) :generation)
+                    (plist-get pending :agent-supervision))
+            'external))
+         (root (and call (gptel-runner-call-fsm call))))
     ;; A gptel inspection buffer can retain the old overlay after a dashboard
     ;; approval or a pause.  Its edited callbacks must not execute a second time.
-    (when (and interaction
-               (not (gptel-runner-gptel-interaction-pending-p call (cdr interaction))))
+    (when (and interaction (not pending))
       (user-error "This tool request is no longer pending"))
-    (when (and (gptel-runner-call-p call)
-               (eq (gptel-runner-call-state call) 'waiting-confirmation))
-      (gptel-runner-gptel--observe
-       call 'waiting-tool (gptel-runner-call-tool-names call)))
-    (if (not call) (funcall original response overlay)
-      (unwind-protect
-          (with-current-buffer target (funcall original response overlay))
-        (gptel-runner-gptel--sync-interactions call)))))
+    (cond
+     ((not call) (funcall original response overlay))
+     ((and interaction (null response))
+      ;; Inspect has removed every proposal from the request.  No tool
+      ;; callback remains to advance TOOL or deliver a rejection result.
+      (gptel-runner-gptel--answer-interaction call (cdr interaction) 'cancel))
+     (t
+      (when interaction
+        ;; Claim even before status and preview hooks, which can reenter.
+        (gptel-runner-gptel--set-interactions
+         call (remq pending (gptel-runner-gptel--interactions call))))
+      (condition-case err
+          (unwind-protect
+              (with-current-buffer target
+                (when (eq (gptel-runner-call-state call) 'waiting-confirmation)
+                  (gptel-runner-gptel--observe
+                   call 'waiting-tool (gptel-runner-call-tool-names call)))
+                ;; Inspect can replace a tool, and supervised approvals can
+                ;; belong to a descendant with its own native tool table.
+                (when pending
+                  (setq response
+                        (mapcar
+                         (lambda (item)
+                           (cons (gptel-runner-gptel--guard-tool (car item)) (cdr item)))
+                         response)))
+                (funcall original response overlay))
+            (gptel-runner-gptel--sync-interactions call))
+        ((error quit)
+         (when (and pending root)
+           (gptel-runner-gptel--cleanup (gptel-runner-gptel--dismiss-preview pending))
+           (gptel-runner-gptel--fail-request root err))
+         (signal (car err) (cdr err))))))))
 
 (defun gptel-runner-gptel-install-abort-advice ()
   "Install conditional runner integration around gptel commands."
   (interactive)
   (gptel-runner-gptel--check-api)
+  (dolist (step '(gptel--realize-query gptel--fsm-transition))
+    (unless (advice-member-p #'gptel-runner-gptel--guard-request-step step)
+      (advice-add step :around #'gptel-runner-gptel--guard-request-step
+                  '((depth . -100)))))
+  (unless (advice-member-p #'gptel-runner-gptel--process-tool-result 'gptel--process-tool-call)
+    (advice-add 'gptel--process-tool-call :around
+                #'gptel-runner-gptel--process-tool-result '((depth . 95))))
+  (unless (advice-member-p #'gptel-runner-gptel--check-inspection
+                           'gptel--inspect-accept-tool-calls)
+    (advice-add 'gptel--inspect-accept-tool-calls :before
+                #'gptel-runner-gptel--check-inspection '((depth . -100))))
+  (unless (advice-member-p #'gptel-runner-gptel--around-steer-tool-calls
+                           'gptel--steer-tool-calls)
+    (advice-add 'gptel--steer-tool-calls :around
+                #'gptel-runner-gptel--around-steer-tool-calls '((depth . -100))))
+  (unless (advice-member-p #'gptel-runner-gptel--around-reject-tool-calls
+                           'gptel--reject-tool-calls)
+    (advice-add 'gptel--reject-tool-calls :around
+                #'gptel-runner-gptel--around-reject-tool-calls '((depth . -100))))
   ;; Workflow turns and ordinary sends in a node chat share the native
   ;; renderers.  Keep the native callback and handler identities intact.
   (dolist (renderer '(gptel--insert-response gptel-curl--stream-insert-response))
@@ -2867,10 +3295,14 @@ RESPONSE and OVERLAY are the arguments accepted by
     (advice-add 'gptel-request :around #'gptel-runner-gptel--track-send))
   (unless (advice-member-p #'gptel-runner-gptel--around-abort 'gptel-abort)
     (advice-add 'gptel-abort :around #'gptel-runner-gptel--around-abort))
+  (unless (advice-member-p #'gptel-runner-gptel--dispatch-tools 'gptel--handle-tool-use)
+    (advice-add 'gptel--handle-tool-use :around #'gptel-runner-gptel--dispatch-tools
+                '((depth . -100))))
   (unless (advice-member-p #'gptel-runner-gptel--around-accept-tool-calls
                            'gptel--accept-tool-calls)
+    ;; Preserve any policy and supervision wrappers applied to edited tools.
     (advice-add 'gptel--accept-tool-calls :around
-                #'gptel-runner-gptel--around-accept-tool-calls))
+                #'gptel-runner-gptel--around-accept-tool-calls '((depth . 100))))
   ;; Surround gptel-agent's supervision and display handlers.  Registration
   ;; needs both the owner they identify and the finished native preview.
   (unless (advice-member-p #'gptel-runner-gptel--display-tool-calls 'gptel--display-tool-calls)
