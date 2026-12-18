@@ -17,10 +17,14 @@ jobs:
           version: ${{ matrix.emacs_version }}
       - run: mkdir -p .packages
       - run: git clone --depth 1 https://github.com/purcell/package-lint.git .packages/package-lint
-      - run: make test compile checkdoc
+      - run: make release-check
       - run: make package-lint EMACS="emacs -L .packages/package-lint"
 
   gptel-stable:
+    strategy:
+      fail-fast: false
+      matrix:
+        setup: [plain, agent]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,8 +33,16 @@ jobs:
           version: '30.2'
       - run: mkdir -p .packages
       - run: git clone --depth 1 --branch v0.9.9.6 https://github.com/karthink/gptel.git .packages/gptel
-      - run: make integration-test INTEGRATION_LOAD_PATH="-L .packages/gptel"
+      - name: Test the compiled adapter and recovery with plain gptel
+        if: matrix.setup == 'plain'
+        run: make compile integration-test INTEGRATION_LOAD_PATH="-L .packages/gptel"
+      - name: Test the compiled adapter, recovery and delegation with Agent
+        if: matrix.setup == 'agent'
+        run: |
+          git clone --depth 1 https://github.com/SamuelVanie/gptel-agent.git .packages/gptel-agent
+          make compile agent-test INTEGRATION_LOAD_PATH="-L .packages/gptel -L .packages/gptel-agent"
       - name: Run a real systemd user timer and worker
+        if: matrix.setup == 'plain'
         run: |
           sudo systemctl start "user@$(id -u).service"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -46,7 +58,9 @@ jobs:
           version: '30.2'
       - run: mkdir -p .packages
       - run: git clone --depth 1 https://github.com/karthink/gptel.git .packages/gptel
-      - run: emacs -Q --batch -L . -L test -L .packages/gptel -l test/gptel-runner-session-test.el -l test/gptel-runner-request-budget-test.el -f ert-run-tests-batch-and-exit
+      - run: make integration-test INTEGRATION_LOAD_PATH="-L .packages/gptel"
+      - run: git clone --depth 1 https://github.com/SamuelVanie/gptel-agent.git .packages/gptel-agent
+      - run: make agent-test INTEGRATION_LOAD_PATH="-L .packages/gptel -L .packages/gptel-agent"
 
   windows-scheduler:
     runs-on: windows-latest

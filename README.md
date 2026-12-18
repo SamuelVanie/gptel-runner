@@ -59,3 +59,26 @@ then run `M-x gptel-runner-example-release-brief-demo`. The dashboard opens
 and all twelve agents run without a model connection.
 
 [Workflow guide](docs/guide.md)
+
+## Building and testing from source
+
+Run `make compile` for a clean rebuild. It removes Runner bytecode in the
+repository root and `test/`, leaving dependency checkouts intact. Use
+`make startup-test` to rebuild and run the twelve-agent demo from bytecode
+in a fresh Emacs without gptel. From a clean checkout, `make release-check`
+also runs the core tests and checks documentation. Compilation warnings
+fail the build.
+
+To exercise the real gptel request handlers with simulated replies, point
+Emacs at local source checkouts. CI uses gptel v0.9.9.6 and the
+[companion Agent](https://github.com/SamuelVanie/gptel-agent).
+
+```sh
+make integration-test INTEGRATION_LOAD_PATH="-L ../gptel"
+make agent-test INTEGRATION_LOAD_PATH="-L ../gptel -L ../gptel-agent"
+```
+
+The first command tests plain gptel when only gptel is on the load path.
+The second requires Agent, runs the same recovery tests with Agent loaded,
+and runs delegation tests in a separate Emacs. Neither command needs an API
+key or installs schedules.
