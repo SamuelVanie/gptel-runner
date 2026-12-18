@@ -683,6 +683,38 @@
       (gptel-runner-delegation-test--answer fsm "Recovered")
       (should (eq (gptel-runner-run-state pipeline) 'succeeded)))))
 
+(ert-deftest gptel-runner-delegation-retry-preserves-pending-worker-reports ()
+  (skip-unless (fboundp 'gptel-agent--workers-retry-events))
+  (let ((gptel-runner-delegation-test--stream t))
+    (gptel-runner-delegation-test--with-run
+      (let* ((finished (gptel-runner-delegation-test--agent fsm t))
+             (active (gptel-runner-delegation-test--agent fsm t)))
+        ;; The first worker finishes while the parent is receiving a reply.
+        (gptel-runner-delegation-test--answer
+         (gptel-agent--run-fsm finished) "PENDING-WORKER-EVIDENCE")
+        (should-not (gptel-agent--run-delivered finished))
+        (setq requests nil)
+        (dotimes (_ 2)
+          (gptel--fsm-transition fsm 'TYPE)
+          (setf (plist-get (gptel-fsm-info fsm) :http-status) "200"
+                (plist-get (gptel-fsm-info fsm) :status) "Curl failure"
+                (plist-get (gptel-fsm-info fsm) :error) "Curl failed with exit code 92")
+          (gptel--fsm-transition fsm 'ERRS)
+          (should (eq (gptel-runner-call-state call) 'retry-wait))
+          (should (eq (gptel-agent--run-state active) 'cancelled))
+          (should-not requests)
+          (gptel-runner-gptel-test--retry call)
+          (should (eq (pop requests) fsm))
+          (should-not requests)
+          ;; The second retry must retain the first retry's injected messages.
+          (with-temp-buffer
+            (insert (prin1-to-string (plist-get (gptel-fsm-info fsm) :data)))
+            (should (= 1 (how-many "PENDING-WORKER-EVIDENCE" (point-min) (point-max))))
+            (should (= 1 (how-many "status: cancelled" (point-min) (point-max))))))
+        (gptel-runner-delegation-test--answer fsm "Recovered")
+        (should (eq (gptel-runner-run-state pipeline) 'succeeded))
+        (should (equal (gptel-runner-call-result call) "Recovered"))))))
+
 (ert-deftest gptel-runner-delegation-report-resumes-parked-parent ()
   (gptel-runner-delegation-test--with-run
     (let* ((chat (gptel-runner-delegation-test--discussion fsm))

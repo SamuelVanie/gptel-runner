@@ -2,6 +2,12 @@
 
 ## 0.1.0 - unreleased
 
+- Retry interrupted streams even after HTTP 200. Keep completed tool
+  results, discard unfinished tool proposals, and detect stalled Responses
+  API tool arguments. The dashboard shows the failure, retry progress,
+  and how to resume after retries run out. With the updated gptel-agent,
+  pending background worker reports also survive transport retries.
+
 - Show pending child tool approvals on the node and run rows, including
   when the parent is busy or the chat cannot show an inline prompt.
   Press `? u` on the dashboard or `u` in a tool review or background panel

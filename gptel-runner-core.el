@@ -105,7 +105,9 @@ deactivated, and to roll back a refused or failed admission attempt.")
 
 (cl-defstruct (gptel-runner-retry-policy
                (:constructor gptel-runner-retry-policy-create))
-  "Request retry settings."
+  "Request retry settings.
+MAX-RETRIES excludes the original send.  Successful gptel tool rounds
+start a new request with its own allowance, within the run budget."
   (max-retries 2) (base-delay 1.0) (max-delay 30.0) (jitter 0.2)
   (statuses gptel-runner--retryable-statuses))
 
@@ -981,7 +983,13 @@ If REQUEST-RESERVED, release the unsent attempt before recording expiry."
     (gptel-runner--emit
      run 'request-retry-scheduled (gptel-runner-call-node call) call
      (list :attempt (1+ (gptel-runner-call-request-attempt call))
-           :delay delay :http-status (plist-get metadata :http-status)))
+           :max-attempts (1+ (gptel-runner-retry-policy-max-retries
+                              (gptel-runner-agent-retry-policy
+                               (gptel-runner-call-agent call))))
+           :delay delay :http-status (plist-get metadata :http-status)
+           :curl-exit-code (plist-get metadata :curl-exit-code)
+           :stream-stalled (plist-get metadata :stream-stalled)
+           :summary (plist-get metadata :summary)))
     (setf (gptel-runner-call-retry-timer call)
           (run-at-time
            delay nil
@@ -1037,10 +1045,11 @@ If REQUEST-RESERVED, release the unsent attempt before recording expiry."
                (let ((run (gptel-runner-call-run call)))
                  (gptel-runner--finish-call
                   call 'failed
-                  (gptel-runner--budget-failure
-                   run 'requests
-                   (gptel-runner-budget-max-requests
-                    (gptel-runner-run-budget run)))))
+                  (append (gptel-runner--budget-failure
+                           run 'requests
+                           (gptel-runner-budget-max-requests
+                            (gptel-runner-run-budget run)))
+                          (list :value value :metadata metadata))))
              (gptel-runner--finish-call
               call 'failed (list :type 'request-error :value value
                                  :metadata metadata))))))

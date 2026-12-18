@@ -192,12 +192,39 @@ An elided value retains its complete unpropertized text as hover help."
      (lambda (item) (eq (or (plist-get item :kind) 'tool-approval) 'tool-approval))
      (gptel-runner-gptel-pending-interactions call))))
 
+(defun gptel-runner-ui--retry-state (call)
+  "Describe CALL's pending retry, including the last failure on hover."
+  (when-let* ((run (gptel-runner-call-run call))
+              (event (cl-find-if
+                      (lambda (item)
+                        (and (eq (gptel-runner-event-type item) 'request-retry-scheduled)
+                             (equal (gptel-runner-event-call-id item)
+                                    (gptel-runner-call-id call))))
+                      (gptel-runner-run-events run) :from-end t))
+              (data (gptel-runner-event-data event))
+              (maximum (plist-get data :max-attempts)))
+    (propertize
+     (format "Retry %d/%d in %.1fs%s" (plist-get data :attempt) maximum
+             (max 0 (- (+ (gptel-runner-event-time event) (plist-get data :delay))
+                       (float-time)))
+             (if-let* ((summary (plist-get data :summary)))
+                 (concat " · " summary) ""))
+     'face 'warning)))
+
 (defun gptel-runner-ui--call-state (call)
   "Return CALL's dashboard state, including an active tool name."
   (let ((state (gptel-runner-call-state call))
         (pending (gptel-runner-ui--pending-approvals call)))
     (cond
      (pending (gptel-runner-ui--approval-count (length pending)))
+     ((eq state 'retry-wait)
+      (or (gptel-runner-ui--retry-state call) (gptel-runner-ui--state state)))
+     ((eq state 'failed)
+      (let ((failure (gptel-runner-call-error call)))
+        (if-let* (((listp failure))
+                  (summary (plist-get (plist-get failure :metadata) :summary)))
+            (propertize (concat "failed · " summary) 'face 'error)
+          (gptel-runner-ui--state state))))
      ((eq state 'waiting-tool)
       (propertize
        (format "Calling %s..."
@@ -253,6 +280,19 @@ An elided value retains its complete unpropertized text as hover help."
                  (format "%d run%s" run-count (if (= run-count 1) "" "s"))
                  'face 'shadow))))))
 
+(defun gptel-runner-ui--request-recovery (run)
+  "Offer the next dashboard action after RUN exhausts retries or a budget."
+  (when-let* (((eq (gptel-runner-run-state run) 'failed))
+              (workflow (gptel-runner-run-workflow run))
+              (root (gptel-runner-workflow-root workflow))
+              (failure (gptel-runner-node-error run root))
+              ((and (listp failure) (memq (plist-get failure :type)
+                                         '(request-error budget)))))
+    (propertize (if (gptel-runner--exhausted-budget-kinds run)
+                    "failed · ? b extend limits"
+                  "failed · retry with ? t")
+                'face 'error)))
+
 (defun gptel-runner-ui--run-entry (run)
   "Return the dashboard summary entry for RUN."
   (list
@@ -265,8 +305,9 @@ An elided value retains its complete unpropertized text as hover help."
       (state . ,(let ((count (cl-loop for call in (gptel-runner-run-active-calls run)
                                       sum (length (gptel-runner-ui--pending-approvals call)))))
                   (if (> count 0) (gptel-runner-ui--approval-count count)
-                    (gptel-runner-ui--run-state
-                     (gptel-runner-run-state run) (gptel-runner-auto-approve-tools-p run)))))
+                    (or (gptel-runner-ui--request-recovery run)
+                        (gptel-runner-ui--run-state
+                         (gptel-runner-run-state run) (gptel-runner-auto-approve-tools-p run))))))
       (elapsed . ,(gptel-runner-ui--elapsed run))
       (attempts . "-")
       (iteration . "-")

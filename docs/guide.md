@@ -1007,6 +1007,13 @@ object or the string ID displayed in the dashboard.  An optional `:callback`
 applies to the retry's next terminal transition.  Select a dashboard run or
 call row and choose `t` from its action menu for the same operation.
 
+For an interrupted model request, let the automatic retries finish first.
+The dashboard shows the next attempt and delay. Hover over a shortened
+status to see the cause, such as an HTTP/2 stream interruption after HTTP
+200. If retries run out, use `? t` to start a new call at the failed step.
+If the run has exhausted a budget, use `? b` to extend its limits and resume.
+Neither action resumes an open network connection.
+
 When a repeat body is interrupted, retry and resume finish the current
 iteration before checking `:until` again. For example, if review approves
 a change and publication fails, retry resumes at publication. A completed
@@ -1624,6 +1631,11 @@ tracks descendants and deferred wakeups through one supervision handle per
 node invocation. Runner supplies approval and state callbacks and schedules
 and retries the root request.
 
+With the updated gptel-agent, a transport retry keeps completed background
+worker reports that were waiting for delivery. It cancels workers still
+running under the failed request and passes their cancellation notices to
+the parent. The retry does not relaunch those workers.
+
 A runner-owned request waits for its active discussion turns, nested
 discussions, and queued discussion follow-ups before completing.  Idle
 discussions do not hold the node open.  `Agent` workers, including workers
@@ -1924,6 +1936,18 @@ unattended trigger.
 - Request retries reuse one logical call and consume request attempts.  An
   agent-step retry creates a new call.  An implementation revision is a new
   workflow iteration.  These are intentionally separate counters.
+- By default, Runner retries an interrupted provider send up to twice with
+  exponential backoff and jitter. A curl failure can interrupt a stream
+  after HTTP 200. Runner also retries an unfinished Responses API tool call
+  or a stream that ends without a completion event. It restores the outgoing
+  conversation, including earlier tool results, and discards uncommitted
+  tool proposals before resending. An explicit provider rejection in a
+  successful HTTP response still stops the call.
+- For streamed Responses API tool arguments, Runner stops a stalled send
+  after 4,096 consecutive JSON whitespace characters outside quoted strings.
+  Customize `gptel-runner-stream-whitespace-limit` to change this threshold
+  or set it to `nil` to disable the check. A stopped send uses the same
+  retry allowance and request budget as a transport interruption.
 - `:max-requests` counts each runner-owned gptel provider send attempt, including
   automatic tool rounds, discussion replies, explicit review feedback, and
   transport retries. Preparing a request without sending it consumes no

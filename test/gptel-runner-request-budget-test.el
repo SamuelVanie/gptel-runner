@@ -228,6 +228,30 @@
       (should (= (gptel-runner-call-request-attempt call) 2))
       (should-not requests))))
 
+(ert-deftest gptel-runner-request-budget-new-round-has-fresh-retry-allowance ()
+  (gptel-runner-gptel-test--with-transport
+    (gptel-runner-register-agent
+     'reader :retry-policy (gptel-runner-retry-policy-create :max-retries 1))
+    (let* ((run (gptel-runner-start
+                 (gptel-runner-agent-step :id 'read :agent 'reader :prompt "Read")
+                 :completion 'response :max-requests 4))
+           (call (car (gptel-runner-run-calls run)))
+           (fsm (car requests)))
+      (dotimes (round 2)
+        (should (eq (pop requests) fsm))
+        (should (= (gptel-runner-call-request-attempt call) 1))
+        (gptel-runner-request-budget-test--transient fsm)
+        (should (eq (gptel-runner-call-state call) 'retry-wait))
+        (gptel-runner-gptel-test--retry call)
+        (should (eq (pop requests) fsm))
+        (if (zerop round)
+            (gptel-runner-request-budget-test--tools fsm)
+          (gptel-runner-gptel-test--reply fsm "Done" "stop")))
+      (should (eq (gptel-runner-run-state run) 'succeeded))
+      (should (= (gptel-runner-request-budget-test--count run) 4))
+      (should (= (gptel-runner-request-budget-test--events run 'tool-results) 1))
+      (should-not requests))))
+
 (ert-deftest gptel-runner-request-budget-finalizer-uses-own-tool-allowance ()
   (dolist (finalizer-limit '(1 2))
     (gptel-runner-gptel-test--with-transport

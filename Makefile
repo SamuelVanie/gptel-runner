@@ -14,6 +14,8 @@ integration-test:
 	  --eval '(setq load-prefer-newer t)' \
 	  --eval "(require 'gptel-runner-instructions-integration)" \
 	  --eval "(require 'gptel-runner-request-budget-test)" \
+	  -l test/gptel-runner-transport-integration.el \
+	  -l test/gptel-runner-stream-integration.el \
 	  -f ert-run-tests-batch-and-exit
 	$(EMACS) -Q --batch $(INTEGRATION_LOAD_PATH) -L . -L test \
 	  --eval '(setq load-prefer-newer t)' \

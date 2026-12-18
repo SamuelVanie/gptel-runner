@@ -862,6 +862,55 @@
           (should (equal (gptel-runner-get run 'report)
                          (and recover "report"))))))))
 
+(ert-deftest gptel-runner-exhausted-stream-retries-offer-checkpoint-recovery ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent
+     'reader :retry-policy (gptel-runner-retry-policy-create
+                            :max-retries 1 :base-delay 0 :jitter 0))
+    (let* ((gptel-runner-snapshot-directory (make-temp-file "runner-recovery-" t))
+           (gptel-runner-dashboard-columns '(state))
+           (driver (gptel-runner-fake-driver-create))
+           (failure '(:status transient :value "Interrupted"
+                      :metadata (:http-status 200 :retryable t :curl-exit-code 92
+                                 :summary "Stream interrupted (curl 92)"))))
+      (unwind-protect
+          (progn
+            (gptel-runner-defworkflow stream-recovery (:persist t)
+              (gptel-runner-finalize
+               :id 'delivery :max-duration 30 :max-requests 3 :max-calls 1
+               :body (gptel-runner-sequence
+                      :id 'work
+                      (gptel-runner-test--step 'first 'reader 'evidence)
+                      (gptel-runner-test--step 'plan 'reader 'proposal)
+                      (gptel-runner-test--step 'implement 'reader 'result))
+               :finally (gptel-runner-test--step 'report 'reader 'record)))
+            (gptel-runner-fake-queue driver 'reader '(:value "original")
+                                     failure failure '(:value "failure report"))
+            (let* ((run (gptel-runner-start 'stream-recovery :driver driver))
+                   (call (cadr (gptel-runner-run-calls run))))
+              (should (string-search "Retry 2/2" (gptel-runner-ui--call-state call)))
+              (should (eq (gptel-runner-test--wait run) 'failed))
+              (should (string-search "curl 92" (gptel-runner-ui--call-state call)))
+              (should (eq (gptel-runner-node-state run 'implement) 'skipped))
+              (should (equal (gptel-runner-get run 'record) "failure report"))
+              (should (eq (gptel-runner-test--wait-for-snapshot run) 'clean))
+              (let ((file (gptel-runner-run-snapshot-file run)))
+                (gptel-runner-forget-run run)
+                (setq run (gptel-runner-load-run file nil driver)))
+              (should (string-search "? t" (aref (cadr (gptel-runner-ui--run-entry run)) 0)))
+              (should (equal 92 (plist-get (plist-get (gptel-runner-node-error run 'plan)
+                                                       :metadata) :curl-exit-code)))
+              (gptel-runner-fake-queue driver 'reader '(:value "recovered")
+                                       '(:value "done") '(:value "success report"))
+              (gptel-runner-retry run)
+              (should (eq (gptel-runner-run-state run) 'succeeded))
+              (should (equal (gptel-runner-get run 'evidence) "original"))
+              (should (equal (gptel-runner-get run 'proposal) "recovered"))
+              (should (equal (gptel-runner-get run 'result) "done"))
+              (should (equal (gptel-runner-get run 'record) "success report"))
+              (should (eq (gptel-runner-test--wait-for-snapshot run) 'clean))))
+        (delete-directory gptel-runner-snapshot-directory t)))))
+
 (ert-deftest gptel-runner-cancellation-during-backoff-stops-retry ()
   (gptel-runner-test--isolated
     (gptel-runner-register-agent
@@ -2213,6 +2262,7 @@
                (gptel-runner-test--step 'exhausted 'worker))
               :driver budget-driver :max-calls 1)))
         (should (eq (gptel-runner-run-state run) 'failed))
+        (should (string-search "? b" (gptel-runner-ui--request-recovery run)))
         (let ((error (should-error (gptel-runner-retry run)
                                    :type 'user-error)))
           (should (string-match-p "gptel-runner-extend"
