@@ -161,11 +161,45 @@
         (should (equal original (gptel-runner-workspace-diff-key run)))))))
 
 (ert-deftest gptel-runner-workspace-diff-outside-git ()
+  (skip-unless (executable-find "git"))
   (gptel-runner-workspace-diff-test--with-directory
-    (let ((run (gptel-runner-run-create :workspace default-directory)))
-      (should-not (gptel-runner-workspace-diff-key run))
-      (with-temp-file "scratch" (insert "scratch text"))
-      (should-not (gptel-runner-workspace-diff-key run)))))
+    (let ((run (gptel-runner-run-create :workspace default-directory)) warnings)
+      (cl-letf (((symbol-function 'display-warning)
+                 (lambda (&rest args) (push args warnings))))
+        (should-not (gptel-runner-workspace-diff-key run))
+        (with-temp-file "scratch" (insert "scratch text"))
+        (should-not (gptel-runner-workspace-diff-key run))
+        (should-not warnings)))))
+
+(ert-deftest gptel-runner-workspace-diff-missing-git-warns-and-returns-nil ()
+  (gptel-runner-workspace-diff-test--with-directory
+    (let ((run (gptel-runner-run-create :workspace default-directory))
+          (exec-path nil) warnings)
+      (cl-letf (((symbol-function 'display-warning)
+                 (lambda (type text &rest _) (push (cons type text) warnings))))
+        (should-not (gptel-runner-workspace-diff-key run))
+        (should (= (length warnings) 1))
+        (should (eq (caar warnings) 'gptel-runner))
+        (should (string-match-p "Git executable not found.*workspace" (cdar warnings)))))))
+
+(ert-deftest gptel-runner-workspace-diff-respects-file-handler-git-status ()
+  (let ((exec-path nil) warnings)
+    (cl-letf (((symbol-function 'display-warning)
+               (lambda (_ text &rest _) (push text warnings))))
+      (dolist (status '(0 128 127))
+        (let* ((directory "/mock:host:/workspace/")
+               (file-name-handler-alist
+                (list (cons (regexp-quote directory)
+                            (lambda (operation arg &rest _)
+                              (pcase operation
+                                ('file-name-as-directory arg)
+                                ('process-file
+                                 (should (equal arg "git"))
+                                 (insert "/workspace\n")
+                                 status)))))))
+          (should (equal (and (zerop status) "/workspace\n")
+                         (gptel-runner--git-output directory "rev-parse" "--show-toplevel")))
+          (should (= (length warnings) (if (= status 127) 1 0))))))))
 
 (provide 'gptel-runner-workspace-diff-test)
 ;;; gptel-runner-workspace-diff-test.el ends here
