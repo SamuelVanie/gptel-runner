@@ -82,7 +82,7 @@ deactivated, and to roll back a refused or failed admission attempt.")
   "States after which an object cannot transition again.")
 
 (defconst gptel-runner--retryable-statuses
-  '(408 425 429 500 502 503 504 529))
+  (append '(408 425 429) (number-sequence 500 599)))
 
 (defconst gptel-runner-decisions-key 'gptel-runner-decisions
   "Reserved blackboard key containing the run's ordered decision log.")
@@ -110,7 +110,9 @@ deactivated, and to roll back a refused or failed admission attempt.")
                (:constructor gptel-runner-retry-policy-create))
   "Request retry settings.
 MAX-RETRIES excludes the original send.  Successful gptel tool rounds
-start a new request with its own allowance, within the run budget."
+start a new request with its own allowance, within the run budget.
+MAX-DELAY caps local backoff, including jitter.  A server's Retry-After
+minimum can require a longer wait."
   (max-retries 2) (base-delay 1.0) (max-delay 30.0) (jitter 0.2)
   (statuses gptel-runner--retryable-statuses))
 
@@ -968,11 +970,14 @@ If REQUEST-RESERVED, release the unsent attempt before recording expiry."
          (retry-after (plist-get metadata :retry-after))
          (base (* (gptel-runner-retry-policy-base-delay policy)
                   (expt 2 (max 0 (1- (gptel-runner-call-request-attempt call))))))
-         (capped (min (gptel-runner-retry-policy-max-delay policy)
-                      (or retry-after base)))
-         (jitter (gptel-runner-retry-policy-jitter policy)))
-    (if (zerop jitter) capped
-      (max 0 (* capped (+ 1 (- (* 2 jitter (cl-random 1.0)) jitter)))))))
+         (limit (gptel-runner-retry-policy-max-delay policy))
+         (capped (min limit base))
+         (jitter (gptel-runner-retry-policy-jitter policy))
+         ;; Reuse the exact sample a driver has shown in its retry status.
+         (backoff (or (plist-get metadata :retry-delay)
+                      (if (zerop jitter) capped
+                        (* capped (+ 1 (- (* 2 jitter (cl-random 1.0)) jitter)))))))
+    (max 0 (or retry-after 0) (min limit backoff))))
 
 (defun gptel-runner--call-cleanup (call phase function &rest args)
   "Run FUNCTION with ARGS for CALL, recording errors during PHASE.
@@ -1016,7 +1021,11 @@ Neither cleanup nor diagnostics may interrupt the remaining teardown."
   "Schedule a transient request retry for CALL using METADATA."
   (let* ((run (gptel-runner-call-run call))
          (delay (gptel-runner--retry-delay call metadata))
-         (generation (gptel-runner-call-generation call)))
+         (generation (gptel-runner-call-generation call))
+         (pending-p (lambda ()
+                      (and (= generation (gptel-runner-call-generation call))
+                           (eq (gptel-runner-call-state call) 'retry-wait)
+                           (not (gptel-runner--run-terminal-p run))))))
     (setf (gptel-runner-call-state call) 'retry-wait
           (gptel-runner-call-tool-names call) nil)
     (gptel-runner--deactivate-call call)
@@ -1027,21 +1036,23 @@ Neither cleanup nor diagnostics may interrupt the remaining teardown."
                               (gptel-runner-agent-retry-policy
                                (gptel-runner-call-agent call))))
            :delay delay :http-status (plist-get metadata :http-status)
+           :retry-after (plist-get metadata :retry-after)
            :curl-exit-code (plist-get metadata :curl-exit-code)
            :stream-stalled (plist-get metadata :stream-stalled)
+           :network-timeout (plist-get metadata :network-timeout)
            :summary (plist-get metadata :summary)))
-    (setf (gptel-runner-call-retry-timer call)
-          (run-at-time
-           delay nil
-           (lambda ()
-             (when (and (= generation (gptel-runner-call-generation call))
-                        (eq (gptel-runner-call-state call) 'retry-wait)
-                        (not (gptel-runner--run-terminal-p run)))
-               (setf (gptel-runner-call-retry-timer call) nil)
-               (setf (gptel-runner-call-state call) 'ready
-                     (gptel-runner-run-queue run)
-                     (nconc (gptel-runner-run-queue run) (list call)))
-               (gptel-runner--drain-queue run)))))
+    ;; An observer may have cancelled the call while reporting the delay.
+    (when (funcall pending-p)
+      (setf (gptel-runner-call-retry-timer call)
+            (run-at-time
+             delay nil
+             (lambda ()
+               (when (funcall pending-p)
+                 (setf (gptel-runner-call-retry-timer call) nil
+                       (gptel-runner-call-state call) 'ready
+                       (gptel-runner-run-queue run)
+                       (nconc (gptel-runner-run-queue run) (list call)))
+                 (gptel-runner--drain-queue run))))))
     (gptel-runner--drain-queue run)))
 
 (defun gptel-runner--driver-result (call generation status value metadata)
@@ -1074,6 +1085,12 @@ Neither cleanup nor diagnostics may interrupt the remaining teardown."
                 call 'waiting-feedback 'pause-after t t)
                (gptel-runner--checkpoint (gptel-runner-call-run call) t))
            (gptel-runner--finish-call call 'succeeded value))))
+      ('synthesis-failed
+       ;; A failed correction still has no usable answer.  Report its cause
+       ;; without starting another full agent step with executable tools.
+       (gptel-runner--finish-call
+        call 'failed (append (gptel-runner--empty-output-error)
+                             (list :value value :metadata metadata))))
       ('cancelled (gptel-runner--finish-call call 'cancelled value))
       ('blocked (gptel-runner--finish-call call 'blocked value))
       ('transient

@@ -1008,11 +1008,18 @@ applies to the retry's next terminal transition.  Select a dashboard run or
 call row and choose `t` from its action menu for the same operation.
 
 For an interrupted model request, let the automatic retries finish first.
-The dashboard shows the next attempt and delay. Hover over a shortened
-status to see the cause, such as an HTTP/2 stream interruption after HTTP
-200. If retries run out, use `? t` to start a new call at the failed step.
-If the run has exhausted a budget, use `? b` to extend its limits and resume.
-Neither action resumes an open network connection.
+The dashboard shows the cause, the next attempt and the delay. Hover over
+a shortened status to see the full message. Runner keeps completed tool
+results and retries only the interrupted provider request. A rate limit
+can require a longer wait than the usual backoff.
+
+If retries run out, inspect the chat and workspace for effects of earlier
+tools before using `? t` to start a new call at the failed step. If the run
+has exhausted a budget, use `? b` to extend its limits and resume. For a
+token limit, shorten the requested output or raise the provider's output
+limit before retrying. For filtering or refusal, review the provider's
+message and adjust the task. Runner keeps incomplete text out of later
+steps.
 
 When a repeat body is interrupted, retry and resume finish the current
 iteration before checking `:until` again. For example, if review approves
@@ -1930,19 +1937,28 @@ unattended trigger.
   `RunnerHandoff` tool. To permit follow-up questions, include
   `RunnerAskPrevious` in the argument policy. Workflow-authored Lisp steps
   execute as trusted code in the owning Emacs.
-- Side-effecting tools should be idempotent because transport retries have
-  at-least-once semantics and arbitrary asynchronous tool effects cannot be
-  rolled back generically.
+- Prefer idempotent tools. Restarting a whole step can repeat actions.
+  Runner cannot undo arbitrary effects of a tool that already started.
 - Request retries reuse one logical call and consume request attempts.  An
   agent-step retry creates a new call.  An implementation revision is a new
   workflow iteration.  These are intentionally separate counters.
-- By default, Runner retries an interrupted provider send up to twice with
-  exponential backoff and jitter. A curl failure can interrupt a stream
-  after HTTP 200. Runner also retries an unfinished Responses API tool call
-  or a stream that ends without a completion event. It restores the outgoing
-  conversation, including earlier tool results, and discards uncommitted
-  tool proposals before resending. An explicit provider rejection in a
-  successful HTTP response still stops the call.
+- By default, Runner retries interruptions and HTTP 408, 425, 429 and 5xx
+  responses up to twice. Local exponential backoff starts at one second
+  with 20% jitter and a 30-second cap. A valid HTTP `Retry-After` delay or
+  date sets a minimum. A server asking for 120 seconds gets at least that
+  long, even with the default cap.
+- Runner checks completion before executing proposed tools or publishing
+  output. A Chat Completions stream must include a finish reason and
+  `[DONE]`. Responses API requests must finish with `completed`.
+  If a request ends early or a tool's arguments are incomplete, Runner
+  discards uncommitted proposals and restores the
+  outgoing history, including previous tool results. Token limits, content
+  filters and permanent provider errors stop the call even on HTTP 200.
+- `gptel-runner-network-inactivity-timeout` defaults to 180 seconds without
+  incoming data, including the wait for the first HTTP headers. Data
+  arriving on the connection resets the timer. Tool execution, approvals
+  and retry delays do not count. Set this option to `nil` to disable the
+  watchdog. The run's duration budget remains independent.
 - For streamed Responses API tool arguments, Runner stops a stalled send
   after 4,096 consecutive JSON whitespace characters outside quoted strings.
   Customize `gptel-runner-stream-whitespace-limit` to change this threshold
@@ -1965,8 +1981,12 @@ unattended trigger.
   the final assistant response supplies it. Intermediate commentary stays in
   the transcript. A provider response that reports `tool_calls`, `tool_use`,
   or `function_call` with no tool payload is retried within the request and
-  retry limits. In response mode, an empty final answer gets one repair
-  attempt before the node fails.
+  retry limits. For a missing final answer, Runner requests one synthesis
+  using the conversation and prior tool results with tools disabled.
+  Ordinary repairs consume a call and a request. A review correction
+  uses another request within the review turn. A second empty answer
+  fails the repair. A review keeps its previous answer available, and
+  a synthesized reply in handoff mode still requires human acceptance.
 - Checkpoints preserve chat history and the workflow’s accepted results.
   Active requests, approval callbacks, timers, and external tool processes
   end with their owning Emacs session.
