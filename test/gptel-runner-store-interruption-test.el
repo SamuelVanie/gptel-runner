@@ -1,0 +1,93 @@
+;;; gptel-runner-store-interruption-test.el --- Interrupted checkpoints -*- lexical-binding: t; -*-
+
+(require 'gptel-runner-store-test)
+
+(ert-deftest gptel-runner-store-interruption-quit-during-flush-allows-save ()
+  (gptel-runner-store-test--with-run
+    (save)
+    (gptel-runner-put run 'progress "draft")
+    (cl-letf (((symbol-function 'gptel-runner-store--snapshot-tokens)
+               (lambda (_) (signal 'quit nil))))
+      (should (condition-case nil
+                  (progn (gptel-runner-store-flush-pending) nil)
+                (quit t))))
+    (should-not (saved 'progress))
+    (should (eq (gptel-runner-store-save-status run) 'error))
+    (should (gptel-runner-store--unsaved-p coordinator))
+    (gptel-runner-put run 'progress "latest")
+    (gptel-runner-save-run run)
+    (should (timer))
+    (should (= (due) now))
+    (save)
+    (should (equal (saved 'progress) "latest"))
+    (should (eq (gptel-runner-store-save-status run) 'clean))))
+
+(ert-deftest gptel-runner-store-interruption-discards-partial-slice ()
+  (gptel-runner-store-test--with-run
+    (gptel-runner-put run 'progress "previous")
+    (save)
+    (gptel-runner-put run 'progress "draft")
+    (fire)
+    (let* ((writer (gptel-runner-store--coordinator-writer coordinator))
+           (temp (gptel-runner-store--writer-temporary writer)))
+      (cl-letf (((symbol-function 'gptel-runner-store--verify-part)
+                 (lambda (_)
+                   (should (> (file-attribute-size (file-attributes temp)) 0))
+                   (gptel-runner-put run 'progress "latest")
+                   (gptel-runner-save-run run)
+                   (throw 'interrupted t))))
+        (should (catch 'interrupted (fire) nil)))
+      (should-not (file-exists-p temp)))
+    (should-not (gptel-runner-store--coordinator-writer coordinator))
+    (should (equal (saved 'progress) "previous"))
+    (should (eq (gptel-runner-store-save-status run) 'pending))
+    (should (= (due) now))
+    (save)
+    (should (equal (saved 'progress) "latest"))))
+
+(ert-deftest gptel-runner-store-interruption-respects-cancellation ()
+  (gptel-runner-store-test--with-run
+    (save)
+    (gptel-runner-put run 'progress "cancelled")
+    (fire)
+    (cl-letf (((symbol-function 'gptel-runner-store--serialize-token)
+               (lambda (_)
+                 (gptel-runner-save-run run)
+                 (gptel-runner-store-cancel-save run)
+                 (signal 'quit nil))))
+      (should (condition-case nil (progn (fire) nil) (quit t))))
+    (should-not (timer))
+    (should-not (gethash run gptel-runner-store--coordinators))
+    (should-not (directory-files gptel-runner-snapshot-directory nil
+                                 "\\`\\.gptel-runner-"))
+    (gptel-runner-store-flush-pending)
+    (should-not (saved 'progress))))
+
+(ert-deftest gptel-runner-store-interruption-cancel-during-capture ()
+  (gptel-runner-store-test--with-run
+    (save)
+    (gptel-runner-put run 'progress "cancelled")
+    (let ((capture (symbol-function 'gptel-runner-store--snapshot-tokens)))
+      (cl-letf (((symbol-function 'gptel-runner-store--snapshot-tokens)
+                 (lambda (target)
+                   (prog1 (funcall capture target)
+                     (gptel-runner-store-cancel-save target)))))
+        (gptel-runner-store-flush-pending)))
+    (should-not (timer))
+    (should-not (gptel-runner-store--coordinator-writer coordinator))
+    (should-not (saved 'progress))))
+
+(ert-deftest gptel-runner-store-interruption-after-publication-stays-saved ()
+  (gptel-runner-store-test--with-run
+    (gptel-runner-put run 'progress "committed")
+    (let ((gptel-runner-event-hook
+           (list (lambda (event)
+                   (when (eq (gptel-runner-event-type event) 'snapshot-saved)
+                     (signal 'quit nil))))))
+      (should (condition-case nil (progn (save) nil) (quit t))))
+    (should (equal (saved 'progress) "committed"))
+    (should (eq (gptel-runner-store-save-status run) 'clean))
+    (should-not (timer))))
+
+(provide 'gptel-runner-store-interruption-test)
+;;; gptel-runner-store-interruption-test.el ends here
