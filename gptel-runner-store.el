@@ -6,8 +6,8 @@
 ;;; Commentary:
 
 ;; Versioned execution checkpoints and node chats for named workflows.  Automatic
-;; checkpoints are debounced and all snapshots are serialized in short timer
-;; slices so persistence does not monopolize the Emacs event loop.  Snapshots
+;; checkpoints have a bounded debounce.  Serialization and verification run
+;; in short timer slices so persistence leaves Emacs responsive.  Snapshots
 ;; contain the execution cursor and one native session per visited agent node.
 ;; Archived conversations become ordinary chat buffers on first visit.
 
@@ -53,9 +53,18 @@
 
 (defcustom gptel-runner-checkpoint-delay 5.0
   "Seconds of inactivity before an automatic checkpoint starts.
-Repeated safe checkpoints reset this delay.  Explicit saves, pauses, and
-terminal run transitions bypass it, but their writes are still asynchronous."
+Edits reset this delay up to `gptel-runner-checkpoint-max-delay'.
+Run start, completed nodes, pauses, terminal transitions and explicit
+saves bypass the delay, but their writes are still asynchronous."
   :type 'number)
+
+(defcustom gptel-runner-checkpoint-max-delay 30.0
+  "Maximum seconds to debounce a checkpoint after the first unsaved edit.
+If another write is in progress, the next one waits for it to finish."
+  :type 'number)
+
+(defconst gptel-runner-store--retry-delays '(1 2 4 8 16 30)
+  "Delays in seconds for consecutive automatic retries of failed file I/O.")
 
 (defconst gptel-runner-snapshot-version 4
   "Current on-disk runner snapshot format version.")
@@ -74,13 +83,14 @@ terminal run transitions bypass it, but their writes are still asynchronous."
 (cl-defstruct (gptel-runner-store--writer
                (:constructor gptel-runner-store--writer-create))
   "Incremental writer state for one snapshot generation."
-  revision file temporary tokens parts (part-bytes 0) notify)
+  revision file temporary tokens parts (part-bytes 0) notify
+  (bytes 0) checks)
 
 (cl-defstruct (gptel-runner-store--coordinator
                (:constructor gptel-runner-store--coordinator-create))
   "Save coordination state belonging to one runner RUN."
   run file (revision 0) (saved-revision 0) (state 'clean)
-  timer writer error urgent notify)
+  timer writer error deadline due (retries 0) notify)
 
 (defvar gptel-runner-store--coordinators (make-hash-table :test #'eq)
   "Save coordinators indexed by live run object.")
@@ -755,7 +765,9 @@ and for nodes that execute without a gptel conversation."
 
 (defun gptel-runner-store-save-status (run)
   "Return the persistence status of RUN.
-The result is one of `clean', `pending', `writing', or `error'."
+The result is one of `clean', `pending', `writing', or `error'.
+File errors remain in `error' during backoff.  When automatic retries
+are exhausted, explicit saves and shutdown can still retry immediately."
   (if-let* ((coordinator
             (gethash run gptel-runner-store--coordinators)))
       (gptel-runner-store--coordinator-state coordinator)
@@ -775,6 +787,15 @@ The result is one of `clean', `pending', `writing', or `error'."
               (gptel-runner-store--writer-temporary writer)))
     (delete-file (gptel-runner-store--writer-temporary writer))))
 
+(defun gptel-runner-store--discard-writer (coordinator)
+  "Discard COORDINATOR's partial output without blocking a fresh attempt."
+  (condition-case err
+      (gptel-runner-store--delete-temporary
+       (gptel-runner-store--coordinator-writer coordinator))
+    (file-error (message "Cannot remove temporary checkpoint: %s"
+                         (error-message-string err))))
+  (setf (gptel-runner-store--coordinator-writer coordinator) nil))
+
 (defun gptel-runner-store-cancel-save (run)
   "Cancel pending persistence work for RUN and remove temporary data."
   (when-let* ((coordinator
@@ -787,35 +808,59 @@ The result is one of `clean', `pending', `writing', or `error'."
     t))
 
 (defun gptel-runner-store--fail (coordinator err)
-  "Record ERR and stop COORDINATOR's current save attempt."
+  "Record ERR and retry COORDINATOR's file errors with bounded backoff."
   (let* ((writer (gptel-runner-store--coordinator-writer coordinator))
-         (notify (or (gptel-runner-store--coordinator-notify coordinator)
-                     (and writer
-                          (gptel-runner-store--writer-notify writer)))))
+         (file (if writer (gptel-runner-store--writer-file writer)
+                 (gptel-runner-store--coordinator-file coordinator)))
+         (io-error (memq 'file-error (get (car err) 'error-conditions)))
+         (delay (and io-error
+                     (nth (gptel-runner-store--coordinator-retries coordinator)
+                          gptel-runner-store--retry-delays)))
+         action)
     (gptel-runner-store--cancel-timer coordinator)
-    (gptel-runner-store--delete-temporary writer)
-    (setf (gptel-runner-store--coordinator-writer coordinator) nil
-          (gptel-runner-store--coordinator-state coordinator) 'error
-          (gptel-runner-store--coordinator-error coordinator) err
-          (gptel-runner-store--coordinator-urgent coordinator) nil
-          (gptel-runner-store--coordinator-notify coordinator) nil)
+    (gptel-runner-store--discard-writer coordinator)
+    (setf (gptel-runner-store--coordinator-state coordinator) 'error
+          (gptel-runner-store--coordinator-error coordinator) err)
+    (cond
+     ;; A newer generation may already fix a bad value or request another
+     ;; file.  Never drop it on a permanent error or delay a manual save.
+     ((and (gptel-runner-store--coordinator-due coordinator)
+           (or (not delay) (gptel-runner-store--coordinator-notify coordinator)))
+      (gptel-runner-store--schedule-pending coordinator)
+      (setq action "A newer checkpoint is queued"))
+     (delay
+      (setf (gptel-runner-store--coordinator-deadline coordinator) nil
+            (gptel-runner-store--coordinator-due coordinator) nil
+            ;; Confirm recovery even when the original save was automatic.
+            (gptel-runner-store--coordinator-notify coordinator) t)
+      (cl-incf (gptel-runner-store--coordinator-retries coordinator))
+      (gptel-runner-store--schedule-begin coordinator delay)
+      (setq action (format "Retrying automatically in %d s (%d/%d)"
+                           delay (gptel-runner-store--coordinator-retries coordinator)
+                           (length gptel-runner-store--retry-delays))))
+     (t (setq action (concat (when io-error "Automatic retries exhausted. ")
+                             "Fix the problem and run M-x gptel-runner-save-session"))))
+    (message "Checkpoint failed for %s: %s. Changes remain in memory. %s"
+             file (error-message-string err) action)
     (condition-case nil
         (gptel-runner--emit
          (gptel-runner-store--coordinator-run coordinator)
          'snapshot-error nil nil err)
-      (error nil))
-    (when notify
-      (message "Snapshot save failed: %s" (error-message-string err)))))
+      (error nil))))
 
 (defun gptel-runner-store--flush-parts (writer)
   "Append WRITER's buffered text parts to its temporary file."
   (when (gptel-runner-store--writer-parts writer)
-    (let ((coding-system-for-write 'utf-8-emacs)
-          (text (apply #'concat
-                       (nreverse (gptel-runner-store--writer-parts writer)))))
-      (write-region text nil
-                    (gptel-runner-store--writer-temporary writer)
-                    t 'silent))
+    (let* ((coding-system-for-write 'no-conversion)
+           (text (apply #'concat
+                        (nreverse (gptel-runner-store--writer-parts writer))))
+           (bytes (encode-coding-string text 'utf-8-emacs-unix))
+           (start (gptel-runner-store--writer-bytes writer))
+           (end (+ start (length bytes))))
+      (push (list start end (secure-hash 'sha256 bytes))
+            (gptel-runner-store--writer-checks writer))
+      (write-region bytes nil (gptel-runner-store--writer-temporary writer) t 'silent)
+      (setf (gptel-runner-store--writer-bytes writer) end))
     (setf (gptel-runner-store--writer-parts writer) nil
           (gptel-runner-store--writer-part-bytes writer) 0)))
 
@@ -833,6 +878,17 @@ The result is one of `clean', `pending', `writing', or `error'."
   (setf (gptel-runner-store--coordinator-timer coordinator)
         (run-at-time 0 nil #'gptel-runner-store--write-slice coordinator)))
 
+(defun gptel-runner-store--verify-part (writer)
+  "Check one range of WRITER's file against the serialized, validated tokens.
+Keep this pass incremental too, without retaining a second copy of the run."
+  (pcase-let ((`(,start ,end ,digest) (pop (gptel-runner-store--writer-checks writer))))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert-file-contents-literally
+       (gptel-runner-store--writer-temporary writer) nil start end)
+      (unless (equal digest (secure-hash 'sha256 (current-buffer)))
+        (signal 'file-error (list "Checkpoint verification failed at byte" start))))))
+
 (defun gptel-runner-store--commit (coordinator)
   "Commit COORDINATOR's completed temporary snapshot atomically."
   (let* ((writer (gptel-runner-store--coordinator-writer coordinator))
@@ -840,18 +896,21 @@ The result is one of `clean', `pending', `writing', or `error'."
          (revision (gptel-runner-store--writer-revision writer))
          (file (gptel-runner-store--writer-file writer))
          (notify (gptel-runner-store--writer-notify writer)))
-    (gptel-runner-store--flush-parts writer)
+    (unless (and (null (gptel-runner-store--writer-checks writer))
+                 (> (gptel-runner-store--writer-bytes writer) 0)
+                 (equal (gptel-runner-store--writer-bytes writer)
+                        (file-attribute-size
+                         (file-attributes (gptel-runner-store--writer-temporary writer)))))
+      (signal 'file-error '("Incomplete or oversized checkpoint")))
     (set-file-modes (gptel-runner-store--writer-temporary writer) #o600)
     (rename-file (gptel-runner-store--writer-temporary writer) file t)
     (setf (gptel-runner-store--coordinator-writer coordinator) nil
           (gptel-runner-store--coordinator-saved-revision coordinator)
           revision
+          (gptel-runner-store--coordinator-retries coordinator) 0
           (gptel-runner-store--coordinator-error coordinator) nil)
     (if (< revision (gptel-runner-store--coordinator-revision coordinator))
-        (progn
-          (setf (gptel-runner-store--coordinator-state coordinator) 'pending
-                (gptel-runner-store--coordinator-urgent coordinator) t)
-          (gptel-runner-store--schedule-begin coordinator 0))
+        (gptel-runner-store--schedule-pending coordinator)
       (setf (gptel-runner-store--coordinator-state coordinator) 'clean))
     (condition-case nil
         (gptel-runner--emit run 'snapshot-saved nil nil
@@ -880,7 +939,13 @@ When DRAIN is non-nil, finish all remaining work synchronously."
                (gptel-runner-store--serialize-token token))))
           (setq processed t))
         (gptel-runner-store--flush-parts writer)
-        (if (gptel-runner-store--writer-tokens writer)
+        (while (and (not (gptel-runner-store--writer-tokens writer))
+                    (gptel-runner-store--writer-checks writer)
+                    (or drain (not processed) (< (float-time) deadline)))
+          (gptel-runner-store--verify-part writer)
+          (setq processed t))
+        (if (or (gptel-runner-store--writer-tokens writer)
+                (gptel-runner-store--writer-checks writer))
             (gptel-runner-store--schedule-slice coordinator)
           (gptel-runner-store--commit coordinator)))
     (error (gptel-runner-store--fail coordinator err))))
@@ -888,9 +953,16 @@ When DRAIN is non-nil, finish all remaining work synchronously."
 (defun gptel-runner-store--begin (coordinator)
   "Begin an incremental snapshot for COORDINATOR's latest revision."
   (gptel-runner-store--cancel-timer coordinator)
+  ;; Changes during capture or serialization have their own debounce window.
+  (setf (gptel-runner-store--coordinator-state coordinator) 'writing
+        (gptel-runner-store--coordinator-deadline coordinator) nil
+        (gptel-runner-store--coordinator-due coordinator) nil)
   (condition-case err
       (let* ((run (gptel-runner-store--coordinator-run coordinator))
              (file (gptel-runner-store--coordinator-file coordinator))
+             (revision (gptel-runner-store--coordinator-revision coordinator))
+             (notify (prog1 (gptel-runner-store--coordinator-notify coordinator)
+                       (setf (gptel-runner-store--coordinator-notify coordinator) nil)))
              (directory (file-name-directory file))
              ;; An exporter can fail.  Capture before allocating a temp file.
              (tokens (gptel-runner-store--snapshot-tokens run)))
@@ -898,17 +970,14 @@ When DRAIN is non-nil, finish all remaining work synchronously."
         (setf
          (gptel-runner-store--coordinator-writer coordinator)
          (gptel-runner-store--writer-create
-          :revision (gptel-runner-store--coordinator-revision coordinator)
+          :revision revision
           :file file
           :temporary
           (make-temp-file (expand-file-name ".gptel-runner-" directory)
                           nil ".snapshot")
           :tokens tokens
-          :notify (gptel-runner-store--coordinator-notify coordinator))
-         (gptel-runner-store--coordinator-state coordinator) 'writing
-         (gptel-runner-store--coordinator-error coordinator) nil
-         (gptel-runner-store--coordinator-urgent coordinator) nil
-         (gptel-runner-store--coordinator-notify coordinator) nil)
+          :notify notify)
+         (gptel-runner-store--coordinator-error coordinator) nil)
         (gptel-runner-store--schedule-slice coordinator))
     (error (gptel-runner-store--fail coordinator err))))
 
@@ -917,6 +986,29 @@ When DRAIN is non-nil, finish all remaining work synchronously."
   (gptel-runner-store--cancel-timer coordinator)
   (setf (gptel-runner-store--coordinator-timer coordinator)
         (run-at-time delay nil #'gptel-runner-store--begin coordinator)))
+
+(defun gptel-runner-store--schedule-pending (coordinator)
+  "Start COORDINATOR's next generation when due, or now if overdue."
+  (setf (gptel-runner-store--coordinator-state coordinator) 'pending)
+  (gptel-runner-store--schedule-begin
+   coordinator (max 0 (- (gptel-runner-store--coordinator-due coordinator)
+                         (float-time)))))
+
+(defun gptel-runner-store--debounce (coordinator immediate)
+  "Schedule COORDINATOR's next generation, bypassing delays if IMMEDIATE."
+  (let* ((now (float-time))
+         (deadline (or (gptel-runner-store--coordinator-deadline coordinator)
+                       (+ now (max 0 gptel-runner-checkpoint-max-delay))))
+         (due (if immediate now
+                (min deadline (+ now (max 0 gptel-runner-checkpoint-delay)))))
+         (previous (gptel-runner-store--coordinator-due coordinator)))
+    ;; Never replace an already runnable timer or keep rearming the same
+    ;; deadline.  A stream can continue to arrive even as the timer falls due.
+    (unless (and previous (or (<= previous now) (= previous due)))
+      (setf (gptel-runner-store--coordinator-deadline coordinator) deadline
+            (gptel-runner-store--coordinator-due coordinator) due)
+      (unless (eq (gptel-runner-store--coordinator-state coordinator) 'writing)
+        (gptel-runner-store--schedule-pending coordinator)))))
 
 (defun gptel-runner-store--queue (run file immediate notify)
   "Queue RUN for FILE, honoring IMMEDIATE and user NOTIFY flags."
@@ -928,29 +1020,36 @@ When DRAIN is non-nil, finish all remaining work synchronously."
         (gptel-runner-run-options run)
         (plist-put (gptel-runner-run-options run) :persist t))
   (let* ((coordinator (gptel-runner-store--coordinator run))
-         (already-queued
-          (memq (gptel-runner-store--coordinator-state coordinator)
-                '(pending writing))))
+         (state (gptel-runner-store--coordinator-state coordinator))
+         (retrying (and (eq state 'error)
+                        (gptel-runner-store--coordinator-timer coordinator))))
     (setf (gptel-runner-store--coordinator-file coordinator) file
           (gptel-runner-store--coordinator-notify coordinator)
           (or notify (gptel-runner-store--coordinator-notify coordinator)))
     (cl-incf (gptel-runner-store--coordinator-revision coordinator))
-    (when immediate
-      (setf (gptel-runner-store--coordinator-urgent coordinator) t))
-    (unless (eq (gptel-runner-store--coordinator-state coordinator) 'writing)
-      (setf (gptel-runner-store--coordinator-state coordinator) 'pending)
-      (gptel-runner-store--schedule-begin
-       coordinator
-       (if (gptel-runner-store--coordinator-urgent coordinator)
-           0
-         (max 0 gptel-runner-checkpoint-delay))))
-    (unless already-queued
-      (gptel-runner--emit
-       run 'snapshot-save-queued nil nil
-       (list :file file
-             :revision (gptel-runner-store--coordinator-revision coordinator)
-             :immediate immediate)))
+    ;; Edits during backoff are included in the retry, without moving it.
+    (unless (and retrying (not immediate))
+      (when (or notify (and (eq state 'error) (not retrying)))
+        (setf (gptel-runner-store--coordinator-retries coordinator) 0))
+      (gptel-runner-store--debounce coordinator immediate)
+      (unless (memq state '(pending writing))
+        (gptel-runner--emit
+         run 'snapshot-save-queued nil nil
+         (list :file file
+               :revision (gptel-runner-store--coordinator-revision coordinator)
+               :immediate immediate))))
     file))
+
+(defun gptel-runner-store--checkpoint-event (event)
+  "Queue an immediate checkpoint for a run start or completed node EVENT."
+  (when (memq (gptel-runner-event-type event)
+              '(run-started node-succeeded node-failed node-blocked
+                node-stalled node-cancelled node-skipped))
+    (when-let* ((run (gptel-runner-find-run (gptel-runner-event-run-id event))))
+      (gptel-runner--checkpoint run t))))
+
+;; Let job workers assign their snapshot path before queuing the first save.
+(add-hook 'gptel-runner-event-hook #'gptel-runner-store--checkpoint-event 90)
 
 (defun gptel-runner-schedule-save (run &optional immediate)
   "Queue an automatic snapshot of RUN.
@@ -973,13 +1072,10 @@ is reported through a `snapshot-saved' event; failures use `snapshot-error'."
   "Synchronously commit COORDINATOR's latest queued revision."
   (when (gptel-runner-store--unsaved-p coordinator)
     (gptel-runner-store--cancel-timer coordinator)
-    (gptel-runner-store--delete-temporary
-     (gptel-runner-store--coordinator-writer coordinator))
-    (setf (gptel-runner-store--coordinator-writer coordinator) nil
-          (gptel-runner-store--coordinator-state coordinator) 'pending)
+    (gptel-runner-store--discard-writer coordinator)
     (gptel-runner-store--begin coordinator)
-    (gptel-runner-store--cancel-timer coordinator)
     (when (gptel-runner-store--coordinator-writer coordinator)
+      (gptel-runner-store--cancel-timer coordinator)
       (gptel-runner-store--write-slice coordinator t))))
 
 (defun gptel-runner-store-flush-pending ()
