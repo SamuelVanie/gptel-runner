@@ -1010,35 +1010,69 @@ All owner replacement, reclamation, and release must use this guard."
                   (funcall function))))))
       (when (file-exists-p file) (delete-file file)))))
 
-(defun gptel-runner-jobs--lock (directory owner)
-  "Try to acquire lock DIRECTORY for OWNER; return non-nil on success.
-Only a provably dead local owner is reclaimed.  Heartbeats are not leases.
-Missing or unreadable owner records remain busy, including initialization
-interrupted before owner publication."
+(defun gptel-runner-jobs--publish-lock (directory owner)
+  "Publish a new lock DIRECTORY for OWNER while holding its guard.
+A crash before the rename leaves only a private, ignored staging directory."
+  (let ((stage (make-temp-file
+                (expand-file-name ".lock-" (file-name-directory directory)) t)))
+    (unwind-protect
+        (progn
+          (gptel-runner-jobs--write (expand-file-name "owner.el" stage) owner)
+          (rename-file stage directory))
+      (when (file-directory-p stage) (delete-directory stage t)))))
+
+(defun gptel-runner-jobs--try-lock (directory owner)
+  "Try to acquire lock DIRECTORY for OWNER without blocking.
+Return `acquired', `live' or `unknown', or nil if the guard was busy.
+Only a provably dead local owner is reclaimed.  Heartbeats are not leases."
   (setq directory (directory-file-name (expand-file-name directory)))
+  (unless (and (stringp (plist-get owner :token))
+               (eq (gptel-runner-jobs--lock-owner-state owner) 'live))
+    (signal 'file-error (list "Cannot verify new lock owner" directory)))
   (gptel-runner-jobs--with-lock-guard
    directory
    (lambda ()
-     (unless (file-symlink-p directory)
-       (let* ((file (expand-file-name "owner.el" directory))
-              (exists (file-exists-p directory))
-              (previous (and exists
-                             (ignore-errors (gptel-runner-jobs--read file)))))
-         (when (or (not exists)
-                   (and (file-directory-p directory)
-                        (eq (gptel-runner-jobs--lock-owner-state previous) 'dead)))
-           (when exists (delete-directory directory t))
-           (make-directory directory)
-           (condition-case err
-               (progn
-                 (set-file-modes directory #o700)
-                 (gptel-runner-jobs--write file owner)
-                 t)
-             (error
-              ;; Still under the guard: no worker could have acquired this
-              ;; unpublished reservation.  Roll back a caught write failure.
-              (ignore-errors (delete-directory directory t))
-              (signal (car err) (cdr err))))))))))
+     (let ((file (expand-file-name "owner.el" directory)))
+       (cond
+        ((file-symlink-p directory) 'unknown)
+        ((not (file-exists-p directory))
+         (gptel-runner-jobs--publish-lock directory owner)
+         'acquired)
+        ((or (not (file-directory-p directory)) (file-symlink-p file)) 'unknown)
+        (t
+         (pcase (gptel-runner-jobs--lock-owner-state
+                 (ignore-errors (gptel-runner-jobs--read file)))
+           ('dead
+            ;; Keep the old identity recoverable until its atomic replacement.
+            (gptel-runner-jobs--write file owner)
+            'acquired)
+           ('live 'live)
+           (_ 'unknown))))))))
+
+(defun gptel-runner-jobs--lock (directory owner)
+  "Try to acquire lock DIRECTORY for OWNER; return non-nil on success."
+  (eq (gptel-runner-jobs--try-lock directory owner) 'acquired))
+
+(defun gptel-runner-jobs--reserve-job-lock (directory owner)
+  "Claim job lock DIRECTORY for OWNER, returning nil only for a live owner.
+Retry brief guard contention, then signal if ownership cannot be checked."
+  (let ((deadline (+ (float-time) 0.25)) result)
+    (while (and (not (setq result (gptel-runner-jobs--try-lock directory owner)))
+                (< (float-time) deadline))
+      (sleep-for 0.005))
+    (pcase result
+      ('acquired t)
+      ('live nil)
+      ('unknown (signal 'file-error (list "Cannot verify job lock owner" directory)))
+      (_ (signal 'file-error (list "Job lock control is busy; retry launch" directory))))))
+
+(defun gptel-runner-jobs--retire-lock (directory)
+  "Remove verified lock DIRECTORY while holding its guard.
+Withdraw the entire lock before cleanup can interrupt removal of its owner."
+  (let ((retired (expand-file-name (concat ".retired-" (gptel-runner-jobs--id))
+                                   (file-name-directory directory))))
+    (rename-file directory retired)
+    (delete-directory retired t)))
 
 (defun gptel-runner-jobs--unlock (directory token)
   "Release lock DIRECTORY only when it still belongs to TOKEN.
@@ -1062,7 +1096,7 @@ contention signals a file error instead of silently abandoning the lock."
                      (cons
                       t (when (and (stringp token)
                                    (equal token (plist-get owner :token)))
-                          (delete-directory directory t)
+                          (gptel-runner-jobs--retire-lock directory)
                           t)))))))
          (< (float-time) deadline))
       (sleep-for 0.005))
@@ -1118,24 +1152,36 @@ LAUNCHER defaults to the configured detached launcher; the CLI uses `direct'."
          (directory (gptel-runner-jobs--mkdir
                      (expand-file-name (concat "runs/" id) (gptel-runner-jobs--root))))
          (owner (gptel-runner-jobs--owner token id))
-         (claimed (gptel-runner-jobs--lock
-                   (gptel-runner-jobs--job-lock (plist-get job :id)) owner))
+         (lock (gptel-runner-jobs--job-lock (plist-get job :id)))
          (record (list :format 'runner-invocation :version gptel-runner-jobs--version
                        :id id :root (gptel-runner-jobs--root) :directory directory
                        :job-id (plist-get job :id) :job job :epoch 1
                        :workflow (plist-get job :workflow) :trigger trigger
                        :launcher (or launcher (gptel-runner-jobs--launcher))
-                       :created-at (float-time) :worker owner
-                       :worker-state (if claimed 'starting 'exited)
-                       :phase (if claimed 'starting 'closed)
-                       :state (if claimed 'starting 'skipped)
-                       :reason (unless claimed 'overlap))))
-    (condition-case err
-        (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file record) record)
-      (error
-       (when claimed (gptel-runner-jobs--unlock
-                      (gptel-runner-jobs--job-lock (plist-get job :id)) token))
-       (signal (car err) (cdr err))))))
+                       :created-at (float-time) :worker owner))
+         claimed failure published)
+    (unwind-protect
+        (progn
+          (condition-case err
+              (setq claimed (gptel-runner-jobs--reserve-job-lock lock owner))
+            (file-error (setq failure err)))
+          (setq record
+                (nconc record
+                       (list :worker-state (if claimed 'starting 'exited)
+                             :phase (if claimed 'starting 'closed)
+                             :state (cond (claimed 'starting) (failure 'startup-error) (t 'skipped))
+                             :reason (unless (or claimed failure) 'overlap))))
+          (when failure
+            (setq record (plist-put record :error (error-message-string failure))))
+          (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file record) record)
+          ;; Preserve the failure in history and return a nonzero CLI status.
+          (when failure (signal (car failure) (cdr failure)))
+          (setq published t)
+          record)
+      ;; A quit can interrupt acquisition just after its atomic rename, before
+      ;; it even returns.  Unlock checks our unique token under the guard.
+      (unless published
+        (ignore-errors (gptel-runner-jobs--unlock lock token))))))
 
 (defun gptel-runner-jobs--owned-manifest (invocation)
   "Return the durable manifest matching INVOCATION's epoch and token.
@@ -1273,7 +1319,7 @@ adoption writes the job lock before publishing the new manifest owner."
                                        (equal reservation owner))))))
                 ;; Revoke admission before publishing closed.  A late child
                 ;; must pass this guard and the control lock to adopt.
-                (when (equal token reserved-token) (delete-directory lock t))
+                (when (equal token reserved-token) (gptel-runner-jobs--retire-lock lock))
                 (gptel-runner-jobs--close-failed
                  fresh 'startup-error
                  (or (plist-get fresh :error)
@@ -1467,7 +1513,7 @@ pending and future tools across the entire live run."
              (let* ((token (gptel-runner-jobs--id))
                     (owner (gptel-runner-jobs--owner token (plist-get invocation :id)))
                     (lock (gptel-runner-jobs--job-lock (plist-get invocation :job-id))))
-               (unless (gptel-runner-jobs--lock lock owner)
+               (unless (gptel-runner-jobs--reserve-job-lock lock owner)
                  (error "Another invocation of this job is active"))
                (setq invocation (plist-put invocation :worker owner)
                      invocation (plist-put invocation :epoch (1+ (plist-get invocation :epoch)))
