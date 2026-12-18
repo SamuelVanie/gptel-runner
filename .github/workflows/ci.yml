@@ -21,6 +21,9 @@ jobs:
       - run: make package-lint EMACS="emacs -L .packages/package-lint"
 
   gptel-stable:
+    # Compile Runner's menus with the same Transient that will load them.
+    env:
+      EMACS: emacs -L .packages/transient/lisp
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +36,8 @@ jobs:
           version: '30.2'
       - run: mkdir -p .packages
       - run: git clone --depth 1 --branch v0.9.9.6 https://github.com/karthink/gptel.git .packages/gptel
+      # Emacs 30.2 bundles Transient 0.7.2.2.  gptel requires 0.7.8.
+      - run: git clone --depth 1 --branch v0.7.8 https://github.com/magit/transient.git .packages/transient
       - name: Test the compiled adapter and recovery with plain gptel
         if: matrix.setup == 'plain'
         run: make compile integration-test INTEGRATION_LOAD_PATH="-L .packages/gptel"
@@ -46,10 +51,12 @@ jobs:
         run: |
           sudo systemctl start "user@$(id -u).service"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          emacs -Q --batch -L . -L .packages/gptel -l test/gptel-runner-native-schedule-integration.el -f ert-run-tests-batch-and-exit
+          emacs -Q --batch -L . -L .packages/gptel -L .packages/transient/lisp -l test/gptel-runner-native-schedule-integration.el -f ert-run-tests-batch-and-exit
 
   gptel-master-warning:
     continue-on-error: true
+    env:
+      EMACS: emacs -L .packages/transient/lisp
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +65,7 @@ jobs:
           version: '30.2'
       - run: mkdir -p .packages
       - run: git clone --depth 1 https://github.com/karthink/gptel.git .packages/gptel
+      - run: git clone --depth 1 --branch v0.7.8 https://github.com/magit/transient.git .packages/transient
       - run: make integration-test INTEGRATION_LOAD_PATH="-L .packages/gptel"
       - run: git clone --depth 1 https://github.com/SamuelVanie/gptel-agent.git .packages/gptel-agent
       - run: make agent-test INTEGRATION_LOAD_PATH="-L .packages/gptel -L .packages/gptel-agent"

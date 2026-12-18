@@ -71,11 +71,13 @@ fail the build.
 
 To exercise the real gptel request handlers with simulated replies, point
 Emacs at local source checkouts. CI uses gptel v0.9.9.6 and the
-[companion Agent](https://github.com/SamuelVanie/gptel-agent).
+[companion Agent](https://github.com/SamuelVanie/gptel-agent). On Emacs
+30.2, add `EMACS="emacs -L ../transient/lisp"` to both commands to build
+and test with [Transient v0.7.8](https://github.com/magit/transient/tree/v0.7.8).
 
 ```sh
-make integration-test INTEGRATION_LOAD_PATH="-L ../gptel"
-make agent-test INTEGRATION_LOAD_PATH="-L ../gptel -L ../gptel-agent"
+make compile integration-test INTEGRATION_LOAD_PATH="-L ../gptel"
+make compile agent-test INTEGRATION_LOAD_PATH="-L ../gptel -L ../gptel-agent"
 ```
 
 The first command tests plain gptel when only gptel is on the load path.
