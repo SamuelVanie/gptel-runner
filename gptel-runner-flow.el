@@ -117,8 +117,13 @@ Optional `:id' and inherited `:context' work as on other composite nodes."
 (defun gptel-runner-finalize (&rest properties)
   "Return a run finalization wrapper described by PROPERTIES.
 This node must be the workflow root.  `:body' and `:finally' are required
-workflow nodes.  The finalizer runs after success, failure, blocked/stalled
-outcomes, and budget exhaustion, with access to the same run and blackboard.
+workflow nodes.  The finalizer runs after success, ordinary failure, and
+blocked or stalled outcomes.  `:on-budget-exhausted' defaults to `defer':
+when the body needs a run or repeat limit extended, fail the run immediately
+and skip the finalizer.  Extending the run makes the finalizer eligible again
+for the next body outcome.  Use `finalize' to publish partial results even
+when the body exhausts a limit.
+The finalizer shares the same run and blackboard.
 It has its own required positive finite `:max-duration', plus finite
 `:max-calls' and `:max-requests' allowances, each defaulting to 1 (0 is valid).
 `:on-cancel' is `skip' by default; `finalize' explicitly enables finalization
@@ -503,7 +508,11 @@ or directories to remain available.  New execution checks its own inputs."
                      (user-error "Finalization node %S needs a finite nonnegative %S" id key))))
                (unless (memq (or (plist-get props :on-cancel) 'skip)
                              '(skip finalize))
-                 (user-error "Finalization node %S has invalid :on-cancel" id)))
+                 (user-error "Finalization node %S has invalid :on-cancel" id))
+               (when (and (plist-member props :on-budget-exhausted)
+                          (not (memq (plist-get props :on-budget-exhausted)
+                                     '(defer finalize))))
+                 (user-error "Finalization node %S has invalid :on-budget-exhausted" id)))
               ('elisp
                (unless (functionp (plist-get props :function))
                  (user-error "Elisp node %S needs a :function" id))
@@ -1126,7 +1135,8 @@ Return the new history entry, or nil when NODE does not collect history."
          (iterate (resume-body)
            (if (>= (gptel-runner-iteration run (gptel-runner-node-id node))
                    maximum)
-               (finish 'failed (list :type 'iteration-budget :max maximum))
+               (finish 'failed (list :type 'iteration-budget :max maximum
+                                     :node-id (gptel-runner-node-id node)))
              (unless resume-body (gptel-runner--reset-subtree run body))
              ;; Partial outputs can already satisfy :until.  Keep the same
              ;; checkpoint as a targeted retry until the iteration commits.
@@ -1396,8 +1406,18 @@ Return the new history entry, or nil when NODE does not collect history."
      (let* ((root (gptel-runner--source-root run))
             (props (gptel-runner-node-properties root))
             (finalizer (plist-get props :finally))
-            (skip (and (eq state 'cancelled)
-                       (not (eq (plist-get props :on-cancel) 'finalize)))))
+            (skip (cond
+                   ((and (eq state 'cancelled)
+                         (not (eq (plist-get props :on-cancel) 'finalize)))
+                    'run-cancelled)
+                   ((and (eq state 'failed)
+                         (eq (gptel-runner--option :on-budget-exhausted props nil 'defer)
+                             'defer)
+                         (or (and (listp value)
+                                  (eq (plist-get value :type) 'iteration-budget))
+                             (gptel-runner--failure-budget-kinds
+                              run (plist-get props :body) value)))
+                    'budget-exhausted))))
        (gptel-runner--quiesce-finalization run (plist-get props :body) state value)
        (setf (gptel-runner-run-finalization run)
              (list :phase (if skip 'complete 'finalizing)
@@ -1406,12 +1426,12 @@ Return the new history entry, or nil when NODE does not collect history."
                    :body-duration (gptel-runner-run-duration-remaining run)))
        (if skip
            (progn
-             (gptel-runner--skip-subtree run finalizer 'run-cancelled)
+             (gptel-runner--skip-subtree run finalizer skip)
              (setf (gptel-runner-run-finalization run)
                    (plist-put (gptel-runner-run-finalization run) :result
-                              '(:state skipped :value run-cancelled)))
+                              (list :state 'skipped :value skip)))
              (gptel-runner--set-node-state run root state value)
-             (gptel-runner--emit run 'finalization-skipped root nil 'run-cancelled)
+             (gptel-runner--emit run 'finalization-skipped root nil skip)
              (gptel-runner--terminalize-run run state value))
          (setf (gptel-runner-run-budget run)
                (gptel-runner-budget-create
@@ -1842,24 +1862,28 @@ and finalizers with a separate budget."
                            (gptel-runner--provider-failure-p run child)))
                     (gptel-runner-node-children node))))))))
 
-(defun gptel-runner--exhausted-budget-kinds (run)
-  "Return run-level budget kinds exhausted by failed RUN.
-For snapshots written before terminal data was retained, infer exhaustion from
-finite limits whose accounting has reached the limit."
-  (let* ((failure (gptel-runner--terminal-failure-data run))
-         (type (and (listp failure) (plist-get failure :type)))
-         (at-limit (gptel-runner--budget-kinds-at-limit run)))
+(defun gptel-runner--failure-budget-kinds (run node failure)
+  "Return the limits requiring extension for NODE's FAILURE in RUN."
+  (let ((type (and (listp failure) (plist-get failure :type)))
+        (at-limit (gptel-runner--budget-kinds-at-limit run)))
     (cond
      ((eq type 'budget)
       (delete-dups (cons (plist-get failure :kind) at-limit)))
      ;; The compact snapshot classification can be just `other'.  Node
      ;; outcomes preserve the provider diagnosis even after a worker exits.
      ((and (or (memq 'calls at-limit) (memq 'requests at-limit))
-           (gptel-runner-run-workflow run)
-           (gptel-runner--provider-failure-p run (gptel-runner--source-root run)))
-      at-limit)
-     (failure nil)
-     (t at-limit))))
+           node (gptel-runner--provider-failure-p run node))
+      at-limit))))
+
+(defun gptel-runner--exhausted-budget-kinds (run)
+  "Return run-level budget kinds exhausted by failed RUN.
+For snapshots written before terminal data was retained, infer exhaustion from
+finite limits whose accounting has reached the limit."
+  (if-let* ((failure (gptel-runner--terminal-failure-data run)))
+      (gptel-runner--failure-budget-kinds
+       run (and (gptel-runner-run-workflow run) (gptel-runner--source-root run))
+       failure)
+    (gptel-runner--budget-kinds-at-limit run)))
 
 (defun gptel-runner--extension-for-kind
     (kind additional-requests additional-calls additional-duration)

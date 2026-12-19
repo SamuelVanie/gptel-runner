@@ -59,7 +59,7 @@
         (gptel-runner-fake-queue driver 'worker '(:value "partial") '(:value "published"))
         (let* ((run (gptel-runner-start
                      (gptel-runner-finalize
-                      :max-duration 30
+                      :max-duration 30 :on-budget-exhausted 'finalize
                       :body (gptel-runner-sequence
                              (gptel-runner-finalize-test--agent 'first)
                              (gptel-runner-finalize-test--agent 'second))
@@ -75,6 +75,99 @@
           (should (= (gptel-runner-budget-calls (plist-get record :budget)) 1))
           (should (= (gptel-runner-budget-requests (plist-get record :budget)) 1)))))))
 
+(ert-deftest gptel-runner-finalize-default-defers-until-run-budget-is-extended ()
+  (gptel-runner-elisp-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (dolist (kind '(requests calls duration))
+      (let ((driver (gptel-runner-fake-driver-create)) (callbacks 0))
+        (gptel-runner-fake-queue driver 'worker '(:value "partial"))
+        (when (eq kind 'duration)
+          (gptel-runner-fake-queue driver 'worker '(:manual t)))
+        (gptel-runner-fake-queue driver 'worker '(:value "done") '(:value "published"))
+        (let ((run (gptel-runner-start
+                    (gptel-runner-finalize
+                     :max-duration 30
+                     :body (gptel-runner-sequence
+                            (gptel-runner-finalize-test--agent 'first)
+                            (gptel-runner-finalize-test--agent 'second))
+                     :finally (gptel-runner-finalize-test--agent 'publication))
+                    :driver driver :max-duration 10
+                    :max-requests (if (eq kind 'requests) 1 5)
+                    :max-calls (if (eq kind 'calls) 1 5)
+                    :callback (lambda (_run) (cl-incf callbacks)))))
+          (when (eq kind 'duration)
+            (gptel-runner--duration-expired run (gptel-runner-run-generation run)))
+          (let ((record (gptel-runner-finalization-outcome run))
+                (failure (gptel-runner-run-terminal-data run)))
+            (should (eq (gptel-runner-run-state run) 'failed))
+            (should (eq (plist-get failure :kind) kind))
+            (should (eq (plist-get record :phase) 'complete))
+            (should (equal (plist-get record :body) (list :state 'failed :value failure)))
+            (should (equal (plist-get record :result)
+                           '(:state skipped :value budget-exhausted)))
+            (should (eq (gptel-runner-node-state run 'publication) 'skipped))
+            (should (= callbacks 1)))
+          (pcase kind
+            ('requests (gptel-runner-extend run :additional-requests 1))
+            ('calls (gptel-runner-extend run :additional-calls 1))
+            ('duration (gptel-runner-extend run :additional-duration 10)))
+          (should (eq (gptel-runner-run-state run) 'succeeded))
+          (should (equal (gptel-runner-get run 'first) "partial"))
+          (should (equal (gptel-runner-get run 'second) "done"))
+          (should (equal (gptel-runner-get run 'publication) "published"))
+          (should (= callbacks 1)))))))
+
+(ert-deftest gptel-runner-finalize-defers-provider-failure-only-at-limit ()
+  (gptel-runner-elisp-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (dolist (limit '(1 2))
+      (let ((driver (gptel-runner-fake-driver-create)))
+        (gptel-runner-fake-queue driver 'worker '(:status permanent :value "offline")
+                                 '(:value "published"))
+        (let ((run (gptel-runner-start
+                    (gptel-runner-finalize
+                     :max-duration 30 :on-budget-exhausted 'defer
+                     :body (gptel-runner-finalize-test--agent 'body)
+                     :finally (gptel-runner-finalize-test--agent 'publication))
+                    :driver driver :max-requests limit)))
+          (should (eq (gptel-runner-run-state run) 'failed))
+          (should (eq (plist-get (gptel-runner-run-terminal-data run) :type) 'permanent))
+          (should (eq (gptel-runner-node-state run 'publication)
+                      (if (= limit 1) 'skipped 'succeeded))))))))
+
+(ert-deftest gptel-runner-finalize-default-defers-until-repeat-limit-is-extended ()
+  (gptel-runner-elisp-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let ((driver (gptel-runner-fake-driver-create)))
+      (gptel-runner-fake-queue driver 'worker '(:value "revise") '(:value "pass")
+                               '(:value "delivered") '(:value "published"))
+      (gptel-runner-defworkflow deferred-report (:persist t)
+        (gptel-runner-finalize
+         :max-duration 30
+         :body (gptel-runner-sequence
+                (gptel-runner-repeat-until
+                 :id 'cycle :max 1
+                 :until (lambda (run) (equal (gptel-runner-get run 'review) "pass"))
+                 :body (gptel-runner-finalize-test--agent 'review))
+                (gptel-runner-finalize-test--agent 'deliver))
+         :finally (gptel-runner-finalize-test--agent 'publication)))
+      (let ((run (gptel-runner-start 'deferred-report :driver driver)))
+        (should (eq (gptel-runner-run-state run) 'failed))
+        (should (eq (plist-get (gptel-runner-run-terminal-data run) :type) 'iteration-budget))
+        (should (eq (gptel-runner-node-state run 'deliver) 'skipped))
+        (should (eq (gptel-runner-node-state run 'publication) 'skipped))
+        (should (= (length (gptel-runner-fake-driver-starts driver)) 1))
+        (gptel-runner-store-flush-run run)
+        (let ((file (gptel-runner-run-snapshot-file run)))
+          (gptel-runner-forget-run run)
+          (setq run (gptel-runner-load-run file nil driver)))
+        (should (eq (plist-get (gptel-runner-run-terminal-data run) :node-id) 'cycle))
+        (gptel-runner-extend-repeat run 'cycle 1)
+        (should (eq (gptel-runner-run-state run) 'succeeded))
+        (should (= (gptel-runner-iteration run 'cycle) 2))
+        (should (equal (gptel-runner-get run 'deliver) "delivered"))
+        (should (equal (gptel-runner-get run 'publication) "published"))))))
+
 (ert-deftest gptel-runner-finalize-duration-cancels-body-and-ignores-late-results ()
   (gptel-runner-elisp-test--isolated
     (gptel-runner-register-agent 'worker)
@@ -82,7 +175,7 @@
       (gptel-runner-fake-queue driver 'worker '(:manual t) '(:manual t))
       (let* ((run (gptel-runner-start
                    (gptel-runner-finalize
-                    :max-duration 30
+                    :max-duration 30 :on-budget-exhausted 'finalize
                     :body (gptel-runner-try
                            :body (gptel-runner-finalize-test--agent 'body)
                            :finally (gptel-runner-finalize-test--step
@@ -225,7 +318,8 @@
            (valid (list :body body :finally cleanup :max-duration 30)))
       (dolist (bad '((:max-duration nil) (:max-duration 0) (:max-duration 1.0e+INF)
                      (:max-calls nil) (:max-calls -1) (:max-requests 0.5)
-                     (:on-cancel always) (:body nil) (:finally ignore)))
+                     (:on-cancel always) (:on-budget-exhausted never)
+                     (:body nil) (:finally ignore)))
         (should-error (gptel-runner-start
                        (apply #'gptel-runner-finalize (append bad valid)))
                       :type 'user-error))
@@ -245,7 +339,7 @@
       (let* ((run
               (gptel-runner-start
                (gptel-runner-finalize
-                :max-duration 30
+                :max-duration 30 :on-budget-exhausted 'finalize
                 :body (gptel-runner-repeat-until
                        :id 'repeat :max 2 :progress-key (and stalled (lambda (_) 'same))
                        :collect-keys '(item) :save-history-as 'history
@@ -290,7 +384,7 @@
       (gptel-runner-fake-queue driver 'worker '(:manual t) '(:manual t))
       (gptel-runner-defworkflow publication ()
         (gptel-runner-finalize
-         :max-duration 30 :max-calls 3 :max-requests 3
+         :max-duration 30 :max-calls 3 :max-requests 3 :on-budget-exhausted 'finalize
          :body (gptel-runner-finalize-test--agent 'body)
          :finally (gptel-runner-finalize-test--agent 'publication)))
       (let ((run (gptel-runner-start 'publication :driver driver :max-duration 10)))
@@ -312,7 +406,7 @@
                                '(:value "body") '(:value "complete"))
       (let ((run (gptel-runner-start
                   (gptel-runner-finalize
-                   :max-duration 30
+                   :max-duration 30 :on-budget-exhausted 'finalize
                    :body (gptel-runner-finalize-test--agent 'body)
                    :finally (gptel-runner-finalize-test--agent 'publication))
                   :driver driver :max-calls 0 :max-requests 0)))
@@ -332,7 +426,7 @@
       (setq run
             (gptel-runner-start
              (gptel-runner-finalize
-              :max-duration 30
+              :max-duration 30 :on-budget-exhausted 'finalize
               :body (gptel-runner-agent-step
                      :id 'body :agent 'worker :prompt "body" :save-as 'body
                      :parser (lambda (value)

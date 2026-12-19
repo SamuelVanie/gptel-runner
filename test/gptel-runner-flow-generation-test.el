@@ -35,7 +35,7 @@ Invoke the duration callback explicitly, so no wall-clock sleep is needed."
       (let* ((run
               (gptel-runner-start
                (gptel-runner-finalize
-                :max-duration 60 :on-cancel 'finalize
+                :max-duration 60 :on-cancel 'finalize :on-budget-exhausted 'finalize
                 :body
                 (gptel-runner-flow-generation-test--node
                  site
@@ -189,7 +189,7 @@ Invoke the duration callback explicitly, so no wall-clock sleep is needed."
       (let ((run
              (gptel-runner-start
               (gptel-runner-finalize
-               :max-duration 60
+               :max-duration 60 :on-budget-exhausted 'finalize
                :body (gptel-runner-repeat-until
                       :max 2
                       :until (lambda (_run) (cl-incf until-calls) nil)

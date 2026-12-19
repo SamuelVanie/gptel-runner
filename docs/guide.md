@@ -491,10 +491,24 @@ Use stable node IDs and serializable outputs for durable checkpoints.
 
 ### Bounded run finalization
 
-Wrap the entire workflow in `gptel-runner-finalize` to publish partial results
-after success, failure, blocked/stalled outcomes, or exhaustion of duration,
-request, call, or repeat limits. Its `:body` and `:finally` are ordinary
-workflow nodes; the wrapper must be the workflow root.
+Wrap the entire workflow in `gptel-runner-finalize` to publish results
+after success, failure, or a blocked or stalled outcome. The wrapper must
+be the workflow root. Its `:body` and `:finally` are ordinary workflow nodes.
+
+When the body exhausts a request, call, duration, or repeat limit, Runner
+immediately marks the run failed, skips the finalizer without spending its
+allowance, and preserves the checkpoint. This default
+(`:on-budget-exhausted 'defer`) also applies to a provider failure that
+consumes the last available call or request.
+
+Use `? b` in the local dashboard to increase the limit and resume. The
+finalizer runs after the resumed body finishes unless it exhausts a limit
+again. A successful last attempt still counts as success.
+
+To publish a partial report on every budget failure, set
+`:on-budget-exhausted 'finalize` on the root wrapper. This opts into the
+previous behavior. The finalizer uses its own allowance and the run keeps
+the original failure.
 
 ```elisp
 (gptel-runner-start
@@ -504,6 +518,7 @@ workflow nodes; the wrapper must be the workflow root.
   :max-duration 30               ; separate finalizer allowance, required
   :max-calls 0                   ; this finalizer only uses local Elisp
   :max-requests 0
+  :on-budget-exhausted 'finalize  ; publish partial results on exhaustion
   :on-cancel 'finalize            ; opt in; default is 'skip
   :finally
   (gptel-runner-elisp-step
@@ -540,7 +555,8 @@ outcome**, even if the finalizer fails, expires, or is cancelled. Inspect
 `gptel-runner-finalization-outcome`: `:body` and `:result` are separate
 `(:state STATE :value VALUE)` records, and `:phase` is `finalizing` or
 `complete`. A skipped finalizer has `:result (:state skipped :value
-run-cancelled)`. The record is nil until the body finishes. Budget records
+run-cancelled)` or `:result (:state skipped :value budget-exhausted)`.
+The record is nil until the body finishes. Budget records
 are `gptel-runner-budget` objects: `:body-budget` retains body accounting,
 while `:budget` records finalizer accounting after it runs. The ordinary run
 budget refers to the active phase and is restored to the body budget when
@@ -1124,8 +1140,11 @@ existing context for subsequent agent calls. Choose whether to keep, reset,
 or increase the budget. The background menu offers a budget reset, with
 `? b` available separately to increase limits.
 
-When the repeat node's own `:max` is exhausted instead, use the repeat-specific
-operation to add more iterations without losing its saved history:
+If a repeat reaches `:max` with `:until` still false, the repeat fails with
+`iteration-budget` and an enclosing sequence skips its remaining steps.
+The local dashboard shows the repeat limit on the failed run. Press `? b`
+to add iterations and optionally increase the run budgets at the same time.
+From Lisp, use `gptel-runner-extend-repeat` to keep the saved history.
 
 ```elisp
 (setq my-run

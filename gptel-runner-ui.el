@@ -28,6 +28,9 @@
 (declare-function gptel-runner-resume-run "gptel-runner-flow")
 (declare-function gptel-runner-continue "gptel-runner-flow")
 (declare-function gptel-runner-extend "gptel-runner-flow")
+(declare-function gptel-runner-extend-repeat "gptel-runner-flow")
+(declare-function gptel-runner--repeat-limit "gptel-runner-flow")
+(declare-function gptel-runner--terminal-failure-data "gptel-runner-flow")
 (declare-function gptel-runner--exhausted-budget-kinds "gptel-runner-flow")
 (declare-function gptel-runner-retry "gptel-runner-flow")
 (declare-function gptel-runner-rerun "gptel-runner-flow")
@@ -280,18 +283,49 @@ An elided value retains its complete unpropertized text as hover help."
                  (format "%d run%s" run-count (if (= run-count 1) "" "s"))
                  'face 'shadow))))))
 
+(defun gptel-runner-ui--exhausted-repeat (run)
+  "Return the ID of the repeat that exhausted its limit in failed RUN."
+  (when-let* (((eq (gptel-runner-run-state run) 'failed))
+              (failure (gptel-runner--terminal-failure-data run))
+              ((and (listp failure) (eq (plist-get failure :type) 'iteration-budget))))
+    (or (plist-get failure :node-id)
+        ;; Older checkpoints lack the ID.  A handled failure can leave
+        ;; another exhausted repeat behind, so don't guess if ambiguous.
+        (let ((matches
+               (gptel-runner-list-nodes
+                run (lambda (node)
+                      (and (eq (gptel-runner-node-kind node) 'repeat)
+                           (eq (gptel-runner-node-state run node) 'failed)
+                           (= (gptel-runner--repeat-limit run node)
+                              (gptel-runner-iteration run (gptel-runner-node-id node))
+                              (plist-get failure :max)))))))
+          (when (length= matches 1) (gptel-runner-node-id (car matches)))))))
+
 (defun gptel-runner-ui--request-recovery (run)
   "Offer the next dashboard action after RUN exhausts retries or a budget."
-  (when-let* (((eq (gptel-runner-run-state run) 'failed))
-              (workflow (gptel-runner-run-workflow run))
-              (root (gptel-runner-workflow-root workflow))
-              (failure (gptel-runner-node-error run root))
-              ((and (listp failure) (memq (plist-get failure :type)
-                                         '(request-error budget)))))
-    (propertize (if (gptel-runner--exhausted-budget-kinds run)
-                    "failed · ? b extend limits"
-                  "failed · retry with ? t")
-                'face 'error)))
+  (when (eq (gptel-runner-run-state run) 'failed)
+    (let* ((repeat (gptel-runner-ui--exhausted-repeat run))
+           (kinds (gptel-runner--exhausted-budget-kinds run))
+           (root (and (gptel-runner-run-workflow run) (gptel-runner--source-root run)))
+           (failure (and root (gptel-runner-node-error run root))))
+      (cond
+       ((or repeat kinds)
+        (propertize
+         (format "failed · %s limit · ? b"
+                 (if repeat "repeat"
+                   (pcase (car kinds)
+                     ('requests "request") ('calls "call") ('duration "time"))))
+         'face 'error
+         'help-echo
+         (concat (if repeat
+                     (format "Repeat %s reached %d iterations"
+                             repeat (gptel-runner-iteration run repeat))
+                   (format "Exhausted %s" (mapconcat #'symbol-name kinds ", ")))
+                 ". Use ? b to extend and resume.")))
+       ((and (listp failure) (eq (plist-get failure :type) 'iteration-budget))
+        (propertize "failed · repeat limit" 'face 'error))
+       ((and (listp failure) (eq (plist-get failure :type) 'request-error))
+        (propertize "failed · retry with ? t" 'face 'error))))))
 
 (defun gptel-runner-ui--run-entry (run)
   "Return the dashboard summary entry for RUN."
@@ -716,8 +750,11 @@ CALL may supply explicit provenance when this function is called from Lisp."
       (let ((state (gptel-runner-run-state run))
             (budget (gptel-runner-run-budget run)))
         (if (eq state 'failed)
-            (and (gptel-runner--exhausted-budget-kinds run) t)
+            (or (gptel-runner-ui--exhausted-repeat run)
+                (gptel-runner--exhausted-budget-kinds run))
           (and (memq state '(running paused))
+               (not (eq (plist-get (gptel-runner-run-finalization run) :phase)
+                        'finalizing))
                (or (gptel-runner-budget-max-requests budget)
                    (gptel-runner-budget-max-calls budget)
                    (gptel-runner-budget-max-duration budget))))))))
@@ -1225,8 +1262,9 @@ read a run from the current session."
     (gptel-runner-resume-run run (unless (string-empty-p feedback) feedback))
     (revert-buffer)))
 
-(defun gptel-runner-ui--budget-additions (run)
-  "Read and return finite budget additions for RUN as a keyword plist."
+(defun gptel-runner-ui--budget-additions (run &optional allow-empty)
+  "Read and return finite budget additions for RUN as a keyword plist.
+With ALLOW-EMPTY, an iteration increase alone is sufficient."
   (let* ((budget (gptel-runner-run-budget run))
          (requests
           (and (gptel-runner-budget-max-requests budget)
@@ -1244,7 +1282,7 @@ read a run from the current session."
       (setq additions (plist-put additions :additional-calls calls)))
     (when (and duration (> duration 0))
       (setq additions (plist-put additions :additional-duration duration)))
-    (unless additions
+    (unless (or additions allow-empty)
       (user-error "No finite budget was increased"))
     additions))
 
@@ -1319,12 +1357,17 @@ The node is rerun in the current workflow state, even for a historical call."
     (revert-buffer)))
 
 (defun gptel-runner-dashboard-extend-run ()
-  "Increase finite budgets for the active, paused, or exhausted run at point."
+  "Increase finite limits at point, resuming a budget-failed run.
+For an exhausted repeat, add iterations and optionally increase run budgets."
   (interactive)
   (let ((run (or (gptel-runner-ui--run-at-point)
                  (user-error "No run on this row"))))
-    (apply #'gptel-runner-extend run
-           (gptel-runner-ui--budget-additions run))
+    (if-let* ((repeat (gptel-runner-ui--exhausted-repeat run)))
+        (apply #'gptel-runner-extend-repeat run repeat
+               (read-number (format "Additional iterations for %s: " repeat) 1)
+               (gptel-runner-ui--budget-additions run t))
+      (apply #'gptel-runner-extend run
+             (gptel-runner-ui--budget-additions run)))
     (revert-buffer)
     (message "Extended limits for %s" (gptel-runner-run-id run))))
 

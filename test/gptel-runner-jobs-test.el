@@ -1286,6 +1286,7 @@
           (gptel-runner-defworkflow job-finalizer ()
             (gptel-runner-finalize
              :id 'run :max-duration 5 :max-calls 0 :max-requests 0
+             :on-budget-exhausted 'finalize
              :body (gptel-runner-sequence
                     :id 'body
                     (gptel-runner-elisp-step

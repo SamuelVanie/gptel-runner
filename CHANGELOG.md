@@ -2,6 +2,12 @@
 
 ## 0.1.0 - unreleased
 
+- `gptel-runner-finalize` now defers reporting by default when the body
+  exhausts a request, call, duration, or repeat limit. The run fails
+  immediately. Use `? b` on the local dashboard to extend the indicated
+  limit and resume. Workflows that need partial reports at exhaustion
+  can keep the previous behavior with `:on-budget-exhausted 'finalize`.
+
 - Retry interrupted streams even after HTTP 200. Keep completed tool
   results, discard unfinished tool proposals, and detect stalled Responses
   API tool arguments. The dashboard shows the failure, retry progress,

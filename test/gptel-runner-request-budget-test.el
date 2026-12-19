@@ -260,6 +260,7 @@
              (run (gptel-runner-start
                    (gptel-runner-finalize
                     :max-duration 30 :max-requests finalizer-limit
+                    :on-budget-exhausted 'finalize
                     :body (gptel-runner-agent-step
                            :id 'body :agent 'reader :prompt "Read")
                     :finally (gptel-runner-agent-step
