@@ -141,6 +141,30 @@
             (gptel-runner-abort-call call))
           (should-not held))))))
 
+(ert-deftest gptel-runner-writer-locks-follow-workspace-case-sensitivity ()
+  "Local scheduling and independent workers must agree about case aliases."
+  (gptel-runner-background-core-test--isolated
+    (let* ((gptel-runner-job-directory (make-temp-file "runner-locks-" t))
+           (gptel-runner-jobs--writer-locks (make-hash-table :test #'eq))
+           (node (gptel-runner-elisp-step :workspace-mode 'write :function #'ignore))
+           (first (gptel-runner-call-create :node node :workspace "/Work/Project/"))
+           (second (gptel-runner-call-create :node node :workspace "/work/project/"))
+           (run (gptel-runner-run-create :active-calls (list first) :active-count 1
+                                         :options '(:max-concurrency 2))))
+      (unwind-protect
+          (dolist (insensitive '(t nil))
+            ;; Exercise both kinds of volume on every test host.
+            (cl-letf (((symbol-function 'file-name-case-insensitive-p)
+                       (lambda (_path) insensitive)))
+              (should (eq (gptel-runner--can-start-p run second) (not insensitive)))
+              (should (gptel-runner-jobs--admit first))
+              (should (eq (gptel-runner-jobs--admit second) (not insensitive)))
+              (gptel-runner-jobs--release first)
+              (should (gptel-runner-jobs--admit second))
+              (gptel-runner-jobs--release second)
+              (should (equal (gptel-runner-call-workspace first) "/Work/Project/"))))
+        (delete-directory gptel-runner-job-directory t)))))
+
 (ert-deftest gptel-runner-background-interaction-rounds-do-not-resurface ()
   (require 'gptel-runner-jobs)
   (let* ((call (gptel-runner-call-create

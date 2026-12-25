@@ -1727,7 +1727,7 @@ Opaque runtime objects and circular references are represented by type."
       (gethash call gptel-runner-jobs--writer-locks)
       (let* ((directory (expand-file-name
                          (concat "locks/workspaces/"
-                                 (secure-hash 'sha256 (gptel-runner-call-workspace call)))
+                                 (secure-hash 'sha256 (gptel-runner--workspace-lock-key call)))
                          (gptel-runner-jobs--root)))
              (token (gptel-runner-jobs--id))
              (owner (gptel-runner-jobs--owner token (plist-get gptel-runner-jobs--invocation :id))))

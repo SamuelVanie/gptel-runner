@@ -866,6 +866,16 @@ If REQUEST-RESERVED, release the unsent attempt before recording expiry."
         (gptel-runner-agent-workspace-mode (gptel-runner-call-agent call)))
       'write))
 
+(defun gptel-runner--workspace-lock-key (call)
+  "Return the workspace identity used to serialize writers for CALL.
+Truenames resolve symlinks but can retain caller-supplied capitalization.
+Fold case only for the lock, leaving the actual directory name intact."
+  (let ((directory (gptel-runner-call-workspace call)))
+    (if (file-name-case-insensitive-p directory)
+        ;; The scheduler and batch workers can have different current buffers.
+        (with-case-table (standard-case-table) (downcase directory))
+      directory)))
+
 (defun gptel-runner--call-observe (call generation type data)
   "Record a TYPE driver observation for CALL at GENERATION using DATA."
   (when (and (= generation (gptel-runner-call-generation call))
@@ -1204,8 +1214,8 @@ Roll back acquisitions if any admission function refuses or signals."
            (not (cl-some
                  (lambda (active)
                    (and (gptel-runner--writer-p active)
-                        (equal (gptel-runner-call-workspace active)
-                               (gptel-runner-call-workspace call))))
+                        (equal (gptel-runner--workspace-lock-key active)
+                               (gptel-runner--workspace-lock-key call))))
                  (gptel-runner-run-active-calls run))))
        (gptel-runner--admit-call call)))
 
