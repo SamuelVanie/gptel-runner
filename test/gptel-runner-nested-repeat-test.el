@@ -133,7 +133,7 @@ optionally tracks inner progress.  Both loops collect the worker's result."
         (should (= (length (gptel-runner-fake-driver-starts driver)) 4))
         (should (= (gethash 'inner (gptel-runner-run-repeat-limits run)) 2))
         (should (= (plist-get (gptel-runner-node-properties
-                              (gptel-runner--find-node root 'inner)) :max) 1))
+                              (gptel-runner-find-node root 'inner)) :max) 1))
         (gptel-runner-nested-repeat-test--assert-history run)))))
 
 (ert-deftest gptel-runner-nested-repeat-extends-outer-with-fresh-inner ()

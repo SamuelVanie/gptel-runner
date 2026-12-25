@@ -118,10 +118,36 @@ On Windows the default is `gptel-runner-windows-scheduler-arguments'."
 (define-error 'gptel-runner-job-cleanup-error
   "Could not confirm that a background worker stopped")
 (define-error 'gptel-runner-job-storage-error "Background job storage failed")
-(defconst gptel-runner-jobs--operations
-  '(pause resume cancel retry rerun continue extend extend-repeat decision steer
-	  pause-call cancel-call feedback accept approve approve-all deny reject answer cancel-questions
-          revoke-outside auto-approve-tools))
+(defconst gptel-runner-jobs--command-schemas
+  '((pause)
+    (resume nil (:feedback))
+    (cancel)
+    (retry nil (:from-node :feedback))
+    (rerun nil (:reset-budget))
+    (continue (:observation)
+              (:context :reset-budget :additional-requests :additional-calls :additional-duration))
+    (extend nil (:additional-requests :additional-calls :additional-duration))
+    (extend-repeat (:node :additional-iterations)
+                   (:additional-requests :additional-calls :additional-duration))
+    (decision (:text) (:reason))
+    (steer (:call-id :call-epoch :generation :text))
+    (pause-call (:call-id :call-epoch))
+    (cancel-call (:call-id :call-epoch))
+    (feedback (:call-id :call-epoch :feedback))
+    (accept (:call-id :call-epoch) (:result))
+    (approve (:call-id :call-epoch :interaction-id) (:generation :allow-outside :allow-folder))
+    (approve-all (:call-id :call-epoch :generation :interaction-ids) (:allow-outside))
+    (deny (:call-id :call-epoch :generation :interaction-ids))
+    (reject (:call-id :call-epoch :interaction-id) (:generation))
+    (answer (:call-id :call-epoch :generation :interaction-id :answers))
+    (cancel-questions (:call-id :call-epoch :generation :interaction-id))
+    (revoke-outside (:call-id :call-epoch :generation))
+    (auto-approve-tools (:run-epoch :generation :enabled)))
+  "Worker commands as (OPERATION REQUIRED-KEYS OPTIONAL-KEYS).
+Omitted key lists are empty.  Both submission and execution check this schema.")
+
+(defconst gptel-runner-jobs--operations (mapcar #'car gptel-runner-jobs--command-schemas)
+  "Worker operations offered by the background action menu.")
 
 (defvar gptel-runner-headless nil)
 (defvar gptel-runner-interaction-hook nil)
@@ -175,18 +201,27 @@ On Windows the default is `gptel-runner-windows-scheduler-arguments'."
                     (error-message-string err))))
     (concat text "\n")))
 
-(defun gptel-runner-jobs--write (file data)
-  "Atomically replace private FILE with DATA read as Lisp data."
-  (let* ((text (gptel-runner-jobs--data-string data))
-         (directory (gptel-runner-jobs--mkdir (file-name-directory file)))
+(defun gptel-runner-jobs--replace-file (file text &optional coding)
+  "Atomically replace FILE in its existing directory with private TEXT.
+CODING defaults to UTF-8 with Unix line endings."
+  (let* ((directory (file-name-directory file))
          (temporary (make-temp-file (expand-file-name ".write-" directory))))
     (unwind-protect
-        (let ((coding-system-for-write 'utf-8-unix)
+        (let ((coding-system-for-write (or coding 'utf-8-unix))
               (write-region-inhibit-fsync nil))
           (set-file-modes temporary #o600)
           (write-region text nil temporary nil 'silent)
           (rename-file temporary file t))
-      (when (file-exists-p temporary) (delete-file temporary))))
+      (when (file-exists-p temporary) (delete-file temporary)))))
+
+(defun gptel-runner-jobs--write-record (file text)
+  "Write serialized TEXT to FILE inside the private job store."
+  (gptel-runner-jobs--mkdir (file-name-directory file))
+  (gptel-runner-jobs--replace-file file text))
+
+(defun gptel-runner-jobs--write (file data)
+  "Atomically replace private FILE with DATA read as Lisp data."
+  (gptel-runner-jobs--write-record file (gptel-runner-jobs--data-string data))
   data)
 
 (defun gptel-runner-jobs--read (file)
@@ -331,6 +366,24 @@ Resolve explicitly supplied relative paths against BASE."
   "Resolve a saved or configured preload VALUE, preserving explicit lists."
   (if (eq value 'auto) '(gptel) value))
 
+(defun gptel-runner-jobs--validate-emacs (emacs)
+  "Check that EMACS is an absolute path to an executable file."
+  (unless (and (stringp emacs) (file-name-absolute-p emacs)
+               (file-regular-p emacs) (file-executable-p emacs))
+    (error "Job Emacs must be an absolute executable: %S" emacs)))
+
+(defun gptel-runner-jobs--environment (job)
+  "Validate and return JOB's environment variable names and values."
+  (let ((environment (plist-get job :environment)))
+    (unless (and (proper-list-p environment)
+                 (cl-every (lambda (entry)
+                             (and (consp entry) (stringp (car entry)) (stringp (cdr entry))
+                                  (string-match-p "\\`[A-Za-z_][A-Za-z_0-9]*\\'" (car entry))
+                                  (not (string-search "\0" (cdr entry)))))
+                           environment))
+      (error "Job environment must contain valid string name/value pairs"))
+    environment))
+
 (defun gptel-runner-job-save (job)
   "Validate and save JOB, a plist, and return its saved definition.
 Required keys are :name, :workflow, and :init-file.  Optional keys are
@@ -379,21 +432,15 @@ workspace default after loading the initialization file."
                              (and feature (symbolp feature) (not (keywordp feature))))
                            preloads))
       (error "Job :preload-features must be auto or a list of feature symbols"))
-    (cl-loop for (key value) on arguments by #'cddr
+    (cl-loop for (key) on arguments by #'cddr
              unless (memq key '(:goal :workspace :inputs :max-requests :max-calls
-				      :max-concurrency :max-duration :allow-writes
-				      :allow-unconfirmed-tools :auto-approve-tools
-                                      :decision-memory :context :completion))
-             do (error "Unsupported durable job start argument: %S" key)
-             when (and (eq key :auto-approve-tools) (not (booleanp value)))
-             do (error ":auto-approve-tools must be t or nil"))
-    (unless (and (stringp emacs) (file-name-absolute-p emacs)
-                 (file-executable-p emacs))
-      (error "Job Emacs must be an absolute executable: %S" emacs))
-    (dolist (entry (plist-get job :environment))
-      (unless (and (consp entry) (stringp (car entry)) (stringp (cdr entry))
-                   (string-match-p "\\`[A-Za-z_][A-Za-z_0-9]*\\'" (car entry)))
-        (error "Job environment must contain string name/value pairs")))
+                                :max-concurrency :max-duration :allow-writes
+                                :allow-unconfirmed-tools :auto-approve-tools
+                                :decision-memory :context :completion))
+             do (error "Unsupported durable job start argument: %S" key))
+    (gptel-runner--validate-run-options arguments)
+    (gptel-runner-jobs--validate-emacs emacs)
+    (gptel-runner-jobs--environment job)
     (when-let* ((schedule (plist-get job :schedule)))
       (gptel-runner-jobs--validate-schedule schedule))
     (unless (file-directory-p base)
@@ -537,19 +584,11 @@ PROGRAM can be an absolute filename or a command found via variable `exec-path'.
           (t (user-error "Configure gptel-runner-job-scheduler-program and its argument builder for %s"
                          (or backend system-type))))))
 
-(defun gptel-runner-jobs--write-scheduler-file (file text)
-  "Atomically write private TEXT to FILE."
-  (let* ((directory (file-name-directory file)) temporary)
-    (make-directory directory t)
-    (setq temporary (make-temp-file (expand-file-name ".runner-" directory)))
-    (unwind-protect
-        (progn
-          (let ((coding-system-for-write 'utf-8-unix))
-            (with-temp-file temporary (insert text)))
-          (set-file-modes temporary #o600)
-          (rename-file temporary file t)
-          (setq temporary nil))
-      (when temporary (delete-file temporary)))))
+(defun gptel-runner-jobs--write-scheduler-file (file text &optional coding)
+  "Write private TEXT to scheduler FILE using optional CODING.
+Do not change permissions on a shared scheduler directory."
+  (make-directory (file-name-directory file) t)
+  (gptel-runner-jobs--replace-file file text coding))
 
 (defun gptel-runner-jobs--native-settings-arguments ()
   "Return batch arguments restoring customized native scheduler settings."
@@ -619,9 +658,7 @@ PROGRAM can be an absolute filename or a command found via variable `exec-path'.
 
 (defun gptel-runner-jobs--batch-bootstrap (emacs)
   "Return the command to load Runner with the executable EMACS."
-  (unless (and (stringp emacs) (file-name-absolute-p emacs)
-               (file-executable-p emacs))
-    (error "Job must specify an executable absolute :emacs path"))
+  (gptel-runner-jobs--validate-emacs emacs)
   (append (list emacs "-Q" "--batch" "--eval" "(setq load-prefer-newer t)")
           (gptel-runner-jobs--runner-library-arguments)
           '("-l" "gptel-runner-jobs")))
@@ -672,9 +709,8 @@ DETAILS can supply a plist of backend-specific metadata."
   "Wait up to TIMEOUT seconds for INVOCATION's worker to adopt or exit.
 The launching process stays alive until ownership is handed over, preventing
 a subsequent trigger from reclaiming a dead launcher's reservation."
-  (unless (and (numberp timeout)
-               (> timeout 0))
-    (error "Worker startup timeout must be positive"))
+  (unless (gptel-runner--positive-finite-p timeout)
+    (error "Worker startup timeout must be positive and finite"))
   (let ((gptel-runner-job-directory (plist-get invocation :root))
         (deadline (+ (float-time) timeout))
         adopted)
@@ -764,6 +800,10 @@ checked on every call."
                     (attributes (file-attributes file)))
           (condition-case err
               (let ((record (gptel-runner-jobs--history-record file attributes cache)))
+                ;; Validate the sort key here, while errors are isolated to
+                ;; this manifest and before retaining its cache entry.
+                (unless (numberp (plist-get record :created-at))
+                  (error "Missing or invalid creation time"))
                 (when seen (puthash file t seen))
                 (when (or (and (memq (plist-get record :phase) '(open closing))
                                (not (gptel-runner-invocation-live-p record)))
@@ -781,15 +821,17 @@ checked on every call."
     (sort records (lambda (a b) (> (plist-get a :created-at)
                                    (plist-get b :created-at))))))
 
-(defun gptel-runner-jobs--artifact-path (invocation relative)
-  "Resolve RELATIVE inspection file within INVOCATION's directory."
+(defun gptel-runner-jobs--artifact-path (run relative)
+  "Resolve a readable RELATIVE artifact strictly within RUN's directory."
+  (unless (and (stringp relative) (not (file-name-absolute-p relative)))
+    (user-error "Invalid invocation artifact path"))
   (let* ((directory (file-name-as-directory
-                     (file-truename (plist-get invocation :directory))))
-         (file (file-truename (expand-file-name relative directory))))
-    (unless (and (not (file-name-absolute-p relative))
-                 (string-prefix-p directory file))
-      (error "Inspection artifact escapes invocation directory"))
-    file))
+                     (file-truename (plist-get run :directory))))
+         (path (file-truename (expand-file-name relative directory))))
+    (unless (and (file-in-directory-p path directory)
+                 (file-regular-p path) (file-readable-p path))
+      (user-error "Invocation artifact is unavailable: %s" relative))
+    path))
 
 (defun gptel-runner-invocation-outputs (invocation)
   "Read all named outputs for INVOCATION on demand."
@@ -1181,7 +1223,12 @@ LAUNCHER defaults to the configured detached launcher; the CLI uses `direct'."
       ;; A quit can interrupt acquisition just after its atomic rename, before
       ;; it even returns.  Unlock checks our unique token under the guard.
       (unless published
-        (ignore-errors (gptel-runner-jobs--unlock lock token))))))
+        (ignore-errors
+          (if (and (eq (plist-get record :phase) 'starting)
+                   (file-exists-p (gptel-runner-jobs--manifest-file record)))
+              (gptel-runner-jobs--with-control-lock
+               record (lambda () (gptel-runner-jobs--withdraw-start record lock)))
+            (gptel-runner-jobs--unlock lock token)))))))
 
 (defun gptel-runner-jobs--owned-manifest (invocation)
   "Return the durable manifest matching INVOCATION's epoch and token.
@@ -1241,6 +1288,28 @@ The caller must hold the control lock and have verified current ownership."
         invocation (plist-put invocation :phase 'closed)
         invocation (plist-put invocation :worker-state 'exited))
   (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file invocation) invocation))
+
+(defun gptel-runner-jobs--withdraw-start (invocation lock)
+  "Withdraw INVOCATION's interrupted publication under its control lock.
+Release only our token in job LOCK.  A newly adopted worker keeps the
+same token, so verify the manifest's phase and owner before unlocking."
+  (let* ((fresh (gptel-runner-jobs--record
+                 (gptel-runner-jobs--manifest-file invocation) 'runner-invocation))
+         (epoch (plist-get invocation :epoch))
+         (owner (plist-get invocation :worker))
+         (token (plist-get owner :token)))
+    (cond
+     ;; A restart failed before publication.  Keep the old manifest intact.
+     ((< (plist-get fresh :epoch) epoch)
+      (gptel-runner-jobs--unlock lock token))
+     ;; The rename completed.  Close only this generation and settle any
+     ;; commands submitted while the manifest was visible.
+     ((and (equal (plist-get fresh :epoch) epoch)
+           (eq (plist-get fresh :phase) 'starting)
+           (equal (plist-get fresh :worker) owner))
+      (gptel-runner-jobs--unlock lock token)
+      (gptel-runner-jobs--close-failed
+       fresh 'startup-error "Launch interrupted while publishing the manifest")))))
 
 (defun gptel-runner-jobs--launch-failed (invocation err)
   "Record INVOCATION launch failure ERR without abandoning a live worker."
@@ -1325,6 +1394,14 @@ adoption writes the job lock before publishing the new manifest owner."
                  (or (plist-get fresh :error)
                      "Launcher exited before worker adoption; service is absent")))))))))))
 
+(defun gptel-runner-jobs--launch-worker (invocation)
+  "Launch INVOCATION and reconcile its reservation on failure or quit."
+  (condition-case err
+      (funcall gptel-runner-job-launch-function invocation)
+    ((error quit)
+     (gptel-runner-jobs--launch-failed invocation err)
+     (signal (car err) (cdr err)))))
+
 (defun gptel-runner-job-run (job &optional trigger)
   "Launch JOB in an isolated worker and return its invocation record.
 JOB is a saved job plist or ID.  TRIGGER defaults to `manual'.  A duplicate
@@ -1334,10 +1411,7 @@ invocation is recorded as skipped without starting another worker."
                                          gptel-runner-job-directory))
          (invocation (gptel-runner-jobs--new-invocation job (or trigger 'manual))))
     (unless (eq (plist-get invocation :state) 'skipped)
-      (condition-case err
-          (funcall gptel-runner-job-launch-function invocation)
-        (error (gptel-runner-jobs--launch-failed invocation err)
-               (signal (car err) (cdr err)))))
+      (gptel-runner-jobs--launch-worker invocation))
     invocation))
 
 (defun gptel-runner-job-rerun (invocation)
@@ -1387,42 +1461,23 @@ the original checkpoint and the scheduled job definition untouched."
 
 (defun gptel-runner-jobs--validate-command-arguments (operation arguments)
   "Validate the data-only argument schema for OPERATION and ARGUMENTS."
-  (unless (and (memq operation gptel-runner-jobs--operations)
-               (proper-list-p arguments) (cl-evenp (length arguments)))
-    (error "Invalid background command or arguments"))
-  (let* ((budgets '(:additional-requests :additional-calls :additional-duration))
-         (call-keys '(:call-id :call-epoch))
-         (allowed
-          (pcase operation
-            ((or 'pause 'cancel) nil)
-            ('resume '(:feedback))
-            ('retry '(:from-node :feedback))
-            ('rerun '(:reset-budget))
-            ('continue (append '(:observation :context :reset-budget) budgets))
-            ('extend budgets)
-            ('extend-repeat (append '(:node :additional-iterations) budgets))
-            ('decision '(:text :reason))
-            ((or 'pause-call 'cancel-call) call-keys)
-            ('feedback (cons :feedback call-keys))
-            ('steer (append '(:text :generation) call-keys))
-            ('accept (cons :result call-keys))
-            ('answer (append '(:interaction-id :generation :answers) call-keys))
-            ('cancel-questions (append '(:interaction-id :generation) call-keys))
-            ('approve (append '(:interaction-id :generation :allow-outside :allow-folder) call-keys))
-            ('approve-all (append '(:interaction-ids :generation :allow-outside) call-keys))
-            ('auto-approve-tools '(:run-epoch :generation :enabled))
-            ('deny (append '(:interaction-ids :generation) call-keys))
-            ('revoke-outside (cons :generation call-keys))
-            ('reject (append '(:interaction-id :generation) call-keys))))
+  (let* ((schema (assq operation gptel-runner-jobs--command-schemas))
+         (required (nth 1 schema))
+         (optional (nth 2 schema))
          seen)
+    (unless (and schema (proper-list-p arguments) (cl-evenp (length arguments)))
+      (error "Invalid background command or arguments"))
     (cl-loop for (key value) on arguments by #'cddr do
-             (unless (and (memq key allowed) (not (memq key seen)))
+             (unless (and (or (memq key required) (memq key optional))
+                          (not (memq key seen)))
                (error "Unsupported or duplicate %s argument: %S" operation key))
              (push key seen)
              (unless
                  (pcase key
                    ((or :feedback :result :reason) (or (null value) (stringp value)))
-                   ((or :text :observation :call-id :interaction-id :allow-folder)
+                   ((or :text :observation)
+                    (and (stringp value) (not (string-blank-p value))))
+                   ((or :call-id :interaction-id :allow-folder)
                     (and (stringp value) (not (string-empty-p value))))
                    ((or :node :from-node)
                     (or (symbolp value) (stringp value) (integerp value)))
@@ -1436,24 +1491,15 @@ the original checkpoint and the scheduled job definition untouched."
                          (cl-every (lambda (id) (and (stringp id)
                                                      (not (string-empty-p id)))) value)
                          (equal value (delete-dups (copy-sequence value)))))
-                   (:additional-duration (and (numberp value) (> value 0)))
-                   (:generation (and (integerp value) (>= value 0)))
+                   (:additional-duration (gptel-runner--positive-finite-p value))
+                   (:generation (natnump value))
                    (_ (and (integerp value) (> value 0))))
                (error "Invalid %s argument %S" operation key)))
+    (when (and (eq operation 'extend) (null arguments))
+      (error "Provide at least one positive budget extension"))
     (when (and (plist-get arguments :allow-folder) (plist-get arguments :allow-outside))
       (error "Choose either one folder or all outside paths"))
-    (dolist (key (pcase operation
-                   ('continue '(:observation)) ('decision '(:text))
-                   ('extend-repeat '(:node :additional-iterations))
-                   ((or 'pause-call 'cancel-call 'accept) call-keys)
-                   ('revoke-outside (cons :generation call-keys))
-                   ('auto-approve-tools '(:run-epoch :generation :enabled))
-                   ((or 'approve-all 'deny) (append '(:interaction-ids :generation) call-keys))
-                   ('feedback (cons :feedback call-keys))
-                   ('steer (append '(:text :generation) call-keys))
-                   ('answer (append '(:interaction-id :generation :answers) call-keys))
-                   ('cancel-questions (append '(:interaction-id :generation) call-keys))
-                   ((or 'approve 'reject) (cons :interaction-id call-keys))))
+    (dolist (key required)
       (unless (if (eq key :enabled) (plist-member arguments key) (plist-get arguments key))
         (error "%s requires %S" operation key)))))
 
@@ -1478,6 +1524,35 @@ the original checkpoint and the scheduled job definition untouched."
          (signal (car err) (cdr err))))))
   receipt)
 
+(defun gptel-runner-jobs--reserve-restart (invocation)
+  "Reserve the next worker generation of INVOCATION under its control lock.
+Return the published manifest before any command can target this epoch."
+  (unless (file-exists-p (expand-file-name "checkpoint.el" (plist-get invocation :directory)))
+    (error "Invocation has no recoverable checkpoint"))
+  (let* ((token (gptel-runner-jobs--id))
+         (owner (gptel-runner-jobs--owner token (plist-get invocation :id)))
+         (lock (gptel-runner-jobs--job-lock (plist-get invocation :job-id)))
+         published)
+    (setq invocation (plist-put invocation :worker owner)
+          invocation (plist-put invocation :epoch (1+ (plist-get invocation :epoch)))
+          invocation (plist-put invocation :state 'starting)
+          invocation (plist-put invocation :phase 'starting)
+          invocation (plist-put invocation :worker-state 'starting)
+          invocation (plist-put invocation :launcher (gptel-runner-jobs--launcher))
+          invocation (plist-put invocation :restore t))
+    (cl-remf invocation :error)
+    ;; Acquisition itself may quit just after publishing the lock.  Only
+    ;; our token may be released, even if a different invocation owns it.
+    (unwind-protect
+        (progn
+          (unless (gptel-runner-jobs--reserve-job-lock lock owner)
+            (error "Another invocation of this job is active"))
+          (setq published
+                (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file invocation)
+                                          invocation)))
+      (unless published
+        (gptel-runner-jobs--withdraw-start invocation lock)))))
+
 (defun gptel-runner-job-command (invocation operation &optional arguments)
   "Send typed OPERATION with ARGUMENTS to INVOCATION or its ID.
 Return a queued receipt; inspect completion with
@@ -1497,48 +1572,27 @@ pending and future tools across the entire live run."
         (gptel-runner-jobs--with-control-lock
          invocation
          (lambda ()
-	   (setq invocation (gptel-runner-invocation-get (plist-get invocation :id)))
-	   (when (and (plist-get arguments :call-epoch)
+           (setq invocation (gptel-runner-invocation-get (plist-get invocation :id)))
+           (when (and (plist-get arguments :call-epoch)
                       (/= (plist-get arguments :call-epoch) (plist-get invocation :epoch)))
              (error "This call belongs to an earlier worker generation"))
            (when (and (plist-get arguments :run-epoch)
                       (/= (plist-get arguments :run-epoch) (plist-get invocation :epoch)))
              (error "This run belongs to an earlier worker generation"))
-	   (unless (gptel-runner-invocation-live-p invocation)
+           (unless (gptel-runner-invocation-live-p invocation)
              (unless (memq operation '(resume retry rerun continue extend extend-repeat cancel))
                (error "This operation requires the original live worker"))
-             (unless (file-exists-p (expand-file-name "checkpoint.el"
-                                                      (plist-get invocation :directory)))
-               (error "Invocation has no recoverable checkpoint"))
-             (let* ((token (gptel-runner-jobs--id))
-                    (owner (gptel-runner-jobs--owner token (plist-get invocation :id)))
-                    (lock (gptel-runner-jobs--job-lock (plist-get invocation :job-id))))
-               (unless (gptel-runner-jobs--reserve-job-lock lock owner)
-                 (error "Another invocation of this job is active"))
-               (setq invocation (plist-put invocation :worker owner)
-                     invocation (plist-put invocation :epoch (1+ (plist-get invocation :epoch)))
-                     invocation (plist-put invocation :state 'starting)
-                     invocation (plist-put invocation :phase 'starting)
-                     invocation (plist-put invocation :worker-state 'starting)
-                     invocation (plist-put invocation :launcher (gptel-runner-jobs--launcher))
-                     invocation (plist-put invocation :restore t))
-               (cl-remf invocation :error)
-               ;; Publish ownership before creating any receipt for this epoch.
-               ;; Until publication succeeds, only the new reservation is ours.
-               (unwind-protect
-                   (progn
-                     (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file invocation) invocation)
-                     (setq restart t))
-                 (unless restart (gptel-runner-jobs--unlock lock token)))))
-	   (let* ((sequence-file (expand-file-name "command-sequence.el"
-						   (plist-get invocation :directory)))
-		  (sequence (1+ (if (file-exists-p sequence-file)
+             (setq invocation (gptel-runner-jobs--reserve-restart invocation)
+                   restart t))
+           (let* ((sequence-file (expand-file-name "command-sequence.el"
+                                                   (plist-get invocation :directory)))
+                  (sequence (1+ (if (file-exists-p sequence-file)
                                     (gptel-runner-jobs--read sequence-file) 0)))
-		  (command (list :id id :invocation (plist-get invocation :id)
-				 :epoch (plist-get invocation :epoch)
-				 :sequence sequence
-				 :operation operation :arguments arguments
-				 :created-at (float-time))))
+                  (command (list :id id :invocation (plist-get invocation :id)
+                                 :epoch (plist-get invocation :epoch)
+                                 :sequence sequence
+                                 :operation operation :arguments arguments
+                                 :created-at (float-time))))
              (gptel-runner-jobs--write sequence-file sequence)
              (setq receipt
                    (gptel-runner-jobs--submit-command
@@ -1546,17 +1600,14 @@ pending and future tools across the entire live run."
                     (list :id id :status 'queued :operation operation
                           :sequence sequence :invocation (plist-get invocation :id)
                           :epoch (plist-get invocation :epoch)))))))
-      (error
-       (if receipt
+      ((error quit)
+       (if (and receipt (not (eq (car err) 'quit)))
            (message "Submitted command %s. Control lock cleanup reported %s"
                     id (error-message-string err))
          (when restart (gptel-runner-jobs--launch-failed invocation err))
          (signal (car err) (cdr err)))))
     (when restart
-      (condition-case err
-          (funcall gptel-runner-job-launch-function invocation)
-        (error (gptel-runner-jobs--launch-failed invocation err)
-               (signal (car err) (cdr err)))))
+      (gptel-runner-jobs--launch-worker invocation))
     receipt))
 
 (defun gptel-runner-jobs--safe-value (value)
@@ -1655,8 +1706,8 @@ Opaque runtime objects and circular references are represented by type."
   (let* ((text (gptel-runner-jobs--data-string data))
          (hash (secure-hash 'sha256 text)))
     (unless (equal hash (gethash relative gptel-runner-jobs--exports))
-      (gptel-runner-jobs--write
-       (expand-file-name relative (plist-get gptel-runner-jobs--invocation :directory)) data)
+      (gptel-runner-jobs--write-record
+       (expand-file-name relative (plist-get gptel-runner-jobs--invocation :directory)) text)
       (puthash relative hash gptel-runner-jobs--exports))))
 
 (defun gptel-runner-jobs--export-chat (call epoch &optional child)
@@ -1839,10 +1890,6 @@ Opaque runtime objects and circular references are represented by type."
                (or (/= (plist-get args :run-epoch) (plist-get command :epoch))
                    (/= (plist-get args :generation) (gptel-runner-run-generation run))))
       (error "Stale run generation"))
-    (unless (memq operation gptel-runner-jobs--operations)
-      (error "Unsupported worker operation: %S" operation))
-    (unless (and (proper-list-p args) (cl-evenp (length args)))
-      (error "Command arguments must be a property list"))
     ;; Pause and abort silently do nothing after a terminal transition.
     ;; Reject obsolete controls before claiming any effect in the receipt.
     (when (pcase operation
@@ -1850,8 +1897,10 @@ Opaque runtime objects and circular references are represented by type."
             ('resume (not (eq (gptel-runner-run-state run) 'paused)))
             ('cancel (gptel-runner--run-terminal-p run)))
       (error "Cannot %s a %s run" operation (gptel-runner-run-state run)))
-    (when (and (eq operation 'pause-call) (not (gptel-runner--pausable-call-p call)))
-      (user-error "Call %s cannot be paused from state %s"
+    (when (pcase operation
+            ('pause-call (not (gptel-runner--pausable-call-p call)))
+            ('cancel-call (gptel-runner--call-terminal-p call)))
+      (user-error "Cannot %s call %s from state %s" operation
                   (gptel-runner-call-id call) (gptel-runner-call-state call)))
     ;; A stale selection can be rejected cleanly before the first decision.
     ;; After a tool callback runs, a failure may indicate partial application.

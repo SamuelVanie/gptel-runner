@@ -14,17 +14,7 @@
 (require 'gptel-runner-ui)
 (require 'gptel-runner-jobs)
 
-(declare-function gptel-runner-invocation-outputs "gptel-runner-jobs")
-(declare-function gptel-runner-invocation-call "gptel-runner-jobs")
-(declare-function gptel-runner-invocation-commands "gptel-runner-jobs")
-(declare-function gptel-runner-invocation-list "gptel-runner-jobs" (&optional cache))
-(declare-function gptel-runner-invocation-get "gptel-runner-jobs")
-(declare-function gptel-runner-job-list "gptel-runner-jobs")
-(declare-function gptel-runner-job-get "gptel-runner-jobs")
-(declare-function gptel-runner-job-run "gptel-runner-jobs")
-(declare-function gptel-runner-job-command "gptel-runner-jobs")
 (autoload 'gptel-runner-background-open "gptel-runner-jobs-panel" nil t)
-(declare-function gptel-runner-store-open-chat "gptel-runner-store")
 
 (defvar gptel-runner-jobs-buffer "*gptel-runner jobs*"
   "Name of the background jobs dashboard.")
@@ -46,11 +36,8 @@
 
 (defun gptel-runner-jobs-ui--elapsed (record)
   "Format elapsed time from an invocation or call RECORD."
-  (let ((start (plist-get record :started-at)))
-    (if (numberp start)
-        (format "%.1fs" (- (or (plist-get record :finished-at) (float-time))
-                           start))
-      "-")))
+  (gptel-runner-ui--elapsed (plist-get record :started-at)
+                            (plist-get record :finished-at)))
 
 (defun gptel-runner-jobs-ui--visible-invocations ()
   "Return background history that has not been forgotten."
@@ -170,33 +157,18 @@
   "Display DATA read-only in buffer NAME with optional external TARGET.
 When FILE is supplied, show its text directly without parsing it or
 activating its major mode or file-local settings."
-  (let ((buffer (get-buffer-create name)))
-    (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (special-mode)
-        (if file
-            (let ((coding-system-for-read 'utf-8-unix))
-              (insert-file-contents file)
-              (setq-local truncate-lines t
-                          header-line-format (list " Saved data · " file)))
-          (let ((print-circle t)) (insert (pp-to-string data))))
-        (when target (gptel-runner-jobs-ui--set-target target))
-        (set-buffer-modified-p nil)
-        (goto-char (point-min))))
-    (pop-to-buffer buffer)))
+  (gptel-runner-ui--display-inspection
+   name
+   (lambda ()
+     (if file
+         (let ((coding-system-for-read 'utf-8-unix))
+           (insert-file-contents file)
+           (setq-local truncate-lines t
+                       header-line-format (list " Saved data · " file)))
+       (let ((print-circle t)) (insert (pp-to-string data))))
+     (when target (gptel-runner-jobs-ui--set-target target)))))
 
-(defun gptel-runner-jobs-ui--artifact-path (run relative)
-  "Resolve a readable RELATIVE artifact strictly within RUN's directory."
-  (unless (and (stringp relative) (not (file-name-absolute-p relative)))
-    (user-error "Invalid invocation artifact path"))
-  (let* ((directory (file-name-as-directory
-                     (file-truename (plist-get run :directory))))
-         (path (file-truename (expand-file-name relative directory))))
-    (unless (and (file-in-directory-p path directory)
-                 (file-regular-p path) (file-readable-p path))
-      (user-error "Invocation artifact is unavailable: %s" relative))
-    path))
+(defalias 'gptel-runner-jobs-ui--artifact-path #'gptel-runner-jobs--artifact-path)
 
 (defun gptel-runner-jobs-ui--large-record (run relative)
   "Return the path to RUN's RELATIVE record if too large for pretty printing."
@@ -462,18 +434,6 @@ publication order, reserving literal names even when they resemble labels."
       (read-only-mode 1)
       (setq-local gptel-runner-background--target target))))
 
-(defun gptel-runner-jobs-ui--budget-additions ()
-  "Read requested background budget additions without loading runtime data."
-  (let (arguments)
-    (dolist (spec '((:additional-requests . "Additional requests")
-                    (:additional-calls . "Additional calls")
-                    (:additional-duration . "Additional active seconds")))
-      (let ((value (read-number (concat (cdr spec) " (0 for none): ") 0)))
-        (when (> value 0)
-          (setq arguments (plist-put arguments (car spec) value)))))
-    (unless arguments (user-error "No budget addition requested"))
-    arguments))
-
 (defun gptel-runner-jobs-ui--can-act-p (operation run call)
   "Whether OPERATION fits the published state of RUN and selected CALL."
   (pcase operation
@@ -549,7 +509,7 @@ automatic approval across the whole run."
                             (plist-get (plist-get (plist-get run :job) :arguments) :goal)))
                        (list :reset-budget
                              (y-or-n-p "Reset consumed budget for this cycle? "))))
-	      ('extend (gptel-runner-jobs-ui--budget-additions))
+	      ('extend (gptel-runner-ui--budget-additions))
 	      ('extend-repeat
 	       (list :node (intern (read-string "Repeat node: "))
                      :additional-iterations (read-number "Additional iterations: " 1)))

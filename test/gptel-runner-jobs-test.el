@@ -93,6 +93,21 @@
     (should (eq (plist-get receipt :status) 'applied))
     receipt))
 
+(ert-deftest gptel-runner-jobs-history-skips-invalid-timestamps ()
+  (gptel-runner-jobs-test--isolated
+    (let ((cache (make-hash-table :test #'equal)))
+      (dolist (entry '(("early" 1) ("bad" "yesterday") ("missing" nil) ("late" 2)))
+        (gptel-runner-jobs--write
+         (expand-file-name (concat "runs/" (car entry) "/manifest.el")
+                           gptel-runner-job-directory)
+         (list :format 'runner-invocation :version 1 :phase 'closed
+               :id (car entry) :created-at (cadr entry))))
+      (dolist (table (list nil cache cache))
+        (should (equal (mapcar (lambda (item) (plist-get item :id))
+                               (gptel-runner-invocation-list table))
+                       '("late" "early"))))
+      (should (= (hash-table-count cache) 2)))))
+
 (ert-deftest gptel-runner-jobs-register-updates-one-definition ()
   (gptel-runner-jobs-test--isolated
     (let* ((system-type 'gnu/linux)
@@ -125,9 +140,17 @@
       (should-error (gptel-runner-register-job "../checks" :workflow 'checks :init-file init))
       (should-not (gptel-runner-job-list))
       (let ((job (gptel-runner-register-job "checks" :workflow 'checks :init-file init)))
-        (dolist (properties '((:name) (:unknown t) (:scheduler nil)
-                              (:id "other") (:name "One" :name "Two")))
+        (dolist (properties `((:name) (:unknown t) (:scheduler nil)
+                              (:id "other") (:name "One" :name "Two")
+                              (:emacs ,gptel-runner-job-directory)
+                              (:arguments (:max-requests -1))
+                              (:arguments (:max-calls 0.5))
+                              (:arguments (:max-concurrency 0))
+                              (:arguments (:completion typo))
+                              (:arguments (:max-duration 1.0e+INF))
+                              (:environment (("RUNNER" . "invalid\0value")))))
           (should-error (apply #'gptel-runner-register-job "checks" properties)))
+        (should-error (gptel-runner-jobs--batch-bootstrap gptel-runner-job-directory))
         (should (equal (gptel-runner-job-list) (list job)))))))
 
 (ert-deftest gptel-runner-jobs-schedule-and-unschedule-a-registered-job ()
@@ -1148,6 +1171,36 @@
      (gptel-runner-jobs--confirm-stopped invocation)
      (should-not (file-exists-p lock))
      (should (eq (plist-get (gptel-runner-invocation-get (plist-get invocation :id)) :phase) 'closed)))))
+
+(ert-deftest gptel-runner-jobs-rejects-stale-call-cancellation ()
+  (gptel-runner-jobs-test--isolated
+    (let* ((gptel-runner-jobs--invocation
+            (gptel-runner-jobs--new-invocation (gptel-runner-jobs-test--job) 'test))
+           (call (gptel-runner-call-create :id "call" :state 'succeeded))
+           (gptel-runner-jobs--run (gptel-runner-run-create :state 'running :calls (list call)))
+           (receipt (gptel-runner-job-command gptel-runner-jobs--invocation 'cancel-call
+                                              '(:call-id "call" :call-epoch 1))))
+      (cl-letf (((symbol-function 'gptel-runner-jobs--flush) #'ignore))
+        (gptel-runner-jobs--commands))
+      (should (eq (plist-get (gptel-runner-job-command-status
+                              gptel-runner-jobs--invocation (plist-get receipt :id))
+                             :status)
+                  'rejected)))))
+
+(ert-deftest gptel-runner-jobs-duration-must-be-positive-and-finite ()
+  (let ((worker '(:id "work" :epoch 1 :phase open)))
+    (cl-letf (((symbol-function 'gptel-runner-invocation-get) (lambda (_) worker)))
+      (dolist (value '(0 -1 1.0e+INF 0.0e+NaN))
+        (should-error (gptel-runner-jobs--validate-command-arguments
+                       'extend (list :additional-duration value)))
+        (should-error (gptel-runner-job-await-worker worker value)))
+      (should (equal worker (gptel-runner-job-await-worker worker 0.5)))
+      (gptel-runner-jobs--validate-command-arguments 'extend '(:additional-duration 0.5)))))
+
+(ert-deftest gptel-runner-jobs-rejects-empty-commands-before-restart ()
+  (dolist (entry '((extend) (decision :text " ") (continue :observation "\t")
+                   (steer :call-id "call" :call-epoch 1 :generation 0 :text "\n")))
+    (should-error (gptel-runner-jobs--validate-command-arguments (car entry) (cdr entry)))))
 
 (ert-deftest gptel-runner-jobs-command-channel-rejects-executable-arguments ()
   (let (called)

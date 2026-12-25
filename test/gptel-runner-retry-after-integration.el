@@ -81,6 +81,17 @@
               (gptel-runner-retry-after--check call)))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
+(ert-deftest gptel-runner-retry-after-reads-only-the-final-response-headers ()
+  (dolist (delay '(nil 120))
+    (with-temp-buffer
+      (insert "HTTP/1.1 200 Connection established\r\nRetry-After: 500\r\n\r\n"
+              "HTTP/1.1 100 Continue\r\n\r\n"
+              "HTTP/2 429\r\n"
+              (if delay "Retry-After: 120\r\n" "")
+              "\r\nHTTP/2 429\r\nRetry-After: 900\r\n\r\n")
+      (let ((gptel--request-alist (list (list (current-buffer) 'request))))
+        (should (equal delay (gptel-runner-gptel--transport-retry-after 'request)))))))
+
 (ert-deftest gptel-runner-retry-after-date-and-malformed-values ()
   (let* ((now (float-time))
          (deadline (+ 3600 (floor now)))
@@ -88,7 +99,7 @@
                  (format-time-string "%a, %d %b %Y %T GMT" deadline t)))
          (delay (gptel-runner-gptel--retry-after-seconds date)))
     (should (<= (- deadline (float-time)) delay (- deadline now))))
-  (dolist (invalid '(nil "" "-1" "123 junk" "invalid" :null))
+  (dolist (invalid '(nil "" "-1" "123 junk" "invalid" :null 1.0e+INF))
     (should-not (gptel-runner-gptel--retry-after-seconds invalid))))
 
 (ert-deftest gptel-runner-retry-after-failure-before-http-headers ()

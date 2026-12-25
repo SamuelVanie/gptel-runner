@@ -50,7 +50,6 @@
 
 (defun gptel-runner-launchd--job (job)
   "Resolve JOB, either a job record or its identifier."
-  (require 'gptel-runner-jobs)
   (if (stringp job) (gptel-runner-job-get job) job))
 
 (defun gptel-runner-launchd--domain ()
@@ -59,8 +58,7 @@
 
 (defun gptel-runner-launchd--label (kind id &optional epoch)
   "Return a package-owned KIND label for ID and optional EPOCH."
-  (unless (and (stringp id) (string-match-p "\\`[[:alnum:]_-]+\\'" id))
-    (error "Invalid launchd record identifier: %S" id))
+  (gptel-runner-jobs--valid-id id)
   (when (and epoch (not (and (integerp epoch) (> epoch 0))))
     (error "Invalid worker epoch: %S" epoch))
   (concat gptel-runner-launchd--prefix kind "." id
@@ -91,13 +89,6 @@ Arguments are passed directly to the executable, without a shell."
              (car arguments) (plist-get result :exit)
              (string-trim (plist-get result :output))))
     result))
-
-(defun gptel-runner-launchd--loaded-p (label)
-  "Return non-nil when package-owned LABEL is registered.
-Only the command exit status is used; launchctl's display is not a data API."
-  (eq 0 (plist-get
-         (gptel-runner-launchd--invoke
-          "print" (gptel-runner-launchd--target label)) :exit)))
 
 (defun gptel-runner-launchd--unload (label)
   "Unload package-owned LABEL if it is registered."
@@ -151,7 +142,6 @@ Alists represent dictionaries and vectors represent arrays."
 
 (defun gptel-runner-launchd--schedule (schedule)
   "Validate SCHEDULE and return its launchd dictionary entry."
-  (require 'gptel-runner-jobs)
   (gptel-runner-jobs--validate-schedule schedule)
   (pcase (car schedule)
     (:interval (cons "StartInterval" (cadr schedule)))
@@ -167,16 +157,6 @@ Alists represent dictionaries and vectors represent arrays."
 
 (defalias 'gptel-runner-launchd--arguments #'gptel-runner-jobs--batch-arguments)
 
-(defun gptel-runner-launchd--environment (job)
-  "Validate and return JOB's explicit environment dictionary."
-  (let ((environment (plist-get job :environment)))
-    (unless (and (proper-list-p environment)
-                 (cl-every (lambda (entry)
-                             (and (consp entry) (stringp (car entry))
-                                  (stringp (cdr entry)))) environment))
-      (error "Job :environment must be a string-to-string alist"))
-    environment))
-
 (defun gptel-runner-launchd--base (job label arguments directory)
   "Build common JOB properties for LABEL, ARGUMENTS, and log DIRECTORY."
   (append
@@ -184,7 +164,7 @@ Alists represent dictionaries and vectors represent arrays."
          (cons "ProcessType" "Background") (cons "Umask" "077")
          (cons "StandardOutPath" (expand-file-name "stdout.log" directory))
          (cons "StandardErrorPath" (expand-file-name "stderr.log" directory)))
-   (when-let* ((environment (gptel-runner-launchd--environment job)))
+   (when-let* ((environment (gptel-runner-jobs--environment job)))
      (list (cons "EnvironmentVariables" environment)))))
 
 (defun gptel-runner-launchd--schedule-label (job)
@@ -205,7 +185,7 @@ This does not start the pipeline immediately.  Return the saved job record."
   (gptel-runner-launchd--require-macos)
   (setq job (gptel-runner-launchd--job job))
   (condition-case err
-      (let* ((id (plist-get job :id))
+      (let* ((id (gptel-runner-jobs--valid-id (plist-get job :id)))
              (root (or (plist-get job :root) gptel-runner-job-directory))
              (label (gptel-runner-launchd--schedule-label job))
              (logs (expand-file-name (concat "scheduler/" id "/") root))
@@ -216,8 +196,7 @@ This does not start the pipeline immediately.  Return the saved job record."
                 job label (gptel-runner-launchd--arguments
                            job "trigger" id "--root" (expand-file-name root)) logs)
                (list (gptel-runner-launchd--schedule (plist-get job :schedule))))))
-        (make-directory logs t)
-        (set-file-modes logs #o700)
+        (gptel-runner-jobs--mkdir logs)
         (gptel-runner-launchd--write file (gptel-runner-launchd--plist dictionary))
         (gptel-runner-launchd--unload label)
         (gptel-runner-launchd--checked "enable" (gptel-runner-launchd--target label))
@@ -291,7 +270,6 @@ can retain the launch reservation instead of permitting a duplicate worker."
   "Start isolated INVOCATION under the current user's launchd domain.
 The worker is independent of the editor or short-lived schedule trigger."
   (gptel-runner-launchd--require-macos)
-  (require 'gptel-runner-jobs)
   (gptel-runner-launchd-reap)
   (let* ((job (plist-get invocation :job))
          (directory (file-name-as-directory (plist-get invocation :directory)))
@@ -312,10 +290,8 @@ The worker is independent of the editor or short-lived schedule trigger."
     (gptel-runner-launchd--checked "bootstrap" (gptel-runner-launchd--domain) file)
     (condition-case err
         (progn
-          (gptel-runner-launchd--write
-           registration
-           (concat (prin1-to-string (list :label label :file file
-                                         :epoch (plist-get invocation :epoch))) "\n"))
+          (gptel-runner-jobs--write
+           registration (list :label label :file file :epoch (plist-get invocation :epoch)))
           (gptel-runner-launchd--await-worker invocation))
       (error
        (gptel-runner-launchd--stop-unconfirmed label err)
@@ -377,7 +353,6 @@ Only exited, superseded, or confirmed dead workers are reaped; terminal
 pipeline state alone is insufficient while the worker may flush results.
 Abandoned launch reservations close only after the exact service is absent."
   (when (eq system-type 'darwin)
-    (require 'gptel-runner-jobs)
     (dolist (invocation (gptel-runner-invocation-list))
       (let ((directory (plist-get invocation :directory)))
         ;; Bootstrap precedes the registration write.  Its absence alone is

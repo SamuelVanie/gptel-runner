@@ -1205,6 +1205,39 @@
         (should (eq (gptel-runner-run-state run) 'succeeded))
         (should (= (gptel-runner-fake-driver-max-active driver) 1))))))
 
+(ert-deftest gptel-runner-budget-validates-counts-before-registering-run ()
+  (gptel-runner-test--isolated
+    (dolist (key '(:max-requests :max-calls))
+      (dolist (value '(-1 0.5 "3" t 1.0e+INF))
+        (let ((workflow (gptel-runner-workflow-create
+                         :options (list key value) :root (gptel-runner-sequence))))
+          (should-error (gptel-runner-start workflow) :type 'user-error)
+          (should-error (gptel-runner-start (gptel-runner-sequence) key value)
+                        :type 'user-error))))
+    (should-not (gptel-runner-list-runs))
+    (should (eq (gptel-runner-run-state
+                 (gptel-runner-start (gptel-runner-sequence)
+                                     :max-requests 0 :max-calls 0))
+                'succeeded))))
+
+(ert-deftest gptel-runner-budget-invalid-extension-preserves-live-deadline ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'worker :preset 'p)
+    (let ((driver (gptel-runner-fake-driver-create)))
+      (gptel-runner-fake-queue driver 'worker '(:manual t))
+      (let* ((run (gptel-runner-start (gptel-runner-test--step 'work 'worker)
+                                      :driver driver :max-duration 30 :max-calls 1))
+             (timer (gptel-runner-run-duration-timer run)))
+        (unwind-protect
+            (progn
+              (should-error (gptel-runner-extend run :additional-calls 2
+                                                 :additional-duration 1.0e+INF)
+                            :type 'user-error)
+              (should (eq timer (gptel-runner-run-duration-timer run)))
+              (should (= (gptel-runner-budget-max-calls (gptel-runner-run-budget run)) 1))
+              (should-not (gptel-runner-run-extension-context run)))
+          (gptel-runner-abort-run run))))))
+
 (ert-deftest gptel-runner-budget-failures-terminalize-once ()
   (gptel-runner-test--isolated
     (gptel-runner-register-agent 'worker :preset 'p)
@@ -2458,7 +2491,11 @@
         (should-error (gptel-runner-continue run 42) :type 'user-error)
         (should-error
          (gptel-runner-continue run "new goal" :additional-calls 1.5)
-         :type 'user-error)))))
+         :type 'user-error)
+        (should-error
+         (gptel-runner-continue run "new goal" :additional-duration 1.0e+INF)
+         :type 'user-error)
+        (should-not (gptel-runner-continuations run))))))
 
 (ert-deftest gptel-runner-extend-repeat-rejects-ineligible-runs ()
   (gptel-runner-test--isolated
@@ -2477,6 +2514,8 @@
                       :type 'user-error)
         (should-error (gptel-runner-extend-repeat run 'cycle nil)
                       :type 'user-error)
+        (should-error (gptel-runner-extend-repeat run 'cycle 1 :additional-duration 1.0e+INF)
+                      :type 'user-error)
         (should-error (gptel-runner-extend-repeat run 'missing 1)
                       :type 'user-error)
         (should-error (gptel-runner-extend-repeat run 'workflow 1)
@@ -2485,7 +2524,7 @@
                       :type 'user-error)
         (should (= (gptel-runner-iteration run 'cycle) 1))
         (should (= (gptel-runner--repeat-limit
-                    run (gptel-runner--find-node root 'cycle)) 1))))))
+                    run (gptel-runner-find-node root 'cycle)) 1))))))
 
 (ert-deftest gptel-runner-repeat-history-omits-stale-skipped-values ()
   (gptel-runner-test--isolated
@@ -3162,6 +3201,19 @@
           (should (string-match-p (gptel-runner-run-id run)
                                   (buffer-string)))
           (should (string-match-p "empty-workflow" (buffer-string))))))))
+
+(ert-deftest gptel-runner-dashboard-groups-old-runs-and-shows-remaining-budgets ()
+  (gptel-runner-test--isolated
+    (gptel-runner-defworkflow archived () (gptel-runner-sequence))
+    (let* ((gptel-runner-dashboard-columns '(requests calls))
+           (old (gptel-runner-start 'archived :max-calls 0))
+           (new (gptel-runner-start 'archived :max-requests 3)))
+      (setf (gptel-runner-run-started-at old) 1
+            (gptel-runner-run-started-at new) 2)
+      (gptel-runner-unregister-workflow 'archived)
+      (should (equal (gptel-runner-ui--local-entries)
+                     (list (list (list 'run (gptel-runner-run-id new)) ["3" "∞"])
+                           (list (list 'run (gptel-runner-run-id old)) ["∞" "0"])))))))
 
 (ert-deftest gptel-runner-dashboard-columns-are-configurable-as-a-set ()
   (let ((gptel-runner-dashboard-columns '(state workflow call)))

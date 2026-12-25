@@ -238,37 +238,25 @@ An elided value retains its complete unpropertized text as hover help."
        'face 'warning))
      (t (gptel-runner-ui--state state)))))
 
-(defun gptel-runner-ui--elapsed (run &optional call)
-  "Return elapsed seconds for RUN or CALL as a compact string."
-  (let* ((start (if call (gptel-runner-call-started-at call)
-                  (gptel-runner-run-started-at run)))
-         (finish (if call (gptel-runner-call-finished-at call)
-                   (gptel-runner-run-finished-at run))))
-    (if start (format "%.1fs" (- (or finish (float-time)) start)) "-")))
+(defun gptel-runner-ui--elapsed (start finish)
+  "Format elapsed seconds between START and FINISH, or now if unfinished."
+  (if (numberp start)
+      (format "%.1fs" (- (if (numberp finish) finish (float-time)) start))
+    "-"))
 
-(defun gptel-runner-ui--remaining (run accessor maximum-accessor)
-  "Format remaining RUN budget using ACCESSOR and MAXIMUM-ACCESSOR."
-  (let* ((budget (gptel-runner-run-budget run))
-         (maximum (funcall maximum-accessor budget)))
-    (if maximum
-        (number-to-string (max 0 (- maximum (funcall accessor budget))))
-      "∞")))
+(defun gptel-runner-ui--budget-cells (run)
+  "Return the request and call columns shared by RUN and its calls."
+  (let ((budget (gptel-runner-run-budget run)))
+    (cl-flet ((remaining (used limit)
+                (if limit (number-to-string (max 0 (- limit used))) "∞")))
+      `((requests . ,(remaining (gptel-runner-budget-requests budget)
+                               (gptel-runner-budget-max-requests budget)))
+        (calls . ,(remaining (gptel-runner-budget-calls budget)
+                            (gptel-runner-budget-max-calls budget)))))))
 
 (defun gptel-runner-ui--workflow-name (run)
   "Return the registered workflow name associated with RUN, or nil."
   (gptel-runner-workflow-name (gptel-runner-run-workflow run)))
-
-(defun gptel-runner-ui--workflow-keys (run-list)
-  "Build sorted workflow keys from RUN-LIST and the workflow registry."
-  (let (keys)
-    (maphash (lambda (name _workflow) (cl-pushnew name keys :test #'eq))
-             gptel-runner--workflows)
-    (dolist (run run-list)
-      (cl-pushnew (gptel-runner-ui--workflow-name run) keys :test #'eq))
-    (sort keys
-          (lambda (a b)
-            (string-lessp (if a (symbol-name a) "<anonymous>")
-                          (if b (symbol-name b) "<anonymous>"))))))
 
 (defun gptel-runner-ui--workflow-entry (name run-count)
   "Create a workflow NAME dashboard header containing RUN-COUNT."
@@ -342,15 +330,11 @@ An elided value retains its complete unpropertized text as hover help."
                     (or (gptel-runner-ui--request-recovery run)
                         (gptel-runner-ui--run-state
                          (gptel-runner-run-state run) (gptel-runner-auto-approve-tools-p run))))))
-      (elapsed . ,(gptel-runner-ui--elapsed run))
+      (elapsed . ,(gptel-runner-ui--elapsed (gptel-runner-run-started-at run)
+                                            (gptel-runner-run-finished-at run)))
       (attempts . "-")
       (iteration . "-")
-      (requests . ,(gptel-runner-ui--remaining
-                    run #'gptel-runner-budget-requests
-                    #'gptel-runner-budget-max-requests))
-      (calls . ,(gptel-runner-ui--remaining
-                 run #'gptel-runner-budget-calls
-                 #'gptel-runner-budget-max-calls))))))
+      ,@(gptel-runner-ui--budget-cells run)))))
 
 (defun gptel-runner-ui--call-entry (run call)
   "Return the dashboard detail entry for CALL belonging to RUN."
@@ -365,39 +349,36 @@ An elided value retains its complete unpropertized text as hover help."
                       (format "%s" (gptel-runner-agent-name agent)))))
         (call . ,(gptel-runner-call-id call))
         (state . ,(gptel-runner-ui--call-state call))
-        (elapsed . ,(gptel-runner-ui--elapsed run call))
+        (elapsed . ,(gptel-runner-ui--elapsed (gptel-runner-call-started-at call)
+                                              (gptel-runner-call-finished-at call)))
         (attempts . ,(number-to-string
                       (gptel-runner-call-request-attempt call)))
         (iteration . ,(or (gptel-runner-call-iteration call) "-"))
-        (requests . ,(gptel-runner-ui--remaining
-                      run #'gptel-runner-budget-requests
-                      #'gptel-runner-budget-max-requests))
-        (calls . ,(gptel-runner-ui--remaining
-                   run #'gptel-runner-budget-calls
-                   #'gptel-runner-budget-max-calls)))))))
+        ,@(gptel-runner-ui--budget-cells run))))))
 
 (defun gptel-runner-ui--local-entries ()
-  "Return dashboard entries grouped as workflow, run, and call rows."
-  (let* ((runs (gptel-runner-list-runs)) entries)
-    (dolist (name (gptel-runner-ui--workflow-keys runs) entries)
-      (let ((workflow-runs
-             (cl-remove-if-not
-              (lambda (run)
-                (eq name (gptel-runner-ui--workflow-name run)))
-              runs)))
-        (when (or (memq 'workflow gptel-runner-dashboard-columns)
-                  (memq 'item gptel-runner-dashboard-columns))
-          (setq entries
-                (nconc entries
-                       (list (gptel-runner-ui--workflow-entry
-                              name (length workflow-runs))))))
-        (dolist (run workflow-runs)
-          (setq entries
-                (nconc entries
-                       (list (gptel-runner-ui--run-entry run))
-                       (mapcar (lambda (call)
-                                 (gptel-runner-ui--call-entry run call))
-                               (gptel-runner-run-calls run)))))))))
+  "Group dashboard rows by workflow name, newest runs first within each group."
+  (let ((groups (make-hash-table :test #'eq))
+        (headers (or (memq 'workflow gptel-runner-dashboard-columns)
+                     (memq 'item gptel-runner-dashboard-columns)))
+        entries)
+    ;; Include registered workflows with no runs and histories whose
+    ;; definitions have been unregistered since the run started.
+    (maphash (lambda (name _) (puthash name nil groups)) gptel-runner--workflows)
+    (dolist (run (gptel-runner-list-runs))
+      (push run (gethash (gptel-runner-ui--workflow-name run) groups)))
+    (dolist (name (sort (hash-table-keys groups)
+                        (lambda (a b)
+                          (string-lessp (if a (symbol-name a) "<anonymous>")
+                                        (if b (symbol-name b) "<anonymous>")))))
+      (let ((runs (nreverse (gethash name groups))))
+        (when headers
+          (push (gptel-runner-ui--workflow-entry name (length runs)) entries))
+        (dolist (run runs)
+          (push (gptel-runner-ui--run-entry run) entries)
+          (dolist (call (gptel-runner-run-calls run))
+            (push (gptel-runner-ui--call-entry run call) entries)))))
+    (nreverse entries)))
 
 (defun gptel-runner-ui--entries ()
   "Return local dashboard entries followed by external source entries."
@@ -1047,23 +1028,30 @@ For one request, GRANT can be a displayed folder or t for all outside paths."
                    (save-excursion (gptel-runner-ui--insert-result text end))
                    (set-buffer-modified-p nil)))))))
 
-(defun gptel-runner-ui--show-result (name node text &optional visit)
-  "Display NODE's result TEXT in NAME, with optional chat action VISIT."
+(defun gptel-runner-ui--display-inspection (name populate)
+  "Refresh the read-only buffer NAME using POPULATE, then display it."
   (let ((buffer (get-buffer-create name)))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
         (special-mode)
-        (insert (propertize (format "Result · %s" node) 'face 'bold))
-        (when visit
-          (insert "    ")
-          (insert-text-button "Open node chat" 'follow-link t
-                              'action (lambda (_) (funcall visit))))
-        (insert "\n\n")
-        (gptel-runner-ui--insert-result text 0)
+        (funcall populate)
         (set-buffer-modified-p nil)
         (goto-char (point-min))))
     (pop-to-buffer buffer)))
+
+(defun gptel-runner-ui--show-result (name node text &optional visit)
+  "Display NODE's result TEXT in NAME, with optional chat action VISIT."
+  (gptel-runner-ui--display-inspection
+   name
+   (lambda ()
+     (insert (propertize (format "Result · %s" node) 'face 'bold))
+     (when visit
+       (insert "    ")
+       (insert-text-button "Open node chat" 'follow-link t
+                           'action (lambda (_) (funcall visit))))
+     (insert "\n\n")
+     (gptel-runner-ui--insert-result text 0))))
 
 (defun gptel-runner-ui--final-text-call (run call)
   "Return RUN's successful last call if it has text and matches CALL.
@@ -1257,26 +1245,20 @@ read a run from the current session."
     (gptel-runner-resume-run run (unless (string-empty-p feedback) feedback))
     (revert-buffer)))
 
-(defun gptel-runner-ui--budget-additions (run &optional allow-empty)
-  "Read and return finite budget additions for RUN as a keyword plist.
+(defun gptel-runner-ui--budget-additions (&optional run allow-empty)
+  "Read budget additions for RUN, prompting only for finite limits.
+Without RUN, prompt for all limits for a background worker to apply.
 With ALLOW-EMPTY, an iteration increase alone is sufficient."
-  (let* ((budget (gptel-runner-run-budget run))
-         (requests
-          (and (gptel-runner-budget-max-requests budget)
-               (read-number "Additional requests (0 for none): " 0)))
-         (calls
-          (and (gptel-runner-budget-max-calls budget)
-               (read-number "Additional calls (0 for none): " 0)))
-         (duration
-          (and (gptel-runner-budget-max-duration budget)
-               (read-number "Additional active seconds (0 for none): " 0)))
-         additions)
-    (when (and requests (> requests 0))
-      (setq additions (plist-put additions :additional-requests requests)))
-    (when (and calls (> calls 0))
-      (setq additions (plist-put additions :additional-calls calls)))
-    (when (and duration (> duration 0))
-      (setq additions (plist-put additions :additional-duration duration)))
+  (let ((budget (and run (gptel-runner-run-budget run)))
+        additions)
+    (dolist (spec '((:additional-requests "requests" gptel-runner-budget-max-requests)
+                    (:additional-calls "calls" gptel-runner-budget-max-calls)
+                    (:additional-duration "active seconds" gptel-runner-budget-max-duration)))
+      (pcase-let ((`(,key ,label ,limit) spec))
+        (when (or (null budget) (funcall limit budget))
+          (let ((value (read-number (format "Additional %s (0 for none): " label) 0)))
+            (when (> value 0)
+              (setq additions (plist-put additions key value)))))))
     (unless (or additions allow-empty)
       (user-error "No finite budget was increased"))
     additions))

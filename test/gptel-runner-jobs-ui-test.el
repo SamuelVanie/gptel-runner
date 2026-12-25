@@ -555,17 +555,19 @@
          '(gptel-runner-jobs-ui--row-action))
         local remote)
     (with-temp-buffer
-      (cl-letf (((symbol-function 'tabulated-list-get-id)
-                 (lambda () '(run "run-1")))
-                ((symbol-function 'gptel-runner-background-menu)
+      ;; Compiled callers inline tabulated-list-get-id.  Exercise actual rows.
+      (tabulated-list-mode)
+      (setq tabulated-list-format [("Run" 16)]
+            tabulated-list-entries '(((run "run-1") ["Local"])
+                                     ((background-run "invocation-1") ["Background"])))
+      (tabulated-list-print)
+      (goto-char (point-min))
+      (cl-letf (((symbol-function 'gptel-runner-background-menu)
                  (lambda () (interactive) (setq remote t))))
         (gptel-runner-ui--dispatch-menu (lambda () (setq local t)))
         (should local)
-        (should-not remote))
-      (cl-letf (((symbol-function 'tabulated-list-get-id)
-                 (lambda () '(background-run "invocation-1")))
-                ((symbol-function 'gptel-runner-background-menu)
-                 (lambda () (interactive) (setq remote t))))
+        (should-not remote)
+        (forward-line)
         (gptel-runner-ui--dispatch-menu
          (lambda () (ert-fail "External row opened local actions")))
         (should remote)))))

@@ -305,7 +305,7 @@ ANSWERS accompany `answer'."
       (unless interactions
         (insert (propertize "No pending questions or tool approvals.\n\n" 'face 'shadow))))))
 
-(defun gptel-runner-panel--receipts (run)
+(defun gptel-runner-panel--insert-receipts (run)
   "Update submitted command statuses from RUN and display them inline."
   (when gptel-runner-panel--receipts
     (insert (propertize "Recent actions\n" 'face 'bold))
@@ -348,7 +348,7 @@ ANSWERS accompany `answer'."
             (gptel-runner-ui--run-state
              (plist-get run :state) (plist-get run :auto-approve-tools)) "\n\n")
     (gptel-runner-panel--auto-approve-button run call)
-    (gptel-runner-panel--receipts run)
+    (gptel-runner-panel--insert-receipts run)
     (if call
         (progn
           (gptel-runner-panel--button

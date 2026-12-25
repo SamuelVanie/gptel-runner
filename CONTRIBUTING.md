@@ -5,7 +5,6 @@ New scheduler behavior should have deterministic fake-driver coverage; adapter
 changes should include mocked contract tests and must keep all private gptel
 symbols inside `gptel-runner-gptel.el`.
 
-Do not copy upstream implementation code while the project license remains
-unresolved.  Do not publish or tag a release until the license blocker in
-`PLAN.md` is closed.
+Do not copy upstream implementation code, publish, or tag a release until
+the project has selected a license. See the [development notes](docs/guide.md#development).
 

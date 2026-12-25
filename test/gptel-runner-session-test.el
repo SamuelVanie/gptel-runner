@@ -1163,6 +1163,27 @@
         (when (buffer-live-p child) (kill-buffer child))
         (delete-directory gptel-agent-session-directory t)))))
 
+(ert-deftest gptel-runner-session-interrupted-import-discards-partial-chat ()
+  (gptel-runner-session-test--with-run
+    (dolist (format '(record legacy))
+      (let (partial)
+        (unwind-protect
+            (cl-letf (((symbol-function 'gptel-runner-gptel--restore-tool-folds)
+                       (lambda ()
+                         (setq partial (current-buffer))
+                         (throw 'interrupted t))))
+              (should
+               (catch 'interrupted
+                 (if (eq format 'record)
+                     (gptel-runner-gptel-chat-from-record
+                      (list :version 1 :mode 'text-mode :point 1 :text "Draft"
+                            :name "*partial import*" :directory default-directory))
+                   (gptel-runner-gptel-chat-from-text
+                    "Draft\n;; Local Variables:\n;; mode: text\n;; End:\n"))
+                 nil))
+              (should-not (buffer-live-p partial)))
+          (when (buffer-live-p partial) (kill-buffer partial)))))))
+
 (ert-deftest gptel-runner-session-failed-native-import-never-persists ()
   (skip-unless (and (require 'gptel-agent nil t)
                     (gptel-runner-store--agent-sessions-p)))

@@ -975,8 +975,12 @@ iterations cannot mutate earlier list or vector data.  Because the history is
 an ordinary blackboard value, durable snapshots preserve it and downstream
 prompt functions read it with `gptel-runner-get`.
 
-Finite request, call, and active-duration limits can be increased while a run
-is still running or paused:
+Use nonnegative integers for `:max-requests` and `:max-calls`. Zero prevents
+the first request or call. Use a positive, finite number of seconds for
+`:max-duration`. A limit of `nil` leaves that budget unlimited.
+
+You can raise finite limits while a run is running or paused. Add whole
+requests and calls, and use positive, finite increments for active seconds.
 
 ```elisp
 (gptel-runner-extend my-run

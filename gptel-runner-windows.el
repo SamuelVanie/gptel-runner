@@ -78,15 +78,12 @@
                           (Exec nil (Command nil ,(car command))
                                 (Arguments nil ,(mapconcat #'gptel-runner-windows--quote
                                                            (cdr command) " ")))))))
-    (let ((coding-system-for-write 'utf-16le-with-signature)
-          (temporary (make-temp-file (expand-file-name ".task-" (file-name-directory file)))))
-      (unwind-protect
-          (progn
-            (with-temp-file temporary
-              (insert "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n")
-              (xml-print (list task)))
-            (rename-file temporary file t))
-        (when (file-exists-p temporary) (delete-file temporary))))
+    (gptel-runner-jobs--write-scheduler-file
+     file (with-temp-buffer
+            (insert "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n")
+            (xml-print (list task))
+            (buffer-string))
+     'utf-16le-with-signature)
     ;; schtasks.exe also accepts UNC paths.  Use native separators in its
     ;; /XML argument so a network path cannot be mistaken for a switch.
     (if (eq system-type 'windows-nt) (subst-char-in-string ?/ ?\\ file) file)))

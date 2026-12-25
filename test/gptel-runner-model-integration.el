@@ -460,6 +460,32 @@
     (should (zerop executions))
     (should (eq 'retry-wait (gptel-runner-call-state call)))))
 
+(ert-deftest gptel-runner-model-each-streamed-call-needs-a-distinct-match ()
+  (let ((a '(:type "function_call" :call_id "a" :name "runner_read" :arguments "{}"))
+        (b '(:type "function_call" :call_id "b" :name "runner_read" :arguments "{}")))
+    (dolist (duplicate '(nil t))
+      (gptel-runner-model--with-request 'responses t
+        (gptel-runner-transport--stream
+         request (list "response.output_item.done" :item a)
+         (list "response.output_item.done" :item b)
+         (list "response.completed" :response
+               (list :status "completed" :output (vector (if duplicate a b) a))))
+        (gptel-runner-transport--exit request 0)
+        (if duplicate
+            (progn
+              (should (zerop executions))
+              (should (eq 'retry-wait (gptel-runner-call-state call))))
+          (should (= 2 executions)))))))
+
+(ert-deftest gptel-runner-model-response-argument-order ()
+  (let ((tools '((:id "a" :name "read" :args (:input [(:a 1 :b [2 3])])))))
+    (dolist (case '(("{\"input\":[{\"b\":[2,3],\"a\":1}]}" t)
+                    ("{\"input\":[{\"b\":[3,2],\"a\":1}]}" nil)
+                    ("{\"input\":[{\"a\":1,\"a\":1}]}" nil)))
+      (let ((proposal (list :call_id "a" :name "read" :arguments (car case))))
+        (should (eq (gptel-runner-gptel--proposals-match-p (list proposal) tools)
+                    (cadr case)))))))
+
 (ert-deftest gptel-runner-model-synthesis-does-not-restart-the-task ()
   (gptel-runner-gptel-test--with-transport
     (gptel-runner-register-agent 'reader)

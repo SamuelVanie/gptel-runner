@@ -806,6 +806,29 @@ When IMMEDIATE is non-nil, bypass the automatic checkpoint debounce."
        (gptel-runner--emit run 'snapshot-error nil nil err)
        nil))))
 
+(defun gptel-runner--positive-finite-p (value)
+  "Return non-nil if VALUE is a positive, finite number."
+  (and (numberp value) (< 0 value 1.0e+INF)))
+
+(defun gptel-runner--validate-run-options (options)
+  "Validate common launch OPTIONS for local runs and saved jobs.
+Job definitions can omit keys that the workflow supplies at launch."
+  (when (and (plist-member options :completion)
+             (not (memq (plist-get options :completion) '(handoff response))))
+    (user-error ":completion must be handoff or response"))
+  (unless (booleanp (plist-get options :auto-approve-tools))
+    (user-error ":auto-approve-tools must be t or nil"))
+  (when-let* ((entry (plist-member options :max-concurrency)))
+    (unless (and (integerp (cadr entry)) (> (cadr entry) 0))
+      (user-error ":max-concurrency must be a positive integer")))
+  (dolist (key '(:max-requests :max-calls))
+    (when-let* ((limit (plist-get options key)))
+      (unless (natnump limit)
+        (user-error "%s must be a nonnegative integer or nil" key))))
+  (when-let* ((duration (plist-get options :max-duration)))
+    (unless (gptel-runner--positive-finite-p duration)
+      (user-error ":max-duration must be positive and finite"))))
+
 (defun gptel-runner--duration-due-p (run)
   "Return non-nil when RUN's active duration allowance has elapsed."
   (and (gptel-runner-run-duration-remaining run)
@@ -1304,14 +1327,18 @@ are never attributed to this function."
                      (gptel-runner--check-duration run (not driver-counts)))
             (gptel-runner--start-driver call generation)))))))
 
+(defun gptel-runner--cancel-retry (call)
+  "Disarm any pending retry timer for CALL."
+  (when (timerp (gptel-runner-call-retry-timer call))
+    (cancel-timer (gptel-runner-call-retry-timer call)))
+  (setf (gptel-runner-call-retry-timer call) nil))
+
 (defun gptel-runner--finish-call (call state &optional value)
   "Terminalize CALL as STATE with VALUE exactly once."
   (unless (gptel-runner--call-terminal-p call)
     (let ((run (gptel-runner-call-run call)))
-      (when (timerp (gptel-runner-call-retry-timer call))
-        (cancel-timer (gptel-runner-call-retry-timer call)))
-      (setf (gptel-runner-call-retry-timer call) nil
-            (gptel-runner-call-state call) state
+      (gptel-runner--cancel-retry call)
+      (setf (gptel-runner-call-state call) state
             (gptel-runner-call-tool-names call) nil
             (gptel-runner-call-finished-at call) (float-time))
       (if (eq state 'succeeded)
@@ -1546,22 +1573,25 @@ OWNER identifies the downstream node whose question this call serves."
       (gptel-runner--drain-queue run)
       call)))
 
+(defun gptel-runner--interrupt-call (call)
+  "Invalidate CALL's callbacks and remove queued work before driver teardown.
+Return the new generation so the caller can detect intervening cancellation."
+  (let ((run (gptel-runner-call-run call))
+        (generation (cl-incf (gptel-runner-call-generation call))))
+    (gptel-runner--cancel-retry call)
+    (setf (gptel-runner-run-queue run) (delq call (gptel-runner-run-queue run)))
+    generation))
+
 (defun gptel-runner-abort-call (call &optional reason)
   "Cancel CALL for REASON and invalidate its asynchronous callbacks."
   (unless (gptel-runner--call-terminal-p call)
-    (let ((run (gptel-runner-call-run call)))
-      (cl-incf (gptel-runner-call-generation call))
-      (when (timerp (gptel-runner-call-retry-timer call))
-        (cancel-timer (gptel-runner-call-retry-timer call)))
-      (setf (gptel-runner-call-retry-timer call) nil
-            (gptel-runner-run-queue run)
-            (delq call (gptel-runner-run-queue run)))
-      (when (and (not (gptel-runner--elisp-call-p call))
-                 (memq (gptel-runner-call-state call)
-                       '(running retry-wait waiting-tool waiting-confirmation
-                         waiting-feedback)))
-        (gptel-runner--stop-driver call #'gptel-runner-driver-cancel))
-      (gptel-runner--finish-call call 'cancelled (or reason 'user)))))
+    (gptel-runner--interrupt-call call)
+    (when (and (not (gptel-runner--elisp-call-p call))
+               (memq (gptel-runner-call-state call)
+                     '(running retry-wait waiting-tool waiting-confirmation
+                       waiting-feedback)))
+      (gptel-runner--stop-driver call #'gptel-runner-driver-cancel))
+    (gptel-runner--finish-call call 'cancelled (or reason 'user))))
 
 (defun gptel-runner--pausable-call-p (call)
   "Whether CALL can be paused individually for feedback.
@@ -1580,12 +1610,7 @@ feedback without asking the driver to stop external work."
   (unless (or (gptel-runner--call-terminal-p call)
               (memq (gptel-runner-call-state call) '(paused waiting-feedback)))
     (let ((run (gptel-runner-call-run call))
-          (generation (cl-incf (gptel-runner-call-generation call))))
-      (when (timerp (gptel-runner-call-retry-timer call))
-        (cancel-timer (gptel-runner-call-retry-timer call)))
-      (setf (gptel-runner-call-retry-timer call) nil
-            (gptel-runner-run-queue run)
-            (delq call (gptel-runner-run-queue run)))
+          (generation (gptel-runner--interrupt-call call)))
       (if external-work-finished
           (gptel-runner--stop-driver call #'gptel-runner-driver-await-feedback)
         (when (gptel-runner--pausable-call-p call)

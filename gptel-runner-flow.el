@@ -63,19 +63,23 @@ Timers cannot preempt Lisp that does not yield to Emacs.
 Elisp steps consume concurrency slots but no agent-call or request budget."
   (gptel-runner--make-node 'elisp properties))
 
-(defun gptel-runner-sequence (&rest arguments)
-  "Return a fail-fast sequence described by ARGUMENTS.
-Leading keyword/value pairs set properties such as `:id' and inherited
-`:context'; the remaining arguments are child nodes."
+(defun gptel-runner--group-node (kind arguments)
+  "Build a KIND node from leading keyword pairs and child nodes in ARGUMENTS."
   (let (properties)
     (while (keywordp (car arguments))
       (let ((key (pop arguments)))
         (unless arguments (error "Missing value for %S" key))
         (setq properties (plist-put properties key (pop arguments)))))
-    (when (and (plist-member properties :id)
+    (when (and (eq kind 'sequence) (plist-member properties :id)
                (null (plist-get properties :id)))
       (user-error "Sequence :id cannot be nil"))
-    (gptel-runner--make-node 'sequence properties arguments)))
+    (gptel-runner--make-node kind properties arguments)))
+
+(defun gptel-runner-sequence (&rest arguments)
+  "Return a fail-fast sequence described by ARGUMENTS.
+Leading keyword/value pairs set properties such as `:id' and inherited
+`:context'; the remaining arguments are child nodes."
+  (gptel-runner--group-node 'sequence arguments))
 
 (defun gptel-runner-branch (&rest properties)
   "Return a predicate branch described by PROPERTIES.
@@ -152,12 +156,7 @@ Values are shared with RUN and should be treated as read-only."
 Leading keyword/value pairs set `:id', `:policy', `:minimum-successes', and
 `:save-as'.  A `:context' property is inherited by every child.  Remaining
 arguments are child nodes."
-  (let (properties)
-    (while (keywordp (car arguments))
-      (let ((key (pop arguments)))
-        (unless arguments (error "Missing value for %S" key))
-        (setq properties (plist-put properties key (pop arguments)))))
-    (gptel-runner--make-node 'parallel properties arguments)))
+  (gptel-runner--group-node 'parallel arguments))
 
 (defun gptel-runner--generated-node-ids (workflow)
   "Return WORKFLOW's generated IDs and a digest of their layout, or nil."
@@ -287,10 +286,6 @@ When WORKSPACE is non-nil, also require every declared file to be readable."
              owner path)))))
      (t (user-error "Invalid context source for %s: %S" owner source)))))
 
-(defun gptel-runner--node-path (root target)
-  "Return the path from ROOT to TARGET, including both nodes."
-  (gptel-runner-node-path root target))
-
 (defun gptel-runner--read-context-file (run node file)
   "Return FILE's contents, resolving it from NODE's workspace in RUN."
   (let ((path (expand-file-name file (gptel-runner-node-workspace run node))))
@@ -327,7 +322,6 @@ Return (LABEL . TEXT), or nil when SOURCE adds no user message text."
 (defun gptel-runner--node-context-sources (run node agent)
   "Return labeled context sources for AGENT at NODE in RUN, in prompt order."
   (let* ((workflow (gptel-runner-run-workflow run))
-         (root (gptel-runner-workflow-root workflow))
          (workflow-context
           (plist-get (gptel-runner-workflow-options workflow) :context))
          (run-context (plist-get (gptel-runner-run-options run) :context))
@@ -342,7 +336,7 @@ Return (LABEL . TEXT), or nil when SOURCE adds no user message text."
               (cons (format "Node %s" (gptel-runner-node-id ancestor))
                     (plist-get (gptel-runner-node-properties ancestor)
                                :context)))
-            (gptel-runner--node-path root node))))
+            (gptel-runner-node-path run node))))
          entries)
     (dolist (layer layers (nreverse entries))
       (dolist (source (gptel-runner--context-sources (cdr layer)))
@@ -398,23 +392,14 @@ With RUN-ONLY, include just run-wide context for a resumed discussion."
       ((or 'agent 'elisp 'parallel 'try) (plist-get props :save-as))
       ('repeat (plist-get props :save-history-as)))))
 
-(defun gptel-runner--find-node (root id)
-  "Return the node named ID below ROOT, or nil when it is absent."
-  (gptel-runner-find-node root id))
-
 (defun gptel-runner--workflow-repeat-limits (root)
   "Return a table containing every repeat limit below ROOT."
   (let ((limits (make-hash-table :test #'equal)))
-    (cl-labels
-        ((walk
-          (node)
-          (when (eq (gptel-runner-node-kind node) 'repeat)
-            (puthash (gptel-runner-node-id node)
-                     (plist-get (gptel-runner-node-properties node) :max)
-                     limits))
-          (mapc #'walk (gptel-runner-node-children node))))
-      (walk root))
-    limits))
+    (dolist (node (gptel-runner-list-nodes root) limits)
+      (when (eq (gptel-runner-node-kind node) 'repeat)
+        (puthash (gptel-runner-node-id node)
+                 (plist-get (gptel-runner-node-properties node) :max)
+                 limits)))))
 
 (defun gptel-runner--node-save-keys (node)
   "Return all blackboard keys written by NODE and its descendants."
@@ -500,8 +485,7 @@ or directories to remain available.  New execution checks its own inputs."
                  (unless (gptel-runner-node-p (plist-get props key))
                    (user-error "Finalization node %S needs a %S node" id key)))
                (let ((duration (plist-get props :max-duration)))
-                 (unless (and (numberp duration) (> duration 0)
-                              (< duration 1.0e+INF))
+                 (unless (gptel-runner--positive-finite-p duration)
                    (user-error "Finalization node %S needs a positive finite :max-duration" id)))
                (dolist (key '(:max-calls :max-requests))
                  (let ((limit (if (plist-member props key)
@@ -521,8 +505,7 @@ or directories to remain available.  New execution checks its own inputs."
                (unless (memq (plist-get props :async) '(nil t))
                  (user-error "Elisp node %S has invalid :async" id))
                (when-let* ((timeout (plist-get props :timeout)))
-                 (unless (and (numberp timeout) (> timeout 0)
-                              (< timeout 1.0e+INF))
+                 (unless (gptel-runner--positive-finite-p timeout)
                    (user-error "Elisp node %S needs a positive finite :timeout" id)))
                (unless (memq (or (plist-get props :workspace-mode) 'read)
                              '(read write))
@@ -1564,8 +1547,9 @@ DRIVER defaults to `gptel-runner-default-driver'.  Agent workflows load
 the gptel adapter when no driver is configured.  Elisp-only workflows
 need no driver.
 MAX-REQUESTS, MAX-CALLS, MAX-CONCURRENCY, and
-MAX-DURATION override workflow defaults.  MAX-DURATION is a positive finite
-number of seconds or nil for unlimited duration.  ALLOW-WRITES must be
+MAX-DURATION override workflow defaults.  Request and call limits are
+nonnegative integers or nil for unlimited use.  MAX-DURATION is a positive
+finite number of seconds or nil for unlimited duration.  ALLOW-WRITES must be
 explicitly non-nil for any workflow containing a write step.
 Non-nil ALLOW-UNCONFIRMED-TOOLS skips gptel tool confirmations, including
 approval for reads outside the working directory.  It defaults to the
@@ -1633,19 +1617,10 @@ CALLBACK runs exactly once with the terminal run."
                           :persist arguments defaults persist))))
     (unless (file-directory-p directory)
       (user-error "Run workspace is not a directory: %s" directory))
-    (unless (memq (plist-get options :completion) '(handoff response))
-      (user-error ":completion must be handoff or response"))
-    (unless (booleanp (plist-get options :auto-approve-tools))
-      (user-error ":auto-approve-tools must be t or nil"))
+    (gptel-runner--validate-run-options options)
     (when (and (plist-get options :persist)
                (null (gptel-runner-workflow-name definition)))
       (user-error "Persistent runs require a named workflow"))
-    (unless (and (integerp (plist-get options :max-concurrency))
-                 (> (plist-get options :max-concurrency) 0))
-      (user-error ":max-concurrency must be positive"))
-    (when-let* ((duration (plist-get options :max-duration)))
-      (unless (and (numberp duration) (> duration 0) (< duration 1.0e+INF))
-        (user-error ":max-duration must be positive and finite")))
     (gptel-runner--validate-workflow
      root allow-writes directory
      (list (cons "workflow" (plist-get defaults :context))
@@ -1814,14 +1789,17 @@ Rebuild their continuations before sending feedback to a specific chat."
                            (gptel-runner-run-calls run))))
     (gptel-runner-resume-run run)))
 
-(defun gptel-runner--validate-extension-amount (value name integer-only)
-  "Validate extension VALUE named NAME.
-Require an integer when INTEGER-ONLY is non-nil."
-  (when (and value
-             (not (and (numberp value) (> value 0)
-                       (or (not integer-only) (integerp value)))))
-    (user-error "%s must be %s"
-                name (if integer-only "a positive integer" "positive"))))
+(defun gptel-runner--validate-extensions (run requests calls duration)
+  "Check REQUESTS, CALLS and DURATION before changing RUN or its timers."
+  (when (and requests (not (and (integerp requests) (> requests 0))))
+    (user-error "ADDITIONAL-REQUESTS must be a positive integer"))
+  (when (and calls (not (and (integerp calls) (> calls 0))))
+    (user-error "ADDITIONAL-CALLS must be a positive integer"))
+  (when duration
+    (let ((limit (gptel-runner-budget-max-duration (gptel-runner-run-budget run))))
+      (unless (and (gptel-runner--positive-finite-p duration)
+                   (or (null limit) (gptel-runner--positive-finite-p (+ limit duration))))
+        (user-error "ADDITIONAL-DURATION must keep the duration positive and finite")))))
 
 (defun gptel-runner--terminal-failure-data (run)
   "Return RUN's retained or session-local terminal failure data."
@@ -1897,40 +1875,21 @@ finite limits whose accounting has reached the limit."
        failure)
     (gptel-runner--budget-kinds-at-limit run)))
 
-(defun gptel-runner--extension-for-kind
-    (kind additional-requests additional-calls additional-duration)
-  "Return the requested extension for budget KIND.
-ADDITIONAL-REQUESTS, ADDITIONAL-CALLS, and ADDITIONAL-DURATION are the
-candidate increments."
-  (pcase kind
-    ('requests additional-requests)
-    ('calls additional-calls)
-    ('duration additional-duration)))
-
-(defun gptel-runner--extend-budget (run slot amount)
-  "Increase RUN's finite budget SLOT by AMOUNT when AMOUNT is non-nil."
-  (when amount
-    (let* ((budget (gptel-runner-run-budget run))
-           (current
-            (pcase slot
-              ('requests (gptel-runner-budget-max-requests budget))
-              ('calls (gptel-runner-budget-max-calls budget))
-              ('duration (gptel-runner-budget-max-duration budget))))
-           (new (and current (+ current amount))))
-      (when new
-        (pcase slot
-          ('requests
-           (setf (gptel-runner-budget-max-requests budget) new))
-          ('calls
-           (setf (gptel-runner-budget-max-calls budget) new))
-          ('duration
-           (setf (gptel-runner-budget-max-duration budget) new
-                 (gptel-runner-run-duration-remaining run)
-                 (+ (or (gptel-runner-run-duration-remaining run) 0)
-                    amount))))
-        (setf (gptel-runner-run-options run)
-              (plist-put (gptel-runner-run-options run)
-                         (intern (format ":max-%s" slot)) new))))))
+(defun gptel-runner--apply-extensions (run requests calls duration)
+  "Increase RUN's finite limits by the validated REQUESTS, CALLS and DURATION.
+Keep the launch options used by reruns in sync with the active budget."
+  (let ((budget (gptel-runner-run-budget run)))
+    (when (and requests (gptel-runner-budget-max-requests budget))
+      (setf (plist-get (gptel-runner-run-options run) :max-requests)
+            (cl-incf (gptel-runner-budget-max-requests budget) requests)))
+    (when (and calls (gptel-runner-budget-max-calls budget))
+      (setf (plist-get (gptel-runner-run-options run) :max-calls)
+            (cl-incf (gptel-runner-budget-max-calls budget) calls)))
+    (when (and duration (gptel-runner-budget-max-duration budget))
+      (setf (plist-get (gptel-runner-run-options run) :max-duration)
+            (cl-incf (gptel-runner-budget-max-duration budget) duration)
+            (gptel-runner-run-duration-remaining run)
+            (+ (or (gptel-runner-run-duration-remaining run) 0) duration)))))
 
 (defun gptel-runner--record-live-extension
     (run additional-requests additional-calls additional-duration)
@@ -1972,9 +1931,7 @@ CALLBACK, when non-nil, replaces the callback for the next terminal state."
     ;; Account for elapsed active time before replacing the duration timer.
     (when clock-running
       (gptel-runner--stop-duration-clock run))
-    (gptel-runner--extend-budget run 'requests requests)
-    (gptel-runner--extend-budget run 'calls calls)
-    (gptel-runner--extend-budget run 'duration duration)
+    (gptel-runner--apply-extensions run requests calls duration)
     (when clock-running
       (gptel-runner--start-duration-clock run))
     (gptel-runner--record-live-extension run requests calls duration)
@@ -1990,30 +1947,22 @@ CALLBACK, when non-nil, replaces the callback for the next terminal state."
     (gptel-runner--checkpoint run)
     run))
 
-(defun gptel-runner--context-extension-for-kind (context kind)
-  "Return CONTEXT's previously authorized extension for budget KIND."
-  (plist-get context (intern (format ":additional-%s" kind))))
-
-(defun gptel-runner--reapply-extension-budgets (run context kinds)
-  "Reapply CONTEXT's budget increments for exhausted KINDS in RUN.
-Return an ordered plist describing the increments that were reapplied."
-  (let (reapplied)
-    (dolist (kind kinds)
-      (let ((amount (gptel-runner--context-extension-for-kind context kind)))
-        (gptel-runner--extend-budget run kind amount)
-        (setq reapplied
-              (plist-put reapplied
-                         (intern (format ":additional-%s" kind)) amount))))
-    reapplied))
+(defun gptel-runner--required-extensions (context kinds)
+  "Select the increments for exhausted KINDS from CONTEXT, or signal an error."
+  (let (required)
+    (dolist (kind kinds required)
+      (let* ((key (intern (format ":additional-%s" kind)))
+             (amount (plist-get context key)))
+        (unless amount
+          (user-error "Run exhausted %s; use gptel-runner-extend with %s" kind key))
+        (setq required (plist-put required key amount))))))
 
 (defun gptel-runner--repeat-context-node (run context failure)
   "Return the repeat node in CONTEXT when FAILURE exhausted it in RUN."
   (when (and (eq (plist-get failure :type) 'iteration-budget)
              (eq (plist-get context :kind) 'repeat))
-    (let* ((root (gptel-runner-workflow-root
-                  (gptel-runner-run-workflow run)))
-           (node-id (plist-get context :node-id))
-           (node (gptel-runner--find-node root node-id)))
+    (let* ((node-id (plist-get context :node-id))
+           (node (gptel-runner-find-node run node-id)))
       (when (and node
                  (eq (gptel-runner-node-kind node) 'repeat)
                  (eq (gethash node-id (gptel-runner-run-node-states run))
@@ -2190,11 +2139,7 @@ use it for the retried run's next terminal transition."
                         (remq 'calls (remq 'requests budgets))
                       budgets))
            (context (gptel-runner-run-extension-context run))
-           (missing
-            (cl-remove-if
-             (lambda (kind)
-               (gptel-runner--context-extension-for-kind context kind))
-             budgets))
+           (reapplied (gptel-runner--required-extensions context budgets))
            (repeat-node
             (and failure
                  (gptel-runner--repeat-context-node run context failure)))
@@ -2202,21 +2147,15 @@ use it for the retried run's next terminal transition."
             (and (listp failure)
                  (eq (plist-get failure :type) 'iteration-budget))))
       (gptel-runner--validate-rewinds run rewinds)
-      ;; Validate every needed increment before mutating any limit.
-      (when (and budgets missing)
-        (user-error
-         (concat "Run exhausted budget %S; use gptel-runner-extend "
-                 "with the corresponding :additional-* value")
-         budgets))
       (when (and repeat-failure (not repeat-node))
-        (user-error
-         (concat "Run exhausted a repeat limit; use "
-                 "gptel-runner-extend-repeat")))
-      (let ((reapplied
-             (and budgets
-                  (gptel-runner--reapply-extension-budgets
-                   run context budgets)))
-            repeat-data)
+        (user-error "Run exhausted a repeat limit; use gptel-runner-extend-repeat"))
+      (let (repeat-data)
+        (when reapplied
+          (let ((requests (plist-get reapplied :additional-requests))
+                (calls (plist-get reapplied :additional-calls))
+                (duration (plist-get reapplied :additional-duration)))
+            (gptel-runner--validate-extensions run requests calls duration)
+            (gptel-runner--apply-extensions run requests calls duration)))
         (when repeat-node
           (let* ((node-id (gptel-runner-node-id repeat-node))
                  (old-limit (gptel-runner--repeat-limit run repeat-node))
@@ -2374,12 +2313,8 @@ Apply ADDITIONAL-REQUESTS, ADDITIONAL-CALLS and ADDITIONAL-DURATION to
 the limits.  CONTEXT adds run-wide sources.  CALLBACK optionally replaces
 the terminal callback."
   (setq run (gptel-runner--resolve-run run))
-  (gptel-runner--validate-extension-amount
-   additional-requests "ADDITIONAL-REQUESTS" t)
-  (gptel-runner--validate-extension-amount
-   additional-calls "ADDITIONAL-CALLS" t)
-  (gptel-runner--validate-extension-amount
-   additional-duration "ADDITIONAL-DURATION" nil)
+  (gptel-runner--validate-extensions
+   run additional-requests additional-calls additional-duration)
   (unless (gptel-runner--run-terminal-p run)
     (user-error "Run %s is not finished" (gptel-runner-run-id run)))
   (gptel-runner--validate-context context "continuation")
@@ -2427,9 +2362,8 @@ the terminal callback."
       (gptel-runner--clear-repeat-progress run root))
     (when reset-budget
       (gptel-runner--reset-budget-accounting run))
-    (gptel-runner--extend-budget run 'requests additional-requests)
-    (gptel-runner--extend-budget run 'calls additional-calls)
-    (gptel-runner--extend-budget run 'duration additional-duration)
+    (gptel-runner--apply-extensions
+     run additional-requests additional-calls additional-duration)
     (gptel-runner--restart-run
      run (if observation 'run-continued 'run-rerun)
      (list :cycle (plist-get entry :cycle)
@@ -2461,12 +2395,8 @@ terminal transition.
 This function handles request, call, and duration budget exhaustion.  Use
 `gptel-runner-extend-repeat' when a repeat node exhausted its `:max'."
   (setq run (gptel-runner--resolve-run run))
-  (gptel-runner--validate-extension-amount
-   additional-requests "ADDITIONAL-REQUESTS" t)
-  (gptel-runner--validate-extension-amount
-   additional-calls "ADDITIONAL-CALLS" t)
-  (gptel-runner--validate-extension-amount
-   additional-duration "ADDITIONAL-DURATION" nil)
+  (gptel-runner--validate-extensions
+   run additional-requests additional-calls additional-duration)
   (unless (or additional-requests additional-calls additional-duration)
     (user-error "Provide at least one positive budget extension"))
   (let ((state (gptel-runner-run-state run)))
@@ -2486,20 +2416,14 @@ This function handles request, call, and duration budget exhaustion.  Use
                "Run exhausted a repeat limit; use gptel-runner-extend-repeat")
             (user-error "Run %s did not exhaust a run-level budget"
                         (gptel-runner-run-id run))))
-        (dolist (kind exhausted)
-          (unless (gptel-runner--extension-for-kind
-                   kind additional-requests additional-calls
-                   additional-duration)
-            (user-error "Run exhausted %s; provide :additional-%s"
-                        kind kind)))
-        (setf (gptel-runner-run-extension-context run)
-              (list :kind 'run
-                    :additional-requests additional-requests
-                    :additional-calls additional-calls
-                    :additional-duration additional-duration))
-        (gptel-runner--extend-budget run 'requests additional-requests)
-        (gptel-runner--extend-budget run 'calls additional-calls)
-        (gptel-runner--extend-budget run 'duration additional-duration)
+        (let ((context (list :kind 'run
+                             :additional-requests additional-requests
+                             :additional-calls additional-calls
+                             :additional-duration additional-duration)))
+          (gptel-runner--required-extensions context exhausted)
+          (setf (gptel-runner-run-extension-context run) context))
+        (gptel-runner--apply-extensions
+         run additional-requests additional-calls additional-duration)
         (gptel-runner--restart-run
          run 'run-extended
          (list :exhausted exhausted
@@ -2523,22 +2447,14 @@ ADDITIONAL-CALLS, and ADDITIONAL-DURATION increase corresponding finite run
 budgets; unlimited budgets remain unlimited.  When CALLBACK is non-nil, use it
 for the extended run's next terminal transition."
   (setq run (gptel-runner--resolve-run run))
-  (unless additional-iterations
+  (unless (and (integerp additional-iterations) (> additional-iterations 0))
     (user-error "ADDITIONAL-ITERATIONS must be a positive integer"))
-  (gptel-runner--validate-extension-amount
-   additional-iterations "ADDITIONAL-ITERATIONS" t)
-  (gptel-runner--validate-extension-amount
-   additional-requests "ADDITIONAL-REQUESTS" t)
-  (gptel-runner--validate-extension-amount
-   additional-calls "ADDITIONAL-CALLS" t)
-  (gptel-runner--validate-extension-amount
-   additional-duration "ADDITIONAL-DURATION" nil)
+  (gptel-runner--validate-extensions
+   run additional-requests additional-calls additional-duration)
   (unless (eq (gptel-runner-run-state run) 'failed)
     (user-error "Run %s did not fail at a repeat limit"
                 (gptel-runner-run-id run)))
-  (let* ((root (gptel-runner-workflow-root
-                (gptel-runner-run-workflow run)))
-         (node (gptel-runner--find-node root node-id)))
+  (let ((node (gptel-runner-find-node run node-id)))
     (unless node
       (user-error "Workflow has no node %S" node-id))
     (unless (eq (gptel-runner-node-kind node) 'repeat)
@@ -2568,9 +2484,8 @@ for the extended run's next terminal transition."
                   :additional-calls additional-calls
                   :additional-duration additional-duration))
       (puthash node-id new-limit limits)
-      (gptel-runner--extend-budget run 'requests additional-requests)
-      (gptel-runner--extend-budget run 'calls additional-calls)
-      (gptel-runner--extend-budget run 'duration additional-duration)
+      (gptel-runner--apply-extensions
+       run additional-requests additional-calls additional-duration)
       (gptel-runner--reset-subtree
        run (plist-get (gptel-runner-node-properties node) :body))
       (gptel-runner--restart-run
