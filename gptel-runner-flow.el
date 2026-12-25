@@ -1733,12 +1733,19 @@ When CALLBACK is non-nil, replace the previous terminal callback with it."
   (gptel-runner--checkpoint run)
   run)
 
+(defun gptel-runner--feedback-in-progress-p (run)
+  "Return non-nil if paused RUN has active or queued feedback work."
+  ;; Pausing clears ordinary work, but a review can still acquire a slot.
+  (or (gptel-runner-run-active-calls run) (gptel-runner-run-queue run)))
+
 (defun gptel-runner-resume-run (run &optional feedback callback)
   "Resume paused RUN with optional human FEEDBACK and CALLBACK.
 Completed nodes remain complete.  The first unfinished agent prompt receives
 FEEDBACK, and execution restarts from the workflow AST's safe checkpoint."
   (unless (eq (gptel-runner-run-state run) 'paused)
     (user-error "Run %s is not paused" (gptel-runner-run-id run)))
+  (when (gptel-runner--feedback-in-progress-p run)
+    (user-error "Wait for pending feedback before resuming the run"))
   (when feedback
     (puthash 'gptel-runner-resume-feedback feedback
              (gptel-runner-run-blackboard run)))
@@ -2548,6 +2555,7 @@ for the extended run's next terminal transition."
       ;; Parallel reviewers can both have finished answers waiting for a human.
       ;; Restarting now would supersede the other reviewer's pending acceptance.
       (if (and (eq (gptel-runner-run-state run) 'paused)
+               (not (gptel-runner--feedback-in-progress-p run))
                (not (cl-find 'waiting-feedback (gptel-runner-run-calls run)
                              :key #'gptel-runner-call-state)))
           (gptel-runner-resume-run run)
