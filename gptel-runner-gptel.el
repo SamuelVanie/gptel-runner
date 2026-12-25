@@ -647,6 +647,15 @@ Accept a live gptel tool, a (CATEGORY NAME) reference or a legacy NAME."
            (or gptel-runner-gptel--rendered-end (point-min))
            (if role (point) (point-min))))))
 
+(defun gptel-runner-gptel-skip-interrupted-feedback (buffer)
+  "Exclude unfinished feedback in restored BUFFER from default acceptance.
+Keep the transcript and any unsent draft intact for the next turn."
+  (with-current-buffer buffer
+    (save-restriction
+      (widen)
+      (setq gptel-runner-gptel--submitted-end
+            (copy-marker (gptel-runner-gptel--history-end))))))
+
 (defun gptel-runner-gptel--mark-submitted ()
   "Remember point as the end of this turn, separating a trailing draft."
   (setq gptel-runner-gptel--submitted-end (point-marker))
@@ -2125,6 +2134,21 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
             (buffer-substring-no-properties
              (prop-match-beginning match) (prop-match-end match))))))))
 
+(defun gptel-runner-gptel-manual-feedback-p (call)
+  "Whether CALL owns a review chat with a live ordinary gptel send."
+  (let ((buffer (gptel-runner-call-buffer call)))
+    (and (memq (gptel-runner-call-state call) '(paused waiting-feedback))
+         buffer (eq call (gptel-runner--buffer-call buffer))
+         (cl-some #'gptel--fsm-live-p
+                  (buffer-local-value 'gptel-runner-gptel--manual-requests buffer)))))
+
+(defun gptel-runner-gptel--remember-proposal (call)
+  "Keep CALL's latest completed response for the panel and checkpoints."
+  (when-let* ((buffer (gptel-runner-call-buffer call))
+              ((buffer-live-p buffer))
+              (response (gptel-runner-gptel--last-response buffer)))
+    (setf (gptel-runner-call-result call) response)))
+
 (defun gptel-runner-gptel--feedback-finished (call generation state fsm)
   "Finish CALL's feedback request at GENERATION in STATE using FSM."
   (unless (plist-get (gptel-fsm-info fsm) :runner-feedback-posted)
@@ -2146,13 +2170,8 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
           (plist-put (gptel-runner-call-driver-data call) :feedback-active nil))
     (gptel-runner-gptel--stop-supervision call)
     (gptel-runner-gptel--retire-request call)
-    ;; The worker panel and checkpoints read the proposed result from CALL.
-    ;; Use the same response span as Accept, excluding the unsent draft.
-    (when-let* (((eq state 'succeeded))
-                (buffer (gptel-runner-call-buffer call))
-                ((buffer-live-p buffer))
-                (response (gptel-runner-gptel--last-response buffer)))
-      (setf (gptel-runner-call-result call) response))
+    (when (eq state 'succeeded)
+      (gptel-runner-gptel--remember-proposal call))
     (setf (gptel-runner-call-state call) 'waiting-feedback
           (gptel-runner-call-tool-names call) nil)
     (gptel-runner-gptel--show-feedback-status call)
@@ -2485,8 +2504,15 @@ BUFFER may be a buffer or its name."
             (if (gptel--fsm-live-p fsm)
                 (let* ((info (gptel-fsm-info fsm))
                        ;; Keep the reservation until the terminal handlers unwind.
-                       (release (lambda (&rest _)
-                                  (run-at-time 0 nil #'gptel-runner-gptel--release-send buffer fsm))))
+                       (release
+                        (lambda (&rest _)
+                          (run-at-time 0 nil #'gptel-runner-gptel--release-send buffer fsm)
+                          ;; A new review can start before the release timer.
+                          (when (and (eq 'DONE (gptel-fsm-state fsm))
+                                     (eq call (gptel-runner--buffer-call buffer))
+                                     (memq (gptel-runner-call-state call) '(paused waiting-feedback))
+                                     (not (gptel-runner-gptel-manual-feedback-p call)))
+                            (gptel-runner-gptel--remember-proposal call)))))
                   (plist-put info :post (cons release (plist-get info :post))))
               (gptel-runner-gptel--release-send buffer fsm)))
         ((error quit)

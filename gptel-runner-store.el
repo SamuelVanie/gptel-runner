@@ -32,6 +32,8 @@
 (declare-function gptel-runner-gptel-submitted-end "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-rendered-end "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-restore-submitted-end "gptel-runner-gptel")
+(declare-function gptel-runner-gptel-skip-interrupted-feedback "gptel-runner-gptel")
+(declare-function gptel-runner-gptel-manual-feedback-p "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-restore-preset-directive "gptel-runner-gptel")
 
 (declare-function gptel-agent-session-buffer-record "gptel-agent-session")
@@ -414,6 +416,12 @@ and for nodes that execute without a gptel conversation."
                                 (gptel-runner-agent-preset (gptel-runner-call-agent call))
                                 (gptel-runner-call-workspace call))))
           (_ (user-error "Unknown saved chat format %S" (car chat))))
+        ;; Native chats carry their own prompt boundary.  Agent chats take
+        ;; it from the call.  Advance it only after the reader has run.
+        (when (plist-get (gptel-runner-call-driver-data call) :feedback-interrupted)
+          (gptel-runner-gptel-skip-interrupted-feedback buffer)
+          (setf (gptel-runner-call-driver-data call)
+                (plist-put (gptel-runner-call-driver-data call) :feedback-interrupted nil)))
         (with-current-buffer buffer
           (setq-local default-directory (gptel-runner-call-workspace call)))
         (gptel-runner-store-track-chat call buffer))))))
@@ -573,6 +581,12 @@ and for nodes that execute without a gptel conversation."
         :iteration (gptel-runner-call-iteration call)
         :discussion-owner (gptel-runner-call-discussion-owner call)
         :discussion-wait (plist-get (gptel-runner-call-driver-data call) :discussion-wait)
+        ;; A restored chat may be checkpointed again before it is opened.
+        :feedback-interrupted
+        (or (plist-get (gptel-runner-call-driver-data call) :feedback-active)
+            (plist-get (gptel-runner-call-driver-data call) :feedback-interrupted)
+            (and (fboundp 'gptel-runner-gptel-manual-feedback-p)
+                 (gptel-runner-gptel-manual-feedback-p call)))
         :submitted-end (gptel-runner-store--chat-position
                         call :submitted-end #'gptel-runner-gptel-submitted-end)
         :rendered-end (gptel-runner-store--chat-position
@@ -1053,7 +1067,14 @@ Noninteractive shutdown relies on the best-effort `kill-emacs-hook' flush."
   "Restore RECORD's place in RUN without creating a buffer or a request."
   (let* ((node (gptel-runner--resolve-node run (plist-get record :node)))
          (id (plist-get record :id))
-         (state (plist-get record :state)))
+         (state (plist-get record :state))
+         (interrupted
+          (and (not (gptel-runner--terminal-p state))
+               (or (plist-get record :feedback-interrupted)
+                   ;; Older snapshots only retain a completed proposal on
+                   ;; an active call when a revision is in progress.
+                   (and (memq state '(running waiting-tool waiting-confirmation))
+                        (stringp (plist-get record :result)))))))
     (unless (and (stringp id) (string-match-p "\\`[[:alnum:]_-]+\\'" id)
                  (eq (gptel-runner-node-kind node) 'agent)
                  (gethash (gptel-runner-node-id node) (gptel-runner-run-chats run)))
@@ -1064,8 +1085,9 @@ Noninteractive shutdown relies on the best-effort `kill-emacs-hook' flush."
      :workspace (gptel-runner--node-workspace
                  node (gptel-runner-run-workspace run) t)
      :agent (gptel-runner--agent (plist-get (gptel-runner-node-properties node) :agent))
-     :state (if (or (gptel-runner--terminal-p state) (eq state 'waiting-feedback))
-                state 'paused)
+     :state (cond ((gptel-runner--terminal-p state) state)
+                  ((or interrupted (eq state 'waiting-feedback)) 'waiting-feedback)
+                  (t 'paused))
      :iteration (plist-get record :iteration)
      :discussion-owner (plist-get record :discussion-owner)
      :started-at (plist-get record :started-at) :finished-at (plist-get record :finished-at)
@@ -1074,6 +1096,7 @@ Noninteractive shutdown relies on the best-effort `kill-emacs-hook' flush."
      :repair-p (plist-get record :repair) :request-attempt (or (plist-get record :attempt) 0)
      :driver-data (list :restored t :submitted-end (plist-get record :submitted-end)
                         :rendered-end (plist-get record :rendered-end)
+                        :feedback-interrupted interrupted
                         :discussion-wait (plist-get record :discussion-wait)))))
 
 (defun gptel-runner-store--prior-iteration-values (history prior)
