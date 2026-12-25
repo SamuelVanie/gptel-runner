@@ -15,6 +15,8 @@
 (require 'gptel-runner-discussion)
 (require 'gptel-runner-output)
 
+(declare-function gptel-runner-gptel-manual-feedback-p "gptel-runner-gptel")
+
 (defvar gptel-runner--defer-run-start nil
   "Optional predicate taking a run and deferring its initial dispatch.
 The caller must invoke `gptel-runner--start-execution' after the deferral
@@ -1736,7 +1738,12 @@ When CALLBACK is non-nil, replace the previous terminal callback with it."
 (defun gptel-runner--feedback-in-progress-p (run)
   "Return non-nil if paused RUN has active or queued feedback work."
   ;; Pausing clears ordinary work, but a review can still acquire a slot.
-  (or (gptel-runner-run-active-calls run) (gptel-runner-run-queue run)))
+  (or (gptel-runner-run-active-calls run)
+      (gptel-runner-run-queue run)
+      ;; Ordinary sends in a review chat use no scheduler slot.
+      (and (fboundp 'gptel-runner-gptel-manual-feedback-p)
+           (cl-some #'gptel-runner-gptel-manual-feedback-p
+                    (gptel-runner-run-calls run)))))
 
 (defun gptel-runner-resume-run (run &optional feedback callback)
   "Resume paused RUN with optional human FEEDBACK and CALLBACK.

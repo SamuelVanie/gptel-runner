@@ -626,6 +626,48 @@
         (should (eq 'succeeded (gptel-runner-run-state run)))
         (should-not requests)))))
 
+(ert-deftest gptel-runner-session-resume-waits-for-manual-feedback ()
+  (gptel-runner-session-test--with-run
+    (gptel-runner-defworkflow paused-chat (:completion response)
+      (gptel-runner-agent-step :id 'review :agent 'reader :prompt "Review"
+                               :pause-after t :save-as 'answer))
+    (let* ((run (gptel-runner-start 'paused-chat))
+           (call (car (gptel-runner-run-calls run)))
+           (chat (gptel-runner-call-buffer call)))
+      (gptel-runner-gptel-test--reply (pop requests) "Proposal" "stop")
+      (gptel-runner-pause-run run)
+      (with-current-buffer chat
+        (goto-char (point-max))
+        (insert "Revise")
+        (let ((gptel-stream t)) (gptel-send)))
+      (let ((manual (pop requests))
+            (generation (gptel-runner-run-generation run)))
+        (setf (plist-get (gptel-fsm-info manual) :callback)
+              #'gptel-curl--stream-insert-response
+              (plist-get (gptel-fsm-info manual) :http-status) "200")
+        (gptel--fsm-transition manual)
+        (gptel-runner-gptel-test--stream-chunk manual '(:content "Partial"))
+        (should (zerop (gptel-runner-run-active-count run)))
+        (should-error (gptel-runner-resume-run run "Restart" #'ignore) :type 'user-error)
+        (should-not (gptel-runner-get run 'gptel-runner-resume-feedback))
+        (should-not (gptel-runner-run-callback run))
+        (should (eq 'paused (gptel-runner-run-state run)))
+        (should (= generation (gptel-runner-run-generation run)))
+        (should (eq 'waiting-feedback (gptel-runner-call-state call)))
+        (should-not (gptel-runner-run-queue run))
+        (should-not requests)
+        (gptel-runner-gptel-test--stream-chunk manual '(:content " answer") "stop")
+        (gptel--fsm-transition manual)
+        ;; A finished send may still be awaiting its cleanup timer.
+        (gptel-runner-resume-run run "Start fresh")
+        (gptel-runner-gptel--release-send chat manual))
+      (should (eq 'skipped (gptel-runner-call-state call)))
+      (should (= 1 (length requests)))
+      (gptel-runner-gptel-test--reply (pop requests) "Fresh" "stop")
+      (gptel-runner-complete-call-from-buffer nil (cadr (gptel-runner-run-calls run)))
+      (should (equal "Fresh" (gptel-runner-get run 'answer)))
+      (should (eq 'succeeded (gptel-runner-run-state run))))))
+
 (ert-deftest gptel-runner-session-response-feedback-uses-saved-schema ()
   (gptel-runner-session-test--with-run
     (let ((gptel--known-presets nil))
