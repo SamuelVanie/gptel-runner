@@ -767,7 +767,7 @@
 
 (defun gptel-runner-session-test--interrupted-feedback (format)
   "Recover a streaming revision from a chat checkpoint in FORMAT."
-  (dolist (action '(accept override revise manual manual-again))
+  (dolist (action '(accept override revise manual manual-again manual-error manual-abort))
     (gptel-runner-session-test--with-run
       (gptel-runner-defworkflow saved-proposal (:persist t)
         (gptel-runner-sequence
@@ -777,7 +777,7 @@
       (let* ((run (gptel-runner-start 'saved-proposal))
              (file (gptel-runner-run-snapshot-file run))
              (call (car (gptel-runner-run-calls run)))
-             (manual (memq action '(manual manual-again)))
+             (manual (memq action '(manual manual-again manual-error manual-abort)))
              (proposal (if (eq action 'manual-again) "First revision" "Proposal"))
              (override (and (eq action 'override) "Edited"))
              (expected (or override (if (eq action 'revise) "Revised" proposal))))
@@ -807,8 +807,15 @@
                   #'gptel-curl--stream-insert-response))
           (plist-put info :http-status "200")
           (gptel--fsm-transition fsm)
-          (gptel-runner-gptel-test--stream-chunk fsm '(:content "Incomplete")))
-        ;; Save mid-stream, then save the restored run before opening any chat.
+          (gptel-runner-gptel-test--stream-chunk fsm '(:content "Incomplete"))
+          ;; Terminal callbacks can run just before the checkpoint.  The
+          ;; request is no longer live, but its partial reply is still there.
+          (pcase action
+            ('manual-error
+             (setf (plist-get (gptel-fsm-info fsm) :error) "Offline")
+             (gptel--fsm-transition fsm 'ERRS))
+            ('manual-abort (gptel--fsm-transition fsm 'ABRT))))
+        ;; Save the restored run again before opening any chat.
         (dotimes (_ 2)
           (gptel-runner-forget-run run)
           (setq run (gptel-runner-load-run file)

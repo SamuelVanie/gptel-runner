@@ -2149,6 +2149,13 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
               (response (gptel-runner-gptel--last-response buffer)))
     (setf (gptel-runner-call-result call) response)))
 
+(defun gptel-runner-gptel--exclude-partial-feedback (call fsm)
+  "Keep FSM's partial reply visible in CALL's chat but out of default Accept."
+  (when-let* ((marker (plist-get (gptel-fsm-info fsm) :tracking-marker))
+              (buffer (gptel-runner-call-buffer call))
+              ((eq (marker-buffer marker) buffer)))
+    (gptel-runner-gptel-restore-submitted-end buffer (marker-position marker))))
+
 (defun gptel-runner-gptel--feedback-finished (call generation state fsm)
   "Finish CALL's feedback request at GENERATION in STATE using FSM."
   (unless (plist-get (gptel-fsm-info fsm) :runner-feedback-posted)
@@ -2156,12 +2163,8 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
     (unless (eq state 'succeeded) (gptel--handle-post fsm)))
   (when (eq fsm (gptel-runner-call-fsm call))
     ;; A pause invalidates GENERATION before aborting the current FSM.
-    ;; Keep its partial output visible, but exclude it from default Accept.
-    (when-let* (((not (eq state 'succeeded)))
-                (marker (plist-get (gptel-fsm-info fsm) :tracking-marker))
-                (buffer (gptel-runner-call-buffer call))
-                ((eq (marker-buffer marker) buffer)))
-      (gptel-runner-gptel-restore-submitted-end buffer (marker-position marker)))
+    (unless (eq state 'succeeded)
+      (gptel-runner-gptel--exclude-partial-feedback call fsm))
     (setf (gptel-runner-call-driver-data call)
           (plist-put (gptel-runner-call-driver-data call) :feedback-active nil)))
   (when (and (= generation (gptel-runner-call-generation call))
@@ -2508,11 +2511,12 @@ BUFFER may be a buffer or its name."
                         (lambda (&rest _)
                           (run-at-time 0 nil #'gptel-runner-gptel--release-send buffer fsm)
                           ;; A new review can start before the release timer.
-                          (when (and (eq 'DONE (gptel-fsm-state fsm))
-                                     (eq call (gptel-runner--buffer-call buffer))
+                          (when (and (eq call (gptel-runner--buffer-call buffer))
                                      (memq (gptel-runner-call-state call) '(paused waiting-feedback))
                                      (not (gptel-runner-gptel-manual-feedback-p call)))
-                            (gptel-runner-gptel--remember-proposal call)))))
+                            (if (eq 'DONE (gptel-fsm-state fsm))
+                                (gptel-runner-gptel--remember-proposal call)
+                              (gptel-runner-gptel--exclude-partial-feedback call fsm))))))
                   (plist-put info :post (cons release (plist-get info :post))))
               (gptel-runner-gptel--release-send buffer fsm)))
         ((error quit)
