@@ -38,6 +38,26 @@
          (gptel-runner-panel-refresh)
          ,@body))))
 
+(ert-deftest gptel-runner-panel-pause-for-feedback-requires-a-started-agent ()
+  (gptel-runner-panel-test--with-panel
+    (setf (plist-get run :epoch) 2
+          (plist-get run :interactions) nil
+          (plist-get call :kind) 'agent
+          (plist-get call :state) 'ready
+          (plist-get run :calls) (list call))
+    (gptel-runner-panel-refresh)
+    (should-not (string-search "Pause for feedback" (buffer-string)))
+    (should (string-search "Cancel node" (buffer-string)))
+    (should-error (gptel-runner-background-command 'pause-call) :type 'user-error)
+    (should-not sent)
+    (dolist (state '(running waiting-tool waiting-confirmation retry-wait))
+      (setf (plist-get call :state) state)
+      (gptel-runner-panel-refresh)
+      (should (string-search "Pause for feedback" (buffer-string))))
+    (setf (plist-get call :kind) 'elisp)
+    (gptel-runner-panel-refresh)
+    (should-not (string-search "Pause for feedback" (buffer-string)))))
+
 (ert-deftest gptel-runner-panel-approves-displayed-snapshot-once ()
   (gptel-runner-panel-test--with-panel
     (should (string-match-p "Needs your approval · 2 requests" (buffer-string)))

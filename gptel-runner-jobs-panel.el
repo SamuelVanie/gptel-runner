@@ -137,7 +137,9 @@ ANSWERS accompany `answer'."
                    (append
                     (when (gptel-runner-jobs-ui--can-act-p 'steer run call)
                       '(("Steer agent" . steer)))
-                    '(("Pause for feedback" . pause-call) ("Cancel node" . cancel-call)))))
+                    (when (gptel-runner-jobs-ui--can-act-p 'pause-call run call)
+                      '(("Pause for feedback" . pause-call)))
+                    '(("Cancel node" . cancel-call)))))
                (cond
                 ((eq state 'paused) '(("Resume run" . resume)))
                 ((memq state '(failed blocked stalled cancelled))

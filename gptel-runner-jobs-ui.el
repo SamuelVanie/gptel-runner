@@ -463,10 +463,10 @@ publication order, reserving literal names even when they resemble labels."
 (defun gptel-runner-jobs-ui--can-act-p (operation run call)
   "Whether OPERATION fits the published state of RUN and selected CALL."
   (pcase operation
-    ('steer (and (eq (plist-get call :kind) 'agent)
-                 (equal (plist-get call :epoch) (plist-get run :epoch))
-                 (memq (plist-get call :state)
-                       '(running waiting-tool waiting-confirmation retry-wait))))
+    ((or 'steer 'pause-call)
+     (and (eq (plist-get call :kind) 'agent)
+          (equal (plist-get call :epoch) (plist-get run :epoch))
+          (memq (plist-get call :state) gptel-runner--interruptible-agent-states)))
     ('retry (memq (plist-get run :state) '(failed blocked stalled cancelled)))
     ((or 'rerun 'continue)
      (memq (plist-get run :state) '(succeeded failed blocked stalled cancelled)))

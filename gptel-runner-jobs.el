@@ -1787,6 +1787,9 @@ Opaque runtime objects and circular references are represented by type."
             ('resume (not (eq (gptel-runner-run-state run) 'paused)))
             ('cancel (gptel-runner--run-terminal-p run)))
       (error "Cannot %s a %s run" operation (gptel-runner-run-state run)))
+    (when (and (eq operation 'pause-call) (not (gptel-runner--pausable-call-p call)))
+      (user-error "Call %s cannot be paused from state %s"
+                  (gptel-runner-call-id call) (gptel-runner-call-state call)))
     ;; A stale selection can be rejected cleanly before the first decision.
     ;; After a tool callback runs, a failure may indicate partial application.
     (dolist (id (or (plist-get args :interaction-ids)

@@ -601,12 +601,7 @@ CALL may supply explicit provenance when this function is called from Lisp."
 
 (defun gptel-runner-ui--pausable-call-at-point-p ()
   "Return non-nil when the call at point can be paused for feedback."
-  (let ((call (gptel-runner-ui--call-at-point)))
-    (and call
-         (not (gptel-runner--elisp-call-p call))
-         (not (gptel-runner--call-terminal-p call))
-         (not (memq (gptel-runner-call-state call)
-                    '(paused waiting-feedback))))))
+  (gptel-runner--pausable-call-p (gptel-runner-ui--call-at-point)))
 
 (defun gptel-runner-ui--completable-call-at-point-p ()
   "Return non-nil when the call at point can accept transcript feedback."

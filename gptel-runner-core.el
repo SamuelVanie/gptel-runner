@@ -78,6 +78,10 @@ deactivated, and to roll back a refused or failed admission attempt.")
   '(succeeded failed blocked stalled cancelled skipped)
   "States after which an object cannot transition again.")
 
+(defconst gptel-runner--interruptible-agent-states
+  '(running waiting-tool waiting-confirmation retry-wait)
+  "States in which a started agent can be paused or steered.")
+
 (defconst gptel-runner--retryable-statuses
   '(408 425 429 500 502 503 504 529))
 
@@ -1419,6 +1423,13 @@ OWNER identifies the downstream node whose question this call serves."
           (gptel-runner-driver-cancel (gptel-runner-run-driver run) call)))
       (gptel-runner--finish-call call 'cancelled (or reason 'user)))))
 
+(defun gptel-runner--pausable-call-p (call)
+  "Whether CALL can be paused individually for feedback.
+A queued agent may have no chat yet.  Whole-run pause can still suspend it."
+  (and (gptel-runner-call-p call)
+       (eq (gptel-runner-node-kind (gptel-runner-call-node call)) 'agent)
+       (memq (gptel-runner-call-state call) gptel-runner--interruptible-agent-states)))
+
 (defun gptel-runner--suspend-call
     (call state reason keep-continuation &optional external-work-finished)
   "Suspend CALL in STATE for REASON.
@@ -1439,9 +1450,7 @@ feedback without asking the driver to stop external work."
           (ignore-errors
             (gptel-runner-driver-await-feedback
              (gptel-runner-run-driver run) call))
-        (when (and (not (gptel-runner--elisp-call-p call))
-                   (memq (gptel-runner-call-state call)
-                         '(running retry-wait waiting-tool waiting-confirmation)))
+        (when (gptel-runner--pausable-call-p call)
           (ignore-errors
             (gptel-runner-driver-pause
              (gptel-runner-run-driver run) call))))
@@ -1458,7 +1467,7 @@ feedback without asking the driver to stop external work."
       t)))
 
 (defun gptel-runner-pause-call (call &optional reason)
-  "Pause CALL for REASON without completing its workflow node.
+  "Pause a started agent CALL for REASON without completing its workflow node.
 The associated worker buffer remains a normal gptel buffer.  After continuing
 the conversation, use `gptel-runner-complete-call-from-buffer' to return its
 latest response to the workflow."
@@ -1468,8 +1477,8 @@ latest response to the workflow."
     (user-error "No runner call is associated with this buffer"))
   (when (gptel-runner--elisp-call-p call)
     (user-error "Elisp steps have no feedback conversation; pause the run instead"))
-  (unless (gptel-runner--suspend-call
-           call 'waiting-feedback (or reason 'user) t)
+  (unless (and (gptel-runner--pausable-call-p call)
+               (gptel-runner--suspend-call call 'waiting-feedback (or reason 'user) t))
     (user-error "Call %s cannot be paused from state %s"
                 (gptel-runner-call-id call) (gptel-runner-call-state call)))
   (gptel-runner--checkpoint (gptel-runner-call-run call) t)

@@ -512,6 +512,56 @@
 
 
 
+(ert-deftest gptel-runner-dispatch-queued-agent-cannot-pause-for-feedback ()
+  (dolist (pause-run '(nil t))
+    (gptel-runner-dispatch-test--isolated
+      (gptel-runner-register-agent 'worker)
+      (gptel-runner-defworkflow sequential-admission (:max-concurrency 1)
+        (gptel-runner-parallel
+         (gptel-runner-agent-step :id 'a :agent 'worker :prompt "A" :save-as 'a)
+         (gptel-runner-agent-step :id 'b :agent 'worker :prompt "B" :save-as 'b)))
+      (let ((driver (gptel-runner-fake-driver-create)))
+        (gptel-runner-fake-queue driver 'worker '(:manual t :value "First"))
+        (when pause-run (gptel-runner-fake-queue driver 'worker '(:value "First")))
+        (gptel-runner-fake-queue driver 'worker '(:manual t))
+        (let* ((run (gptel-runner-start 'sequential-admission :driver driver))
+               (first (car (gptel-runner-run-calls run)))
+               (queued (cadr (gptel-runner-run-calls run)))
+               (generation (gptel-runner-call-generation queued))
+               (events (length (gptel-runner-run-events run))))
+          (should-not (gptel-runner-call-started-at queued))
+          (should-error (gptel-runner-pause-call queued) :type 'user-error)
+          (cl-letf (((symbol-function 'gptel-runner-ui--call-at-point) (lambda () queued)))
+            (should-not (gptel-runner-ui--pausable-call-at-point-p)))
+          (let ((gptel-runner-jobs--run run)
+                (gptel-runner-jobs--invocation '(:id "job" :epoch 1))
+                (gptel-runner-jobs--command-started nil))
+            (should-error
+             (gptel-runner-jobs--apply-command
+              (list :operation 'pause-call :invocation "job" :epoch 1
+                    :arguments (list :call-id (gptel-runner-call-id queued) :call-epoch 1)))
+             :type 'user-error)
+            (should-not gptel-runner-jobs--command-started))
+          (should (eq 'ready (gptel-runner-call-state queued)))
+          (should (= generation (gptel-runner-call-generation queued)))
+          (should (= events (length (gptel-runner-run-events run))))
+          (should (equal (list queued) (gptel-runner-run-queue run)))
+          (if pause-run
+              (progn
+                (gptel-runner-pause-run run)
+                (should (eq 'paused (gptel-runner-call-state queued)))
+                (should-not (gptel-runner-run-queue run))
+                (gptel-runner-resume-run run)
+                (setq queued (car (last (gptel-runner-run-calls run)))))
+            (gptel-runner-fake-release driver first))
+          (should (eq 'running (gptel-runner-call-state queued)))
+          (gptel-runner-pause-call queued)
+          (gptel-runner-complete-call-from-buffer "Reviewed" queued)
+          (should (equal "First" (gptel-runner-get run 'a)))
+          (should (equal "Reviewed" (gptel-runner-get run 'b)))
+          (should (eq 'succeeded (gptel-runner-run-state run)))
+          (should (= 1 (gptel-runner-fake-driver-max-active driver))))))))
+
 (ert-deftest gptel-runner-dispatch-observer-stop-prevents-provider-start ()
   (dolist (event-type '(call-started request-started))
     (dolist (action '(cancel pause))
