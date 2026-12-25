@@ -79,6 +79,13 @@
   (gptel-runner-gptel-test--reply fsm text "stop"))
 
 (ert-deftest gptel-runner-delegation-policy-survives-unconfirmed-retry-and-handoff ()
+  (gptel-runner-delegation-test--check-policy :allow-unconfirmed-tools))
+
+(ert-deftest gptel-runner-delegation-policy-survives-auto-approval-retry-and-handoff ()
+  (gptel-runner-delegation-test--check-policy :auto-approve-tools))
+
+(defun gptel-runner-delegation-test--check-policy (option)
+  "Check that enabling OPTION retains the tool policy through retry and handoff."
   (gptel-runner-gptel-test--with-transport
     (let* ((gptel-default-mode 'text-mode)
            (gptel-agent-use-project-instructions nil)
@@ -93,7 +100,7 @@
       (gptel-runner-register-agent 'guarded :preset '(:agent-tool-policy runner-test-guard))
       (let* ((run (gptel-runner-start
                    (gptel-runner-agent-step :id 'review :agent 'guarded :prompt "Inspect")
-                   :allow-unconfirmed-tools t :driver (gptel-runner-gptel-driver-create)))
+                   option t :driver (gptel-runner-gptel-driver-create)))
              (call (car (gptel-runner-run-calls run)))
              (fsm (pop requests))
              (info (gptel-fsm-info fsm))
@@ -162,6 +169,68 @@
    fsm "Discussion" '(:title "Investigation" :prompt "Inspect evidence"))
   (car (buffer-local-value 'gptel-agent-discussion--children
                            (plist-get (gptel-fsm-info fsm) :buffer))))
+
+(defun gptel-runner-delegation-test--preset (scope overrides expected)
+  "Check EXPECTED worker settings after launch SCOPE ends, with node OVERRIDES."
+  (let ((gptel-default-mode 'text-mode)
+        (gptel--known-presets nil)
+        (gptel--known-backends nil)
+        (gptel--known-tools (copy-tree gptel--known-tools))
+        (gptel-agent--runs (make-hash-table :test #'equal))
+        (gptel-agent--run-history nil)
+        (gptel-agent-use-project-instructions nil)
+        (gptel-agent--agent-snapshot '(("worker" :system "Investigate")))
+        (gptel-agent-preset nil)
+        (shared '(:backend "Worker" :model delegated :temperature 0.25)))
+    (gptel-runner-gptel-test--with-transport
+      (gptel-make-openai "Node" :host "example.invalid" :models '(lead))
+      (gptel-make-openai "Worker" :host "example.invalid" :models '(delegated custom))
+      (apply #'gptel-make-preset 'shared shared)
+      (gptel-make-preset 'coordinator
+        :tools '("Agent") :prompt-transform-functions '(gptel-agent--localize-agent-tool))
+      (apply #'gptel-make-preset 'role :parents 'coordinator
+             :backend "Node" :model 'lead :temperature 0.5 overrides)
+      (gptel-runner-register-agent 'lead :preset 'role)
+      (cl-labels
+          ((start ()
+             (gptel-runner-start
+              (gptel-runner-sequence
+               (gptel-runner-agent-step :id 'plan :agent 'lead :prompt "Plan")
+               (gptel-runner-agent-step :id 'review :agent 'lead :prompt "Review"))
+              :driver (gptel-runner-gptel-driver-create) :completion 'response))
+           (settings (fsm)
+             (let* ((info (gptel-fsm-info fsm)) (data (plist-get info :data)))
+               (list (gptel-backend-name (plist-get info :backend))
+                     (plist-get data :model) (plist-get data :temperature)))))
+        (let ((run (pcase scope
+                     ('global (setq gptel-agent-preset shared) (start))
+                     ('local (with-temp-buffer (setq-local gptel-agent-preset shared) (start)))
+                     ('dynamic (let ((gptel-agent-preset 'shared)) (start))))))
+          ;; The second node is created after any launch-local binding has gone.
+          (gptel-runner-delegation-test--answer (pop requests) "Plan ready")
+          (let ((parent (pop requests)))
+            (should (equal (settings parent) '("Node" "lead" 0.5)))
+            (gptel-runner-delegation-test--tool
+             parent "Agent" (append '(:subagent_type "worker" :description "Check" :prompt "Inspect")
+                                    (when (eq scope 'dynamic) '(:model ""))))
+            (let ((child (pop requests)))
+              (should-not (eq parent child))
+              (should (equal (settings child) expected))
+              (gptel-runner-delegation-test--answer child "Evidence"))
+            (should (eq (pop requests) parent))
+            (gptel-runner-delegation-test--answer parent "Reviewed")
+            (should (eq (gptel-runner-run-state run) 'succeeded))))))))
+
+(ert-deftest gptel-runner-delegation-inherits-launch-subagent-preset ()
+  (dolist (scope '(global local dynamic))
+    (ert-info ((format "Launch scope: %s" scope))
+      (gptel-runner-delegation-test--preset scope nil '("Worker" "delegated" 0.25)))))
+
+(ert-deftest gptel-runner-delegation-node-overrides-launch-subagent-preset ()
+  (gptel-runner-delegation-test--preset
+   'local '(:agent-preset (:backend "Worker" :model custom :temperature 0.75))
+   '("Worker" "custom" 0.75))
+  (gptel-runner-delegation-test--preset 'dynamic '(:agent-preset nil) '("Node" "lead" 0.5)))
 
 (ert-deftest gptel-runner-delegation-subagents-blocking-and-background ()
   (dolist (background '(nil t))
@@ -324,6 +393,91 @@
         (gptel-runner-gptel-answer-interaction call (plist-get (cadr pending) :id) t)
         (should (eq (car executions) (gptel-agent-discussion--chat-buffer chat)))
         (should-not (gptel-runner-gptel-pending-interactions call))))))
+
+(ert-deftest gptel-runner-delegation-foreground-child-without-display-return ()
+  (gptel-runner-delegation-test--with-run
+    (let* ((gptel-runner-headless nil)
+           (chat (gptel-runner-delegation-test--discussion fsm))
+           (child (gptel-agent-discussion--chat-fsm chat))
+           (buffer (gptel-agent-discussion--chat-buffer chat))
+           (discard-return (lambda (_prompt) nil)))
+      (with-current-buffer buffer (setq-local gptel-confirm-tool-calls t))
+      ;; A display extension can render the native preview without returning it.
+      (advice-add 'gptel--display-tool-calls :filter-return discard-return)
+      (unwind-protect
+          (gptel-runner-delegation-test--tool child "delegation_probe" nil)
+        (advice-remove 'gptel--display-tool-calls discard-return))
+      (let* ((pending (gptel-runner-gptel-pending-interactions call))
+             (overlay (with-current-buffer buffer
+                        (cl-find-if (lambda (ov) (overlay-get ov 'gptel-tool))
+                                    (overlays-in (point-min) (point-max))))))
+        (should overlay)
+        (should (= (length pending) 1))
+        (should (equal (plist-get (car pending) :source-buffer) (buffer-name buffer)))
+        (gptel-runner-gptel-answer-interaction call (plist-get (car pending) :id) t)
+        (should (equal executions (list buffer)))
+        (should-not (overlay-buffer overlay))
+        (should-not (gptel-agent-discussion--chat-pending chat))))))
+
+(ert-deftest gptel-runner-delegation-foreground-child-read-only-boundary ()
+  (let ((gptel-runner-delegation-test--tool-names '("Discussion" "Read")))
+    (gptel-runner-delegation-test--with-run
+      (let* ((gptel-runner-headless nil)
+             (chat (gptel-runner-delegation-test--discussion fsm))
+             (child (gptel-agent-discussion--chat-fsm chat))
+             (position (plist-get (gptel-fsm-info child) :position))
+             (boundary (make-overlay (1- position) position (marker-buffer position)))
+             prompted)
+        ;; Native gptel would ask in the minibuffer at this output boundary.
+        (overlay-put boundary 'read-only t)
+        (unwind-protect
+            (cl-letf (((symbol-function 'read-multiple-choice)
+                       (lambda (&rest _) (setq prompted t) '(?i)))
+                      ((symbol-function 'gptel--inspect-tool-calls) #'ignore))
+              (gptel-runner-delegation-test--tool
+               child "Read" (list :file_path (expand-file-name "outside" temporary-file-directory))))
+          (delete-overlay boundary))
+        (should-not prompted)
+        (let ((pending (gptel-runner-ui--pending-approvals call)))
+          (should (= (length pending) 1))
+          (should (plist-get (car pending) :outside-access))
+          (should (equal (plist-get (car pending) :source-buffer)
+                         (buffer-name (gptel-agent-discussion--chat-buffer chat)))))))))
+
+(ert-deftest gptel-runner-delegation-foreground-child-during-parent-tool ()
+  (gptel-runner-delegation-test--with-run
+    (let* ((gptel-runner-headless nil)
+           (chat (gptel-runner-delegation-test--discussion fsm))
+           (child (gptel-agent-discussion--chat-fsm chat))
+           (buffer (gptel-agent-discussion--chat-buffer chat))
+           (gptel-runner-dashboard-columns '(state))
+           (gptel-runner-dashboard-row-action-functions nil)
+           state rows finish)
+      (with-current-buffer buffer (setq-local gptel-confirm-tool-calls t))
+      (gptel-runner-delegation-test--tool child "delegation_probe" nil)
+      (cl-flet ((open-row (row)
+                  (with-temp-buffer
+                    (insert (propertize (aref (cadr row) 0) 'tabulated-list-id (car row)))
+                    (goto-char (point-min))
+                    (call-interactively (lookup-key gptel-runner-dashboard-mode-map (kbd "RET")))
+                    (list (aref (cadr row) 0) (eq gptel-runner-ui--approval-call call)
+                          (and (search-forward (buffer-name buffer) nil t) t)))))
+        ;; Inspect both rows while the parent is executing another tool,
+        ;; before the supervisor's next state notification.
+        (push (gptel-make-tool
+               :name "hold_tool" :description "Wait for a result." :async t :args nil
+               :function (lambda (done)
+                           (setq finish done state (gptel-runner-call-state call))
+                           (save-window-excursion
+                             (setq rows (list (open-row (gptel-runner-ui--run-entry pipeline))
+                                              (open-row (gptel-runner-ui--call-entry pipeline call)))))))
+              (plist-get (gptel-fsm-info fsm) :tools))
+        (gptel-runner-delegation-test--tool fsm "hold_tool" nil))
+      (should (eq state 'waiting-tool))
+      (should (equal rows '(("1 approval pending" t t) ("1 approval pending" t t))))
+      (should-not executions)
+      (funcall finish "Done")
+      (should (= (length (gptel-runner-ui--pending-approvals call)) 1)))))
 
 (ert-deftest gptel-runner-delegation-batch-approves-both-child-conversations ()
   (gptel-runner-delegation-test--with-run
@@ -529,6 +683,38 @@
       (gptel-runner-delegation-test--answer fsm "Recovered")
       (should (eq (gptel-runner-run-state pipeline) 'succeeded)))))
 
+(ert-deftest gptel-runner-delegation-retry-preserves-pending-worker-reports ()
+  (skip-unless (fboundp 'gptel-agent--workers-retry-events))
+  (let ((gptel-runner-delegation-test--stream t))
+    (gptel-runner-delegation-test--with-run
+      (let* ((finished (gptel-runner-delegation-test--agent fsm t))
+             (active (gptel-runner-delegation-test--agent fsm t)))
+        ;; The first worker finishes while the parent is receiving a reply.
+        (gptel-runner-delegation-test--answer
+         (gptel-agent--run-fsm finished) "PENDING-WORKER-EVIDENCE")
+        (should-not (gptel-agent--run-delivered finished))
+        (setq requests nil)
+        (dotimes (_ 2)
+          (gptel--fsm-transition fsm 'TYPE)
+          (setf (plist-get (gptel-fsm-info fsm) :http-status) "200"
+                (plist-get (gptel-fsm-info fsm) :status) "Curl failure"
+                (plist-get (gptel-fsm-info fsm) :error) "Curl failed with exit code 92")
+          (gptel--fsm-transition fsm 'ERRS)
+          (should (eq (gptel-runner-call-state call) 'retry-wait))
+          (should (eq (gptel-agent--run-state active) 'cancelled))
+          (should-not requests)
+          (gptel-runner-gptel-test--retry call)
+          (should (eq (pop requests) fsm))
+          (should-not requests)
+          ;; The second retry must retain the first retry's injected messages.
+          (with-temp-buffer
+            (insert (prin1-to-string (plist-get (gptel-fsm-info fsm) :data)))
+            (should (= 1 (how-many "PENDING-WORKER-EVIDENCE" (point-min) (point-max))))
+            (should (= 1 (how-many "status: cancelled" (point-min) (point-max))))))
+        (gptel-runner-delegation-test--answer fsm "Recovered")
+        (should (eq (gptel-runner-run-state pipeline) 'succeeded))
+        (should (equal (gptel-runner-call-result call) "Recovered"))))))
+
 (ert-deftest gptel-runner-delegation-report-resumes-parked-parent ()
   (gptel-runner-delegation-test--with-run
     (let* ((chat (gptel-runner-delegation-test--discussion fsm))
@@ -677,11 +863,13 @@
         (gptel-runner-complete-call-from-buffer "Feedback answer" call)
         (should (eq (gptel-runner-run-state pipeline) 'succeeded))))))
 
-(ert-deftest gptel-runner-delegation-background-job-publishes-child-approvals ()
+(defun gptel-runner-delegation-test--background-child-approvals (automatic)
+  "Approve a worker and a discussion, including later rounds if AUTOMATIC."
   (require 'gptel-runner-jobs-test)
   (gptel-runner-jobs-test--isolated
     (let* ((init (expand-file-name "init.el" gptel-runner-job-directory))
            (evidence (expand-file-name "executions.txt" gptel-runner-job-directory))
+           (round-count (if automatic 2 1))
            (gptel-runner-job-preload-features '(gptel gptel-agent)))
       (with-temp-file init
         (insert ";;; -*- lexical-binding: t; -*-\n")
@@ -718,7 +906,7 @@
                               request "Agent" '(:subagent_type "worker" :description "Inspect" :prompt "Inspect" :background t)))
                             ((and root (= round 1))
                              (gptel-runner-delegation-test--tool request "Discussion" '(:title "Job discussion" :prompt "Inspect")))
-                            ((and (not root) (= round 0))
+                            ((and (not root) (< round ,round-count))
                              (with-current-buffer (plist-get (gptel-fsm-info request) :buffer)
                                (setq-local gptel-confirm-tool-calls t))
                              (gptel-runner-delegation-test--tool request "delegation_probe" nil))
@@ -734,18 +922,32 @@
                invocation (lambda (record) (= 2 (length (plist-get record :interactions))))))
         (should (eq (plist-get invocation :phase) 'open))
         (should-not (file-exists-p evidence))
-        (dolist (interaction (plist-get invocation :interactions))
-          (gptel-runner-jobs-test--command
-           invocation 'approve
-           (list :call-id (plist-get interaction :call-id) :call-epoch 1
-                 :generation (plist-get interaction :generation)
-                 :interaction-id (plist-get interaction :id))))
+        (if automatic
+            (gptel-runner-jobs-test--command
+             invocation 'auto-approve-tools
+             (list :run-epoch (plist-get invocation :epoch)
+                   :generation (plist-get invocation :generation) :enabled t))
+          (dolist (interaction (plist-get invocation :interactions))
+            (gptel-runner-jobs-test--command
+             invocation 'approve
+             (list :call-id (plist-get interaction :call-id) :call-epoch 1
+                   :generation (plist-get interaction :generation)
+                   :interaction-id (plist-get interaction :id)))))
         (setq invocation (gptel-runner-jobs-test--finished invocation))
         (should (eq (plist-get invocation :state) 'succeeded))
+        (should-not (plist-get invocation :interactions))
         (should (equal (alist-get 'result (gptel-runner-invocation-outputs invocation)) "Final evidence"))
         (with-temp-buffer
           (insert-file-contents evidence)
-          (should (= (length (split-string (buffer-string) "\n" t)) 2)))))))
+          (let ((executions (split-string (buffer-string) "\n" t)))
+            (should (= (length executions) (* 2 round-count)))
+            (should (= (length (delete-dups executions)) 2))))))))
+
+(ert-deftest gptel-runner-delegation-background-job-publishes-child-approvals ()
+  (gptel-runner-delegation-test--background-child-approvals nil))
+
+(ert-deftest gptel-runner-delegation-background-job-auto-approves-current-and-future-tools ()
+  (gptel-runner-delegation-test--background-child-approvals t))
 
 (defun gptel-runner-delegation-test--child-mode-change-checkpoint (format)
   "Verify a mode-changed discussion survives closing and snapshots in FORMAT."

@@ -121,7 +121,7 @@ optionally tracks inner progress.  Both loops collect the worker's result."
              (run (gptel-runner-start root :driver driver)))
         (should (eq (gptel-runner-run-state run) 'failed))
         (should (equal (gptel-runner-run-terminal-data run)
-                       '(:type iteration-budget :max 1)))
+                       '(:type iteration-budget :max 1 :node-id inner)))
         (should (= (gptel-runner-iteration run 'outer) 0))
         (should (= (gptel-runner-iteration run 'inner) 1))
         (gptel-runner-extend-repeat run 'inner 1)

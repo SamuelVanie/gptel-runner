@@ -491,10 +491,24 @@ Use stable node IDs and serializable outputs for durable checkpoints.
 
 ### Bounded run finalization
 
-Wrap the entire workflow in `gptel-runner-finalize` to publish partial results
-after success, failure, blocked/stalled outcomes, or exhaustion of duration,
-request, call, or repeat limits. Its `:body` and `:finally` are ordinary
-workflow nodes; the wrapper must be the workflow root.
+Wrap the entire workflow in `gptel-runner-finalize` to publish results
+after success, failure, or a blocked or stalled outcome. The wrapper must
+be the workflow root. Its `:body` and `:finally` are ordinary workflow nodes.
+
+When the body exhausts a request, call, duration, or repeat limit, Runner
+immediately marks the run failed, skips the finalizer without spending its
+allowance, and preserves the checkpoint. This default
+(`:on-budget-exhausted 'defer`) also applies to a provider failure that
+consumes the last available call or request.
+
+Use `? b` in the local dashboard to increase the limit and resume. The
+finalizer runs after the resumed body finishes unless it exhausts a limit
+again. A successful last attempt still counts as success.
+
+To publish a partial report on every budget failure, set
+`:on-budget-exhausted 'finalize` on the root wrapper. This opts into the
+previous behavior. The finalizer uses its own allowance and the run keeps
+the original failure.
 
 ```elisp
 (gptel-runner-start
@@ -504,6 +518,7 @@ workflow nodes; the wrapper must be the workflow root.
   :max-duration 30               ; separate finalizer allowance, required
   :max-calls 0                   ; this finalizer only uses local Elisp
   :max-requests 0
+  :on-budget-exhausted 'finalize  ; publish partial results on exhaustion
   :on-cancel 'finalize            ; opt in; default is 'skip
   :finally
   (gptel-runner-elisp-step
@@ -540,7 +555,8 @@ outcome**, even if the finalizer fails, expires, or is cancelled. Inspect
 `gptel-runner-finalization-outcome`: `:body` and `:result` are separate
 `(:state STATE :value VALUE)` records, and `:phase` is `finalizing` or
 `complete`. A skipped finalizer has `:result (:state skipped :value
-run-cancelled)`. The record is nil until the body finishes. Budget records
+run-cancelled)` or `:result (:state skipped :value budget-exhausted)`.
+The record is nil until the body finishes. Budget records
 are `gptel-runner-budget` objects: `:body-budget` retains body accounting,
 while `:budget` records finalizer accounting after it runs. The ordinary run
 budget refers to the active phase and is restored to the body budget when
@@ -744,8 +760,10 @@ While a tool call is in progress, its agent-call row enters the
 that wait for user input, such as `AskUserQuestion`, visible without opening
 the agent transcript. For a background node with questions pending, press
 `RET` on the row and choose **Answer questions** in the node panel.
-When a node needs permission to run tools, its row shows
-the pending approval count. Press `RET`, click the row, or use `? y` to review
+When a node or one of its child discussions or subagents needs permission,
+both the node and run rows show pending approval counts. Press `RET` on
+the run to open the first waiting node, even when the tree is folded.
+On the node, press `RET`, click the row, or use `? y` to review
 the tool names, arguments, and requesting conversations together. Choose
 **Approve once** for one request or press `a` to approve all requests shown for
 that node. Use `? v` on the dashboard row to open the chat directly.
@@ -758,6 +776,35 @@ conversations keep their own permissions. Ordinary tool confirmations and
 file reviews still apply. Use **Revoke outside access** in the review to
 clear grants. They also expire on pause, completion, restart, or a working
 directory change.
+
+**Approve tools for the rest of a run.** On a running workflow or node,
+press `? u` in the dashboard or `u` in the tool review or background panel.
+Confirm once to approve every pending and future tool request in the run,
+including parallel nodes, subagents and child discussions. The run row
+shows `auto-approve`. Use the same key again to restore the usual confirmation
+settings for future requests.
+
+Use this only for trusted workflows. Tools can run shell commands and
+change files outside the workspace without prompting. With the updated
+`gptel-agent`, new edits skip file review. Existing review queues stay open
+and keep their staging behavior. Tool policies, questions and explicit
+workflow pauses such as `:pause-after t` still apply.
+
+To start with automatic approval, pass `:auto-approve-tools t` directly.
+Workflows with write steps still require `:allow-writes t`.
+
+```elisp
+(gptel-runner-start 'implement-review
+                    :goal "Update the parser and run the tests"
+                    :allow-writes t :auto-approve-tools t)
+```
+
+In Lisp, use `(gptel-runner-set-auto-approve-tools run t)` to turn it on
+or pass `nil` to turn it off. The setting follows the same run through
+pauses and checkpoints and expires when the run finishes. Other runs and
+ordinary chats keep their own settings. To opt in on every fresh launch,
+set the option in `gptel-runner-defworkflow` or a job's `:arguments`.
+Pass `:auto-approve-tools nil` at launch to override a workflow default.
 
 On a successful run or its last call, the result view shows plain text in
 chunks of 65,536 characters. Use **Show more** to read further. The local
@@ -976,6 +1023,20 @@ object or the string ID displayed in the dashboard.  An optional `:callback`
 applies to the retry's next terminal transition.  Select a dashboard run or
 call row and choose `t` from its action menu for the same operation.
 
+For an interrupted model request, let the automatic retries finish first.
+The dashboard shows the cause, the next attempt and the delay. Hover over
+a shortened status to see the full message. Runner keeps completed tool
+results and retries only the interrupted provider request. A rate limit
+can require a longer wait than the usual backoff.
+
+If retries run out, inspect the chat and workspace for effects of earlier
+tools before using `? t` to start a new call at the failed step. If the run
+has exhausted a budget, use `? b` to extend its limits and resume. For a
+token limit, shorten the requested output or raise the provider's output
+limit before retrying. For filtering or refusal, review the provider's
+message and adjust the task. Runner keeps incomplete text out of later
+steps.
+
 When a repeat body is interrupted, retry and resume finish the current
 iteration before checking `:until` again. For example, if review approves
 a change and publication fails, retry resumes at publication. A completed
@@ -1079,8 +1140,11 @@ existing context for subsequent agent calls. Choose whether to keep, reset,
 or increase the budget. The background menu offers a budget reset, with
 `? b` available separately to increase limits.
 
-When the repeat node's own `:max` is exhausted instead, use the repeat-specific
-operation to add more iterations without losing its saved history:
+If a repeat reaches `:max` with `:until` still false, the repeat fails with
+`iteration-budget` and an enclosing sequence skips its remaining steps.
+The local dashboard shows the repeat limit on the failed run. Press `? b`
+to add iterations and optionally increase the run budgets at the same time.
+From Lisp, use `gptel-runner-extend-repeat` to keep the saved history.
 
 ```elisp
 (setq my-run
@@ -1273,7 +1337,8 @@ prompts, outputs, tool results, and secrets; protect and delete them as sensitiv
 
 Run options include `:driver`, `:completion`, `:max-requests`, `:max-calls`,
 `:max-concurrency`, `:max-duration`, `:allow-writes`,
-`:allow-unconfirmed-tools`, `:decision-memory`, `:context`, and `:persist`.
+`:allow-unconfirmed-tools`, `:auto-approve-tools`, `:decision-memory`, `:context`,
+and `:persist`.
 Workflow defaults are used when an option is not provided.  A function passed
 as per-run `:context` must be readable Emacs Lisp data for persistent runs, so
 prefer a named function there.  `:decision-memory` is the
@@ -1561,11 +1626,25 @@ access using gptel-agent's scoped approval API.  The `deny` command takes
 `:call-id`, `:call-epoch`, `:generation`, and a list of `:interaction-ids`.
 The `reject` command cancels the owning call. Background workers follow
 the configured tool confirmation policy.
+The `auto-approve-tools` command changes one live invocation. Supply
+`:enabled t` or `:enabled nil`, `:run-epoch` from the invocation's `:epoch`,
+and the invocation's `:generation`. The saved job stays unchanged.
 
 Pipeline agent presets can include `Agent`, `Discussion`, and
 `DiscussionControl` from `gptel-agent`.  The runner applies the preset's prompt
 transforms so these tools receive their request-local dispatchers and allowed
 agent definitions.  This works in local runs and isolated job workers.
+
+When `gptel-agent-preset` is defined, Runner captures its value in the
+launching buffer for the whole run. A node's `:backend` and `:model` select
+the node's own model. Its `Agent` calls use the shared subagent preset by
+default, even after the launch buffer closes or a `let` binding ends.
+A node preset can set `:agent-preset` to a different preset or to `nil`.
+Per-worker settings and explicit `Agent.model` choices still take precedence.
+
+The shared preset stays in memory. Loading a checkpoint takes the default
+from the Emacs session loading it. For isolated jobs, configure
+`gptel-agent-preset` in the worker's init file.
 
 Delegation requires a gptel-agent version providing
 `gptel-agent-supervise`, `gptel-agent-supervision-stop`,
@@ -1577,6 +1656,11 @@ partially loaded gptel-agent. When supervision is available, gptel-agent
 tracks descendants and deferred wakeups through one supervision handle per
 node invocation. Runner supplies approval and state callbacks and schedules
 and retries the root request.
+
+With the updated gptel-agent, a transport retry keeps completed background
+worker reports that were waiting for delivery. It cancels workers still
+running under the failed request and passes their cancellation notices to
+the parent. The retry does not relaunch those workers.
 
 A runner-owned request waits for its active discussion turns, nested
 discussions, and queued discussion follow-ups before completing.  Idle
@@ -1858,23 +1942,47 @@ unattended trigger.
   prompting. Outside edits and other file mutations still require approval.
   Pass `:allow-unconfirmed-tools nil` at startup to override a workflow's
   opt-in for one run.
+- Use `:auto-approve-tools t` to accept all tool requests, including outside
+  edits and child requests. This option is off by default.
 - A gptel preset can select a named gptel-agent argument policy with
   `:agent-tool-policy 'mr-review`. Define the policy in trusted Emacs
   configuration loaded by the worker. Its allow and deny rules apply even
-  with `:allow-unconfirmed-tools t`, including on a transport retry. A chat
-  checkpoint retains the policy names and their original workspace roots.
+  with `:allow-unconfirmed-tools t` or `:auto-approve-tools t`, including on a
+  transport retry. A chat checkpoint retains the policy names and their
+  original workspace roots.
   A node chat saved before its preset gained a policy resumes with its
   saved settings. Start a new invocation to use the newly protected preset.
   For tool-based completion the runner authorizes its own request's
   `RunnerHandoff` tool. To permit follow-up questions, include
   `RunnerAskPrevious` in the argument policy. Workflow-authored Lisp steps
   execute as trusted code in the owning Emacs.
-- Side-effecting tools should be idempotent because transport retries have
-  at-least-once semantics and arbitrary asynchronous tool effects cannot be
-  rolled back generically.
+- Prefer idempotent tools. Restarting a whole step can repeat actions.
+  Runner cannot undo arbitrary effects of a tool that already started.
 - Request retries reuse one logical call and consume request attempts.  An
   agent-step retry creates a new call.  An implementation revision is a new
   workflow iteration.  These are intentionally separate counters.
+- By default, Runner retries interruptions and HTTP 408, 425, 429 and 5xx
+  responses up to twice. Local exponential backoff starts at one second
+  with 20% jitter and a 30-second cap. A valid HTTP `Retry-After` delay or
+  date sets a minimum. A server asking for 120 seconds gets at least that
+  long, even with the default cap.
+- Runner checks completion before executing proposed tools or publishing
+  output. A Chat Completions stream must include a finish reason and
+  `[DONE]`. Responses API requests must finish with `completed`.
+  If a request ends early or a tool's arguments are incomplete, Runner
+  discards uncommitted proposals and restores the
+  outgoing history, including previous tool results. Token limits, content
+  filters and permanent provider errors stop the call even on HTTP 200.
+- `gptel-runner-network-inactivity-timeout` defaults to 180 seconds without
+  incoming data, including the wait for the first HTTP headers. Data
+  arriving on the connection resets the timer. Tool execution, approvals
+  and retry delays do not count. Set this option to `nil` to disable the
+  watchdog. The run's duration budget remains independent.
+- For streamed Responses API tool arguments, Runner stops a stalled send
+  after 4,096 consecutive JSON whitespace characters outside quoted strings.
+  Customize `gptel-runner-stream-whitespace-limit` to change this threshold
+  or set it to `nil` to disable the check. A stopped send uses the same
+  retry allowance and request budget as a transport interruption.
 - `:max-requests` counts each runner-owned gptel provider send attempt, including
   automatic tool rounds, discussion replies, explicit review feedback, and
   transport retries. Preparing a request without sending it consumes no
@@ -1892,8 +2000,12 @@ unattended trigger.
   the final assistant response supplies it. Intermediate commentary stays in
   the transcript. A provider response that reports `tool_calls`, `tool_use`,
   or `function_call` with no tool payload is retried within the request and
-  retry limits. In response mode, an empty final answer gets one repair
-  attempt before the node fails.
+  retry limits. For a missing final answer, Runner requests one synthesis
+  using the conversation and prior tool results with tools disabled.
+  Ordinary repairs consume a call and a request. A review correction
+  uses another request within the review turn. A second empty answer
+  fails the repair. A review keeps its previous answer available, and
+  a synthesized reply in handoff mode still requires human acceptance.
 - Checkpoints preserve chat history and the workflow’s accepted results.
   Active requests, approval callbacks, timers, and external tool processes
   end with their owning Emacs session.

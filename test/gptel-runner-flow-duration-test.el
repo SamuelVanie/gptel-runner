@@ -63,7 +63,7 @@
                    (root
                     (if finalizer
                         (gptel-runner-finalize
-                         :max-duration 30 :body body
+                         :max-duration 30 :on-budget-exhausted 'finalize :body body
                          :finally
                          (gptel-runner-elisp-step
                           :id 'finalizer :save-as 'published
@@ -207,6 +207,7 @@
                  (run (gptel-runner-start
                        (gptel-runner-finalize
                         :max-duration (if finalizer limit 10)
+                        :on-budget-exhausted 'finalize
                         :body (if finalizer other agent)
                         :finally (if finalizer agent other))
                        :max-duration (if finalizer 10 limit) :driver driver

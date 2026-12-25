@@ -28,6 +28,9 @@
 (declare-function gptel-runner-resume-run "gptel-runner-flow")
 (declare-function gptel-runner-continue "gptel-runner-flow")
 (declare-function gptel-runner-extend "gptel-runner-flow")
+(declare-function gptel-runner-extend-repeat "gptel-runner-flow")
+(declare-function gptel-runner--repeat-limit "gptel-runner-flow")
+(declare-function gptel-runner--terminal-failure-data "gptel-runner-flow")
 (declare-function gptel-runner--exhausted-budget-kinds "gptel-runner-flow")
 (declare-function gptel-runner-retry "gptel-runner-flow")
 (declare-function gptel-runner-rerun "gptel-runner-flow")
@@ -177,11 +180,39 @@ An elided value retains its complete unpropertized text as hover help."
   (propertize (format "%d approval%s pending" count (if (= count 1) "" "s"))
               'face 'warning))
 
+(defun gptel-runner-ui--run-state (state auto-approve)
+  "Format a run's STATE, indicating when AUTO-APPROVE is enabled."
+  (concat (gptel-runner-ui--state state)
+          (when auto-approve (propertize " · auto-approve" 'face 'warning))))
+
 (defun gptel-runner-ui--pending-approvals (call)
   "Return the actionable tool requests on local CALL."
-  (when (and call (eq (gptel-runner-call-state call) 'waiting-confirmation)
+  ;; A parent can be running or waiting for another tool while its child
+  ;; is asking for permission.  The adapter checks each request's liveness.
+  (when (and call (not (gptel-runner--call-terminal-p call))
              (fboundp 'gptel-runner-gptel-pending-interactions))
-    (gptel-runner-gptel-pending-interactions call)))
+    (cl-remove-if-not
+     (lambda (item) (eq (or (plist-get item :kind) 'tool-approval) 'tool-approval))
+     (gptel-runner-gptel-pending-interactions call))))
+
+(defun gptel-runner-ui--retry-state (call)
+  "Describe CALL's pending retry, including the last failure on hover."
+  (when-let* ((run (gptel-runner-call-run call))
+              (event (cl-find-if
+                      (lambda (item)
+                        (and (eq (gptel-runner-event-type item) 'request-retry-scheduled)
+                             (equal (gptel-runner-event-call-id item)
+                                    (gptel-runner-call-id call))))
+                      (gptel-runner-run-events run) :from-end t))
+              (data (gptel-runner-event-data event))
+              (maximum (plist-get data :max-attempts)))
+    (propertize
+     (format "Retry %d/%d in %.1fs%s" (plist-get data :attempt) maximum
+             (max 0 (- (+ (gptel-runner-event-time event) (plist-get data :delay))
+                       (float-time)))
+             (if-let* ((summary (plist-get data :summary)))
+                 (concat " · " summary) ""))
+     'face 'warning)))
 
 (defun gptel-runner-ui--call-state (call)
   "Return CALL's dashboard state, including an active tool name."
@@ -189,6 +220,14 @@ An elided value retains its complete unpropertized text as hover help."
         (pending (gptel-runner-ui--pending-approvals call)))
     (cond
      (pending (gptel-runner-ui--approval-count (length pending)))
+     ((eq state 'retry-wait)
+      (or (gptel-runner-ui--retry-state call) (gptel-runner-ui--state state)))
+     ((eq state 'failed)
+      (let ((failure (gptel-runner-call-error call)))
+        (if-let* (((listp failure))
+                  (summary (plist-get (plist-get failure :metadata) :summary)))
+            (propertize (concat "failed · " summary) 'face 'error)
+          (gptel-runner-ui--state state))))
      ((eq state 'waiting-tool)
       (propertize
        (format "Calling %s..."
@@ -244,6 +283,50 @@ An elided value retains its complete unpropertized text as hover help."
                  (format "%d run%s" run-count (if (= run-count 1) "" "s"))
                  'face 'shadow))))))
 
+(defun gptel-runner-ui--exhausted-repeat (run)
+  "Return the ID of the repeat that exhausted its limit in failed RUN."
+  (when-let* (((eq (gptel-runner-run-state run) 'failed))
+              (failure (gptel-runner--terminal-failure-data run))
+              ((and (listp failure) (eq (plist-get failure :type) 'iteration-budget))))
+    (or (plist-get failure :node-id)
+        ;; Older checkpoints lack the ID.  A handled failure can leave
+        ;; another exhausted repeat behind, so don't guess if ambiguous.
+        (let ((matches
+               (gptel-runner-list-nodes
+                run (lambda (node)
+                      (and (eq (gptel-runner-node-kind node) 'repeat)
+                           (eq (gptel-runner-node-state run node) 'failed)
+                           (= (gptel-runner--repeat-limit run node)
+                              (gptel-runner-iteration run (gptel-runner-node-id node))
+                              (plist-get failure :max)))))))
+          (when (length= matches 1) (gptel-runner-node-id (car matches)))))))
+
+(defun gptel-runner-ui--request-recovery (run)
+  "Offer the next dashboard action after RUN exhausts retries or a budget."
+  (when (eq (gptel-runner-run-state run) 'failed)
+    (let* ((repeat (gptel-runner-ui--exhausted-repeat run))
+           (kinds (gptel-runner--exhausted-budget-kinds run))
+           (root (and (gptel-runner-run-workflow run) (gptel-runner--source-root run)))
+           (failure (and root (gptel-runner-node-error run root))))
+      (cond
+       ((or repeat kinds)
+        (propertize
+         (format "failed · %s limit · ? b"
+                 (if repeat "repeat"
+                   (pcase (car kinds)
+                     ('requests "request") ('calls "call") ('duration "time"))))
+         'face 'error
+         'help-echo
+         (concat (if repeat
+                     (format "Repeat %s reached %d iterations"
+                             repeat (gptel-runner-iteration run repeat))
+                   (format "Exhausted %s" (mapconcat #'symbol-name kinds ", ")))
+                 ". Use ? b to extend and resume.")))
+       ((and (listp failure) (eq (plist-get failure :type) 'iteration-budget))
+        (propertize "failed · repeat limit" 'face 'error))
+       ((and (listp failure) (eq (plist-get failure :type) 'request-error))
+        (propertize "failed · retry with ? t" 'face 'error))))))
+
 (defun gptel-runner-ui--run-entry (run)
   "Return the dashboard summary entry for RUN."
   (list
@@ -253,7 +336,12 @@ An elided value retains its complete unpropertized text as hover help."
                 (list 'run (gptel-runner-run-id run))
                 (gptel-runner-run-id run)))
       (run . ,(gptel-runner-run-id run))
-      (state . ,(gptel-runner-ui--state (gptel-runner-run-state run)))
+      (state . ,(let ((count (cl-loop for call in (gptel-runner-run-active-calls run)
+                                      sum (length (gptel-runner-ui--pending-approvals call)))))
+                  (if (> count 0) (gptel-runner-ui--approval-count count)
+                    (or (gptel-runner-ui--request-recovery run)
+                        (gptel-runner-ui--run-state
+                         (gptel-runner-run-state run) (gptel-runner-auto-approve-tools-p run))))))
       (elapsed . ,(gptel-runner-ui--elapsed run))
       (attempts . "-")
       (iteration . "-")
@@ -657,8 +745,11 @@ CALL may supply explicit provenance when this function is called from Lisp."
       (let ((state (gptel-runner-run-state run))
             (budget (gptel-runner-run-budget run)))
         (if (eq state 'failed)
-            (and (gptel-runner--exhausted-budget-kinds run) t)
+            (or (gptel-runner-ui--exhausted-repeat run)
+                (gptel-runner--exhausted-budget-kinds run))
           (and (memq state '(running paused))
+               (not (eq (plist-get (gptel-runner-run-finalization run) :phase)
+                        'finalizing))
                (or (gptel-runner-budget-max-requests budget)
                    (gptel-runner-budget-max-calls budget)
                    (gptel-runner-budget-max-duration budget))))))))
@@ -828,6 +919,27 @@ When NODE is nil, include every participant.  VISIT opens a node chat."
 (defvar-local gptel-runner-ui--approval-call nil)
 (defvar-local gptel-runner-ui--displayed-approval-ids nil)
 
+(defun gptel-runner-ui--confirm-auto-approve-tools (id)
+  "Ask to approve all current and future tools in the run with ID."
+  (yes-or-no-p
+   (format (concat "Auto-approve all pending and future tools for %s, including "
+                   "child agents, shell commands and edits outside the workspace? ") id)))
+
+(defun gptel-runner-dashboard-toggle-auto-approve-tools ()
+  "Toggle automatic tool approval for the entire selected run."
+  (interactive)
+  (let* ((run (or (and gptel-runner-ui--approval-call
+                       (gptel-runner-call-run gptel-runner-ui--approval-call))
+                  (gptel-runner-ui--run-at-point)
+                  (user-error "Select a running workflow")))
+         (enabled (not (gptel-runner-auto-approve-tools-p run))))
+    (unless (eq (gptel-runner-run-state run) 'running)
+      (user-error "Select a running workflow"))
+    (when (or (not enabled)
+              (gptel-runner-ui--confirm-auto-approve-tools (gptel-runner-run-id run)))
+      (gptel-runner-set-auto-approve-tools run enabled)
+      (revert-buffer))))
+
 (defun gptel-runner-ui--insert-folder-buttons (interaction approve)
   "Offer each displayed folder in INTERACTION to APPROVE separately."
   (dolist (folder (plist-get interaction :outside-folders))
@@ -865,6 +977,14 @@ For one request, GRANT can be a displayed folder or t for all outside paths."
             "  ·  " (if ids (gptel-runner-ui--approval-count (length ids))
                       "No pending tool approvals")
             "\n\n")
+    (let ((run (gptel-runner-call-run call)))
+      (when (and run (eq (gptel-runner-run-state run) 'running))
+        (insert-text-button
+         (if (gptel-runner-auto-approve-tools-p run)
+             "Turn off auto-approval for this run"
+           "Auto-approve all tools for this run")
+         'follow-link t 'action (lambda (_) (gptel-runner-dashboard-toggle-auto-approve-tools)))
+        (insert "\n\n")))
     (when (plist-get (gptel-runner-call-driver-data call) :outside-access-buffers)
       (insert-text-button "Revoke outside access" 'follow-link t
                           'action (lambda (_)
@@ -893,9 +1013,10 @@ For one request, GRANT can be a displayed folder or t for all outside paths."
 (define-derived-mode gptel-runner-tool-review-mode special-mode "Runner-Tools"
   "Review the tool requests on a local node."
   (setq-local revert-buffer-function #'gptel-runner-ui--refresh-tool-review
-              header-line-format "  TAB Actions   a Approve shown   g Refresh   q Back"))
+              header-line-format "  TAB Actions   a Approve shown   u Auto-approve run   g Refresh   q Back"))
 
 (define-key gptel-runner-tool-review-mode-map (kbd "a") #'gptel-runner-ui--approve-tools)
+(define-key gptel-runner-tool-review-mode-map (kbd "u") #'gptel-runner-dashboard-toggle-auto-approve-tools)
 (define-key gptel-runner-tool-review-mode-map (kbd "TAB") #'forward-button)
 (define-key gptel-runner-tool-review-mode-map (kbd "<backtab>") #'backward-button)
 
@@ -967,6 +1088,10 @@ Use the dashboard menu to open the full chat or event journal directly."
            (final (gptel-runner-ui--final-text-call run call)))
       (cond
        ((gptel-runner-ui--pending-approvals call) (gptel-runner-review-tools call))
+       ((and run (null call)
+             (setq call (cl-find-if #'gptel-runner-ui--pending-approvals
+                                    (gptel-runner-run-calls run))))
+        (gptel-runner-review-tools call))
        (final
         (gptel-runner-ui--show-result
          (format "*gptel-runner result:%s*" (gptel-runner-run-id run))
@@ -1132,8 +1257,9 @@ read a run from the current session."
     (gptel-runner-resume-run run (unless (string-empty-p feedback) feedback))
     (revert-buffer)))
 
-(defun gptel-runner-ui--budget-additions (run)
-  "Read and return finite budget additions for RUN as a keyword plist."
+(defun gptel-runner-ui--budget-additions (run &optional allow-empty)
+  "Read and return finite budget additions for RUN as a keyword plist.
+With ALLOW-EMPTY, an iteration increase alone is sufficient."
   (let* ((budget (gptel-runner-run-budget run))
          (requests
           (and (gptel-runner-budget-max-requests budget)
@@ -1151,7 +1277,7 @@ read a run from the current session."
       (setq additions (plist-put additions :additional-calls calls)))
     (when (and duration (> duration 0))
       (setq additions (plist-put additions :additional-duration duration)))
-    (unless additions
+    (unless (or additions allow-empty)
       (user-error "No finite budget was increased"))
     additions))
 
@@ -1226,12 +1352,17 @@ The node is rerun in the current workflow state, even for a historical call."
     (revert-buffer)))
 
 (defun gptel-runner-dashboard-extend-run ()
-  "Increase finite budgets for the active, paused, or exhausted run at point."
+  "Increase finite limits at point, resuming a budget-failed run.
+For an exhausted repeat, add iterations and optionally increase run budgets."
   (interactive)
   (let ((run (or (gptel-runner-ui--run-at-point)
                  (user-error "No run on this row"))))
-    (apply #'gptel-runner-extend run
-           (gptel-runner-ui--budget-additions run))
+    (if-let* ((repeat (gptel-runner-ui--exhausted-repeat run)))
+        (apply #'gptel-runner-extend-repeat run repeat
+               (read-number (format "Additional iterations for %s: " repeat) 1)
+               (gptel-runner-ui--budget-additions run t))
+      (apply #'gptel-runner-extend run
+             (gptel-runner-ui--budget-additions run)))
     (revert-buffer)
     (message "Extended limits for %s" (gptel-runner-run-id run))))
 
@@ -1352,6 +1483,10 @@ With prefix argument DELETE-SNAPSHOTS, also delete their durable snapshots."
     ("k" "Abort call" gptel-runner-dashboard-abort-call
      :inapt-if-not gptel-runner-ui--abortable-call-at-point-p)]
    ["Run"
+    ("u" "Toggle run-wide auto-approval" gptel-runner-dashboard-toggle-auto-approve-tools
+     :inapt-if-not (lambda ()
+                     (when-let* ((run (gptel-runner-ui--run-at-point)))
+                       (eq (gptel-runner-run-state run) 'running))))
     ("P" "Pause and save" gptel-runner-dashboard-pause-run
      :inapt-if-not gptel-runner-ui--pausable-run-at-point-p)
     ("r" "Resume" gptel-runner-dashboard-resume-run

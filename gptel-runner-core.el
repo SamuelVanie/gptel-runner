@@ -65,6 +65,9 @@ deactivated, and to roll back a refused or failed admission attempt.")
 (defvar gptel-runner--dispatch-deferred-runs nil
   "Runs whose queue dispatch is dynamically deferred during teardown.")
 
+(defvar gptel-runner--stopping-drivers nil
+  "Calls currently inside a driver cancellation or pause method.")
+
 (defvar gptel-runner--next-id 0)
 
 (defvar gptel-runner--session-id
@@ -83,7 +86,7 @@ deactivated, and to roll back a refused or failed admission attempt.")
   "States in which a started agent can be paused or steered.")
 
 (defconst gptel-runner--retryable-statuses
-  '(408 425 429 500 502 503 504 529))
+  (append '(408 425 429) (number-sequence 500 599)))
 
 (defconst gptel-runner-decisions-key 'gptel-runner-decisions
   "Reserved blackboard key containing the run's ordered decision log.")
@@ -109,7 +112,11 @@ deactivated, and to roll back a refused or failed admission attempt.")
 
 (cl-defstruct (gptel-runner-retry-policy
                (:constructor gptel-runner-retry-policy-create))
-  "Request retry settings."
+  "Request retry settings.
+MAX-RETRIES excludes the original send.  Successful gptel tool rounds
+start a new request with its own allowance, within the run budget.
+MAX-DELAY caps local backoff, including jitter.  A server's Retry-After
+minimum can require a longer wait."
   (max-retries 2) (base-delay 1.0) (max-delay 30.0) (jitter 0.2)
   (statuses gptel-runner--retryable-statuses))
 
@@ -311,6 +318,14 @@ functions that need NODE's directory."
   (gptel-runner--node-workspace (gptel-runner--resolve-node run node)
                                 (gptel-runner-run-workspace run)))
 
+(cl-defgeneric gptel-runner-driver-for-run (driver)
+  "Return the driver for a new or restored run in the current environment.
+Drivers with launch-time settings can return a private copy of DRIVER.")
+
+(cl-defmethod gptel-runner-driver-for-run (driver)
+  "Reuse DRIVER unless it needs run-specific settings."
+  driver)
+
 (cl-defgeneric gptel-runner-driver-start (driver call complete observe)
   "Start CALL with DRIVER.
 COMPLETE accepts STATUS, VALUE, and optional METADATA.  OBSERVE accepts an
@@ -322,7 +337,8 @@ once.  The core ignores duplicate and late calls.  METADATA may include
 status; request budgets, retry limits, and `:permanent' still apply.")
 
 (cl-defgeneric gptel-runner-driver-cancel (driver call)
-  "Ask DRIVER to cancel CALL.")
+  "Ask DRIVER to cancel CALL.
+This includes partially initialized calls when driver startup signals.")
 
 (cl-defgeneric gptel-runner-driver-manages-context-file-p (driver file)
   "Whether DRIVER delivers context FILE separately from user history.")
@@ -355,6 +371,13 @@ send, including tool continuations, and finish the call on exhaustion.")
   "Default completed-call feedback behavior requires no driver action."
   nil)
 
+(cl-defgeneric gptel-runner-driver-update-tool-approvals (driver run)
+  "Apply RUN's changed tool approval setting to live requests in DRIVER.")
+
+(cl-defmethod gptel-runner-driver-update-tool-approvals (_driver _run)
+  "Drivers without tool confirmations need no action."
+  nil)
+
 (defun gptel-runner--id (prefix)
   "Return a new identifier beginning with PREFIX."
   (format "%s-%d" (if (member prefix '("run" "call"))
@@ -384,6 +407,36 @@ A copied buffer-local call is not proof of ownership."
   "Return non-nil when RUN is terminal."
   (gptel-runner--terminal-p (gptel-runner-run-state run)))
 
+(defun gptel-runner--resolve-run (run)
+  "Resolve RUN as a run object or a session-local string identifier."
+  (when (stringp run)
+    (setq run (gptel-runner-find-run run)))
+  (unless (gptel-runner-run-p run)
+    (user-error "Unknown gptel-runner run"))
+  run)
+
+(defun gptel-runner-auto-approve-tools-p (run)
+  "Whether RUN automatically approves tool requests across all its nodes."
+  (eq t (plist-get (gptel-runner-run-options run) :auto-approve-tools)))
+
+(defun gptel-runner-set-auto-approve-tools (run enabled)
+  "Set automatic tool approval for the rest of RUN and return RUN.
+RUN is a running workflow or its ID.  With ENABLED set to t, approve
+pending and future tools, including those in subagents and discussions.
+This can execute commands and modify files outside the workspace.
+With nil, restore normal confirmation for future requests."
+  (setq run (gptel-runner--resolve-run run))
+  (unless (eq (gptel-runner-run-state run) 'running)
+    (user-error "Select a running workflow"))
+  (unless (booleanp enabled) (user-error "Expected t or nil for automatic approval"))
+  (unless (eq enabled (gptel-runner-auto-approve-tools-p run))
+    ;; An approval can immediately advance the workflow and launch more nodes.
+    (setf (plist-get (gptel-runner-run-options run) :auto-approve-tools) enabled)
+    (gptel-runner--emit run 'auto-approve-tools-changed nil nil (list :enabled enabled))
+    (gptel-runner-driver-update-tool-approvals (gptel-runner-run-driver run) run)
+    (gptel-runner--checkpoint run))
+  run)
+
 (defun gptel-runner--empty-output-p (value)
   "Return non-nil when VALUE is not a usable agent output."
   (or (null value)
@@ -409,7 +462,17 @@ A copied buffer-local call is not proof of ownership."
                 :type type :data data)))
     (setf (gptel-runner-run-events run)
           (nconc (gptel-runner-run-events run) (list event)))
-    (run-hook-with-args 'gptel-runner-event-hook event)
+    ;; Explicit teardown can run outside the dispatch pump.  An observer
+    ;; must not prevent the remaining calls from being stopped and released.
+    (if (or (memq type '(call-cancelled call-paused call-cleanup-error))
+            (memq (gptel-runner-run-state run)
+                  '(pausing cancelling timing-out cancelled)))
+        (run-hook-wrapped 'gptel-runner-event-hook
+                          (lambda (function)
+                            (condition-case nil (funcall function event)
+                              ((error quit) nil))
+                            nil))
+      (run-hook-with-args 'gptel-runner-event-hook event))
     event))
 
 (defun gptel-runner-register-agent (name &rest properties)
@@ -797,6 +860,9 @@ If REQUEST-RESERVED, release the unsent attempt before recording expiry."
 (defun gptel-runner--terminalize-run (run state &optional data)
   "Terminalize RUN as STATE once, recording DATA."
   (unless (gptel-runner--run-terminal-p run)
+    ;; A rerun or a new goal must not inherit a finished run's permission.
+    (when (gptel-runner-auto-approve-tools-p run)
+      (setf (plist-get (gptel-runner-run-options run) :auto-approve-tools) nil))
     (setf (gptel-runner-run-state run) state
           (gptel-runner-run-finished-at run) (float-time)
           (gptel-runner-run-terminal-data run) data)
@@ -918,11 +984,40 @@ Fold case only for the lock, leaving the actual directory name intact."
          (retry-after (plist-get metadata :retry-after))
          (base (* (gptel-runner-retry-policy-base-delay policy)
                   (expt 2 (max 0 (1- (gptel-runner-call-request-attempt call))))))
-         (capped (min (gptel-runner-retry-policy-max-delay policy)
-                      (or retry-after base)))
-         (jitter (gptel-runner-retry-policy-jitter policy)))
-    (if (zerop jitter) capped
-      (max 0 (* capped (+ 1 (- (* 2 jitter (cl-random 1.0)) jitter)))))))
+         (limit (gptel-runner-retry-policy-max-delay policy))
+         (capped (min limit base))
+         (jitter (gptel-runner-retry-policy-jitter policy))
+         ;; Reuse the exact sample a driver has shown in its retry status.
+         (backoff (or (plist-get metadata :retry-delay)
+                      (if (zerop jitter) capped
+                        (* capped (+ 1 (- (* 2 jitter (cl-random 1.0)) jitter)))))))
+    (max 0 (or retry-after 0) (min limit backoff))))
+
+(defun gptel-runner--call-cleanup (call phase function &rest args)
+  "Run FUNCTION with ARGS for CALL, recording errors during PHASE.
+Neither cleanup nor diagnostics may interrupt the remaining teardown."
+  (condition-case err
+      (apply function args)
+    ((error quit)
+     (when-let* ((run (gptel-runner-call-run call)))
+       (gptel-runner--emit run 'call-cleanup-error
+                           (gptel-runner-call-node call) call
+                           (list :phase phase :error err))))))
+
+(defun gptel-runner--stop-driver (call method)
+  "Stop CALL via driver METHOD without reentering the same teardown."
+  (unless (memq call gptel-runner--stopping-drivers)
+    (let ((gptel-runner--stopping-drivers
+           (cons call gptel-runner--stopping-drivers)))
+      (gptel-runner--call-cleanup
+       call method method (gptel-runner-run-driver (gptel-runner-call-run call)) call))))
+
+(defun gptel-runner--release-admission (call)
+  "Release each external resource acquired for CALL independently."
+  (run-hook-wrapped 'gptel-runner-call-release-hook
+                    (lambda (function)
+                      (gptel-runner--call-cleanup call 'release function call)
+                      nil)))
 
 (defun gptel-runner--deactivate-call (call)
   "Release CALL's concurrency and writer slots if currently active."
@@ -933,33 +1028,45 @@ Fold case only for the lock, leaving the actual directory name intact."
       (cl-decf (gptel-runner-run-active-count run))
       (when (gptel-runner--writer-p call)
         (cl-decf (gptel-runner-run-writer-active run)))
-      (run-hook-with-args 'gptel-runner-call-release-hook call)
+      (gptel-runner--release-admission call)
       t)))
 
 (defun gptel-runner--schedule-request-retry (call metadata)
   "Schedule a transient request retry for CALL using METADATA."
   (let* ((run (gptel-runner-call-run call))
          (delay (gptel-runner--retry-delay call metadata))
-         (generation (gptel-runner-call-generation call)))
+         (generation (gptel-runner-call-generation call))
+         (pending-p (lambda ()
+                      (and (= generation (gptel-runner-call-generation call))
+                           (eq (gptel-runner-call-state call) 'retry-wait)
+                           (not (gptel-runner--run-terminal-p run))))))
     (setf (gptel-runner-call-state call) 'retry-wait
           (gptel-runner-call-tool-names call) nil)
     (gptel-runner--deactivate-call call)
     (gptel-runner--emit
      run 'request-retry-scheduled (gptel-runner-call-node call) call
      (list :attempt (1+ (gptel-runner-call-request-attempt call))
-           :delay delay :http-status (plist-get metadata :http-status)))
-    (setf (gptel-runner-call-retry-timer call)
-          (run-at-time
-           delay nil
-           (lambda ()
-             (when (and (= generation (gptel-runner-call-generation call))
-                        (eq (gptel-runner-call-state call) 'retry-wait)
-                        (not (gptel-runner--run-terminal-p run)))
-               (setf (gptel-runner-call-retry-timer call) nil)
-               (setf (gptel-runner-call-state call) 'ready
-                     (gptel-runner-run-queue run)
-                     (nconc (gptel-runner-run-queue run) (list call)))
-               (gptel-runner--drain-queue run)))))
+           :max-attempts (1+ (gptel-runner-retry-policy-max-retries
+                              (gptel-runner-agent-retry-policy
+                               (gptel-runner-call-agent call))))
+           :delay delay :http-status (plist-get metadata :http-status)
+           :retry-after (plist-get metadata :retry-after)
+           :curl-exit-code (plist-get metadata :curl-exit-code)
+           :stream-stalled (plist-get metadata :stream-stalled)
+           :network-timeout (plist-get metadata :network-timeout)
+           :summary (plist-get metadata :summary)))
+    ;; An observer may have cancelled the call while reporting the delay.
+    (when (funcall pending-p)
+      (setf (gptel-runner-call-retry-timer call)
+            (run-at-time
+             delay nil
+             (lambda ()
+               (when (funcall pending-p)
+                 (setf (gptel-runner-call-retry-timer call) nil
+                       (gptel-runner-call-state call) 'ready
+                       (gptel-runner-run-queue run)
+                       (nconc (gptel-runner-run-queue run) (list call)))
+                 (gptel-runner--drain-queue run))))))
     (gptel-runner--drain-queue run)))
 
 (defun gptel-runner--driver-result (call generation status value metadata)
@@ -992,6 +1099,12 @@ Fold case only for the lock, leaving the actual directory name intact."
                 call 'waiting-feedback 'pause-after t t)
                (gptel-runner--checkpoint (gptel-runner-call-run call) t))
            (gptel-runner--finish-call call 'succeeded value))))
+      ('synthesis-failed
+       ;; A failed correction still has no usable answer.  Report its cause
+       ;; without starting another full agent step with executable tools.
+       (gptel-runner--finish-call
+        call 'failed (append (gptel-runner--empty-output-error)
+                             (list :value value :metadata metadata))))
       ('cancelled (gptel-runner--finish-call call 'cancelled value))
       ('blocked (gptel-runner--finish-call call 'blocked value))
       ('transient
@@ -1003,10 +1116,11 @@ Fold case only for the lock, leaving the actual directory name intact."
                (let ((run (gptel-runner-call-run call)))
                  (gptel-runner--finish-call
                   call 'failed
-                  (gptel-runner--budget-failure
-                   run 'requests
-                   (gptel-runner-budget-max-requests
-                    (gptel-runner-run-budget run)))))
+                  (append (gptel-runner--budget-failure
+                           run 'requests
+                           (gptel-runner-budget-max-requests
+                            (gptel-runner-run-budget run)))
+                          (list :value value :metadata metadata))))
              (gptel-runner--finish-call
               call 'failed (list :type 'request-error :value value
                                  :metadata metadata))))))
@@ -1123,6 +1237,39 @@ are never attributed to this function."
           (when outcome
             (funcall complete (car outcome) (cdr outcome))))))))
 
+(defun gptel-runner--start-driver (call generation)
+  "Start CALL at GENERATION and report the first outcome to the scheduler."
+  (let* ((run (gptel-runner-call-run call))
+         (completed nil)
+         (complete (gptel-runner--continuation
+                    run (lambda (epoch status value metadata)
+                          (gptel-runner--driver-result
+                           call epoch status value metadata))
+                    (or (gptel-runner-call-discussion-owner call)
+                        (gptel-runner-call-node call)))))
+    (condition-case err
+        (gptel-runner-driver-start
+         (gptel-runner-run-driver run) call
+         (lambda (status &optional value metadata)
+           (unless completed
+             (setq completed t)
+             (funcall complete generation status value metadata)))
+         (lambda (type &optional data)
+           (when (eq (gptel-runner-run-state run) 'running)
+             (gptel-runner--call-observe call generation type data))))
+      ((error quit)
+       ;; An inline completion already owns the outcome.  Otherwise startup
+       ;; may have registered a live transport before failing.  Disarm
+       ;; callbacks before cancellation can run a sentinel.
+       (when (and (not completed)
+                  (= generation (gptel-runner-call-generation call))
+                  (not (gptel-runner--call-terminal-p call)))
+         (setq completed t)
+         (let ((epoch (cl-incf (gptel-runner-call-generation call))))
+           (gptel-runner--stop-driver call #'gptel-runner-driver-cancel)
+           (funcall complete epoch (if (eq (car err) 'quit) 'cancelled 'permanent)
+                    err (list :permanent t))))))))
+
 (defun gptel-runner--dispatch-attempt (call)
   "Dispatch one provider attempt for CALL."
   (let* ((run (gptel-runner-call-run call))
@@ -1144,13 +1291,7 @@ are never attributed to this function."
         (cl-incf (gptel-runner-call-request-attempt call))
         (setf (gptel-runner-call-state call) 'running
               (gptel-runner-call-tool-names call) nil)
-        (let* ((generation (gptel-runner-call-generation call))
-               (complete (gptel-runner--continuation
-                          run (lambda (status &optional value metadata)
-                                (gptel-runner--driver-result
-                                 call generation status value metadata))
-                          (or (gptel-runner-call-discussion-owner call)
-                              (gptel-runner-call-node call)))))
+        (let ((generation (gptel-runner-call-generation call)))
           (unless driver-counts
             (gptel-runner--emit
              run 'request-started (gptel-runner-call-node call) call
@@ -1161,14 +1302,7 @@ are never attributed to this function."
                      (eq (gptel-runner-call-state call) 'running)
                      (memq call (gptel-runner-run-active-calls run))
                      (gptel-runner--check-duration run (not driver-counts)))
-            (condition-case err
-                (gptel-runner-driver-start
-                 (gptel-runner-run-driver run) call
-                 complete
-                 (lambda (type &optional data)
-                   (gptel-runner--call-observe call generation type data)))
-              (error
-               (funcall complete 'permanent err (list :permanent t))))))))))
+            (gptel-runner--start-driver call generation)))))))
 
 (defun gptel-runner--finish-call (call state &optional value)
   "Terminalize CALL as STATE with VALUE exactly once."
@@ -1207,7 +1341,7 @@ Roll back acquisitions if any admission function refuses or signals."
               (run-hook-with-args-until-failure
                'gptel-runner-call-admission-functions call))
       (unless admitted
-        (run-hook-with-args 'gptel-runner-call-release-hook call)))
+        (gptel-runner--release-admission call)))
     admitted))
 
 (defun gptel-runner--can-start-p (run call)
@@ -1292,9 +1426,7 @@ finalization transition that advanced the generation before calling them."
     ;; The original error may itself have come from an observer.  Keep other
     ;; observers informed without letting that observer strand teardown too.
     (let ((gptel-runner-event-hook
-           (gptel-runner--recovery-hook gptel-runner-event-hook))
-          (gptel-runner-call-release-hook
-           (gptel-runner--recovery-hook gptel-runner-call-release-hook)))
+           (gptel-runner--recovery-hook gptel-runner-event-hook)))
       (when (eq (plist-get (gptel-runner-run-finalization run) :phase) 'complete)
         ;; Finalization has committed its result and restored the body budget.
         ;; An observer must not interrupt publication or rewrite that outcome.
@@ -1320,14 +1452,23 @@ finalization transition that advanced the generation before calling them."
 (defun gptel-runner--dispatch-next (run)
   "Dispatch at most one eligible call in RUN, returning non-nil for progress."
   (let ((rest (gptel-runner-run-queue run)) found)
-    (while (and rest (not found))
+    (while (and rest (not found) (eq (gptel-runner-run-state run) 'running)
+                (not (gptel-runner-run-continuations run)))
       (when (gptel-runner--can-start-p run (car rest))
         (setq found (car rest)))
       (setq rest (cdr rest)))
-    (when found
+    ;; Admission may have yielded to cancellation or a sibling completion.
+    ;; Release any acquisition before returning to the continuation queue.
+    (cond
+     ((gptel-runner-run-continuations run)
+      (when found (gptel-runner--release-admission found))
+      t)
+     (found
       (setf (gptel-runner-run-queue run)
             (delq found (gptel-runner-run-queue run)))
-      (unless (gptel-runner--call-terminal-p found)
+      (if (not (and (eq (gptel-runner-run-state run) 'running)
+                    (eq (gptel-runner-call-state found) 'ready)))
+          (gptel-runner--release-admission found)
         (push found (gptel-runner-run-active-calls run))
         (cl-incf (gptel-runner-run-active-count run))
         (when (gptel-runner--writer-p found)
@@ -1338,7 +1479,7 @@ finalization transition that advanced the generation before calling them."
         (if (gptel-runner--elisp-call-p found)
             (gptel-runner--dispatch-elisp found)
           (gptel-runner--dispatch-attempt found)))
-      t)))
+      t))))
 
 (defun gptel-runner--drain-queue (run)
   "Drain RUN's continuations and eligible calls without recursive dispatch.
@@ -1419,8 +1560,7 @@ OWNER identifies the downstream node whose question this call serves."
                  (memq (gptel-runner-call-state call)
                        '(running retry-wait waiting-tool waiting-confirmation
                          waiting-feedback)))
-        (ignore-errors
-          (gptel-runner-driver-cancel (gptel-runner-run-driver run) call)))
+        (gptel-runner--stop-driver call #'gptel-runner-driver-cancel))
       (gptel-runner--finish-call call 'cancelled (or reason 'user)))))
 
 (defun gptel-runner--pausable-call-p (call)
@@ -1439,31 +1579,30 @@ EXTERNAL-WORK-FINISHED is non-nil, prepare the completed transcript for human
 feedback without asking the driver to stop external work."
   (unless (or (gptel-runner--call-terminal-p call)
               (memq (gptel-runner-call-state call) '(paused waiting-feedback)))
-    (let ((run (gptel-runner-call-run call)))
-      (cl-incf (gptel-runner-call-generation call))
+    (let ((run (gptel-runner-call-run call))
+          (generation (cl-incf (gptel-runner-call-generation call))))
       (when (timerp (gptel-runner-call-retry-timer call))
         (cancel-timer (gptel-runner-call-retry-timer call)))
       (setf (gptel-runner-call-retry-timer call) nil
             (gptel-runner-run-queue run)
             (delq call (gptel-runner-run-queue run)))
       (if external-work-finished
-          (ignore-errors
-            (gptel-runner-driver-await-feedback
-             (gptel-runner-run-driver run) call))
+          (gptel-runner--stop-driver call #'gptel-runner-driver-await-feedback)
         (when (gptel-runner--pausable-call-p call)
-          (ignore-errors
-            (gptel-runner-driver-pause
-             (gptel-runner-run-driver run) call))))
-      (unless keep-continuation
-        (setf (gptel-runner-call-on-complete call) nil))
-      (setf (gptel-runner-call-state call) state
-            (gptel-runner-call-tool-names call) nil)
-      (when (gptel-runner--elisp-call-p call)
-        (gptel-runner--cleanup-elisp call 'paused))
-      (gptel-runner--deactivate-call call)
-      (gptel-runner--emit run (intern (format "call-%s" state))
-                          (gptel-runner-call-node call) call reason)
-      (gptel-runner--drain-queue run)
+          (gptel-runner--stop-driver call #'gptel-runner-driver-pause)))
+      ;; A driver cleanup may itself have cancelled the call.
+      (when (and (= generation (gptel-runner-call-generation call))
+                 (not (gptel-runner--call-terminal-p call)))
+        (unless keep-continuation
+          (setf (gptel-runner-call-on-complete call) nil))
+        (setf (gptel-runner-call-state call) state
+              (gptel-runner-call-tool-names call) nil)
+        (when (gptel-runner--elisp-call-p call)
+          (gptel-runner--cleanup-elisp call 'paused))
+        (gptel-runner--deactivate-call call)
+        (gptel-runner--emit run (intern (format "call-%s" state))
+                            (gptel-runner-call-node call) call reason)
+        (gptel-runner--drain-queue run))
       t)))
 
 (defun gptel-runner-pause-call (call &optional reason)
@@ -1500,7 +1639,7 @@ snapshot is committed asynchronously after this function returns."
   (unless (fboundp 'gptel-runner-save-run)
     (user-error "Load gptel-runner-store before pausing a run"))
   (unless (or (gptel-runner--run-terminal-p run)
-              (eq (gptel-runner-run-state run) 'paused))
+              (memq (gptel-runner-run-state run) '(paused pausing cancelling)))
     (setf (gptel-runner-run-state run) 'pausing)
     (cl-incf (gptel-runner-run-generation run))
     (gptel-runner--stop-duration-clock run)
@@ -1508,19 +1647,21 @@ snapshot is committed asynchronously after this function returns."
       (unless (gptel-runner--call-terminal-p call)
         (gptel-runner--suspend-call call 'paused
                                     (or reason 'run-paused) nil)))
-    (setf (gptel-runner-run-state run) 'paused
-          (gptel-runner-run-paused-at run) (float-time)
-          (gptel-runner-run-options run)
-          (plist-put (gptel-runner-run-options run) :persist t))
-    (gptel-runner--emit run 'run-paused nil nil (or reason 'user))
-    (gptel-runner-save-run run)
+    (when (eq (gptel-runner-run-state run) 'pausing)
+      (setf (gptel-runner-run-state run) 'paused
+            (gptel-runner-run-paused-at run) (float-time)
+            (gptel-runner-run-options run)
+            (plist-put (gptel-runner-run-options run) :persist t))
+      (gptel-runner--emit run 'run-paused nil nil (or reason 'user))
+      (gptel-runner-save-run run))
     run))
 
 (defun gptel-runner-abort-run (run &optional reason)
   "Cancel RUN for REASON, including queued and active work.
 An explicit run finalizer with `:on-cancel' set to `finalize' may then run.
 Aborting again during finalization stops it immediately."
-  (unless (gptel-runner--run-terminal-p run)
+  (unless (or (gptel-runner--run-terminal-p run)
+              (eq (gptel-runner-run-state run) 'cancelling))
     (cl-incf (gptel-runner-run-generation run))
     (setf (gptel-runner-run-state run) 'cancelling)
     (dolist (call (copy-sequence (gptel-runner-run-calls run)))

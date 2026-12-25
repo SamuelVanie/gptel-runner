@@ -119,8 +119,13 @@ Optional `:id' and inherited `:context' work as on other composite nodes."
 (defun gptel-runner-finalize (&rest properties)
   "Return a run finalization wrapper described by PROPERTIES.
 This node must be the workflow root.  `:body' and `:finally' are required
-workflow nodes.  The finalizer runs after success, failure, blocked/stalled
-outcomes, and budget exhaustion, with access to the same run and blackboard.
+workflow nodes.  The finalizer runs after success, ordinary failure, and
+blocked or stalled outcomes.  `:on-budget-exhausted' defaults to `defer':
+when the body needs a run or repeat limit extended, fail the run immediately
+and skip the finalizer.  Extending the run makes the finalizer eligible again
+for the next body outcome.  Use `finalize' to publish partial results even
+when the body exhausts a limit.
+The finalizer shares the same run and blackboard.
 It has its own required positive finite `:max-duration', plus finite
 `:max-calls' and `:max-requests' allowances, each defaulting to 1 (0 is valid).
 `:on-cancel' is `skip' by default; `finalize' explicitly enables finalization
@@ -445,11 +450,12 @@ With RUN-ONLY, include just run-wide context for a resumed discussion."
 
 (defun gptel-runner--resolve-driver (root driver)
   "Return DRIVER or the default for ROOT, loading the adapter for agent nodes."
-  (or driver gptel-runner-default-driver
-      (when (gptel-runner--needs-driver-p root)
-        (require 'gptel-runner-gptel)
-        (or gptel-runner-default-driver
-            (user-error "No gptel-runner driver configured")))))
+  (gptel-runner-driver-for-run
+   (or driver gptel-runner-default-driver
+       (when (gptel-runner--needs-driver-p root)
+         (require 'gptel-runner-gptel)
+         (or gptel-runner-default-driver
+             (user-error "No gptel-runner driver configured"))))))
 
 (defun gptel-runner--validate-workflow
     (root &optional allow-writes workspace contexts history-only)
@@ -504,7 +510,11 @@ or directories to remain available.  New execution checks its own inputs."
                      (user-error "Finalization node %S needs a finite nonnegative %S" id key))))
                (unless (memq (or (plist-get props :on-cancel) 'skip)
                              '(skip finalize))
-                 (user-error "Finalization node %S has invalid :on-cancel" id)))
+                 (user-error "Finalization node %S has invalid :on-cancel" id))
+               (when (and (plist-member props :on-budget-exhausted)
+                          (not (memq (plist-get props :on-budget-exhausted)
+                                     '(defer finalize))))
+                 (user-error "Finalization node %S has invalid :on-budget-exhausted" id)))
               ('elisp
                (unless (functionp (plist-get props :function))
                  (user-error "Elisp node %S needs a :function" id))
@@ -1127,7 +1137,8 @@ Return the new history entry, or nil when NODE does not collect history."
          (iterate (resume-body)
            (if (>= (gptel-runner-iteration run (gptel-runner-node-id node))
                    maximum)
-               (finish 'failed (list :type 'iteration-budget :max maximum))
+               (finish 'failed (list :type 'iteration-budget :max maximum
+                                     :node-id (gptel-runner-node-id node)))
              (unless resume-body (gptel-runner--reset-subtree run body))
              ;; Partial outputs can already satisfy :until.  Keep the same
              ;; checkpoint as a targeted retry until the iteration commits.
@@ -1397,8 +1408,18 @@ Return the new history entry, or nil when NODE does not collect history."
      (let* ((root (gptel-runner--source-root run))
             (props (gptel-runner-node-properties root))
             (finalizer (plist-get props :finally))
-            (skip (and (eq state 'cancelled)
-                       (not (eq (plist-get props :on-cancel) 'finalize)))))
+            (skip (cond
+                   ((and (eq state 'cancelled)
+                         (not (eq (plist-get props :on-cancel) 'finalize)))
+                    'run-cancelled)
+                   ((and (eq state 'failed)
+                         (eq (gptel-runner--option :on-budget-exhausted props nil 'defer)
+                             'defer)
+                         (or (and (listp value)
+                                  (eq (plist-get value :type) 'iteration-budget))
+                             (gptel-runner--failure-budget-kinds
+                              run (plist-get props :body) value)))
+                    'budget-exhausted))))
        (gptel-runner--quiesce-finalization run (plist-get props :body) state value)
        (setf (gptel-runner-run-finalization run)
              (list :phase (if skip 'complete 'finalizing)
@@ -1407,12 +1428,12 @@ Return the new history entry, or nil when NODE does not collect history."
                    :body-duration (gptel-runner-run-duration-remaining run)))
        (if skip
            (progn
-             (gptel-runner--skip-subtree run finalizer 'run-cancelled)
+             (gptel-runner--skip-subtree run finalizer skip)
              (setf (gptel-runner-run-finalization run)
                    (plist-put (gptel-runner-run-finalization run) :result
-                              '(:state skipped :value run-cancelled)))
+                              (list :state 'skipped :value skip)))
              (gptel-runner--set-node-state run root state value)
-             (gptel-runner--emit run 'finalization-skipped root nil 'run-cancelled)
+             (gptel-runner--emit run 'finalization-skipped root nil skip)
              (gptel-runner--terminalize-run run state value))
          (setf (gptel-runner-run-budget run)
                (gptel-runner-budget-create
@@ -1531,7 +1552,7 @@ INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
     (workflow &rest arguments
               &key goal workspace inputs driver max-requests max-calls
               max-concurrency max-duration allow-writes completion
-              allow-unconfirmed-tools decision-memory persist context callback
+              allow-unconfirmed-tools auto-approve-tools decision-memory persist context callback
               &allow-other-keys)
   "Start WORKFLOW with keyword ARGUMENTS and return its run.
 Agent calls are asynchronous; admitted Elisp steps run synchronously.
@@ -1549,6 +1570,10 @@ explicitly non-nil for any workflow containing a write step.
 Non-nil ALLOW-UNCONFIRMED-TOOLS skips gptel tool confirmations, including
 approval for reads outside the working directory.  It defaults to the
 workflow's setting.  Pass nil to restore the usual policy for this run.
+AUTO-APPROVE-TOOLS set to t automatically accepts all tool confirmations,
+including outside edits and tools in subagents and child discussions.
+It defaults to the workflow's setting, normally nil.  Tool policies,
+questions, and explicit workflow pauses still apply.
 DECISION-MEMORY controls automatic propagation of recorded decisions and
 defaults to non-nil.
 CONTEXT adds run-wide starting context to the workflow's own context.
@@ -1557,7 +1582,7 @@ ordinary final reply as its output.  Agent steps may override this option.
 PERSIST enables versioned snapshots at workflow checkpoints.
 CALLBACK runs exactly once with the terminal run."
   (ignore workspace max-requests max-calls max-concurrency max-duration
-          allow-unconfirmed-tools decision-memory completion)
+          allow-unconfirmed-tools auto-approve-tools decision-memory completion)
   (let* ((definition
           (cond ((gptel-runner-workflow-p workflow) workflow)
                 ((symbolp workflow)
@@ -1592,6 +1617,8 @@ CALLBACK runs exactly once with the terminal run."
                 :allow-writes allow-writes
                 :allow-unconfirmed-tools
                 (gptel-runner--option :allow-unconfirmed-tools arguments defaults nil)
+                :auto-approve-tools
+                (gptel-runner--option :auto-approve-tools arguments defaults nil)
                 :completion (gptel-runner--option :completion arguments defaults 'handoff)
                 :decision-memory (gptel-runner--option
                                   :decision-memory arguments defaults t)
@@ -1608,6 +1635,8 @@ CALLBACK runs exactly once with the terminal run."
       (user-error "Run workspace is not a directory: %s" directory))
     (unless (memq (plist-get options :completion) '(handoff response))
       (user-error ":completion must be handoff or response"))
+    (unless (booleanp (plist-get options :auto-approve-tools))
+      (user-error ":auto-approve-tools must be t or nil"))
     (when (and (plist-get options :persist)
                (null (gptel-runner-workflow-name definition)))
       (user-error "Persistent runs require a named workflow"))
@@ -1694,24 +1723,42 @@ repeat starts a new body.  An interrupted body keeps its checkpoints."
       (walk (or subtree (gptel-runner--source-root run))))))
 
 (defun gptel-runner--supersede-paused-calls (run)
-  "Mark every unfinished historical call skipped before resuming RUN."
-  (dolist (call (gptel-runner-run-calls run))
-    (unless (or (gptel-runner--call-terminal-p call)
-                (memq call gptel-runner--resuming-chats))
-      (setf (gptel-runner-call-state call) 'skipped
-            (gptel-runner-call-finished-at call) (float-time)
-            (gptel-runner-call-on-complete call) nil)
+  "Retire unfinished calls in RUN except chats being reattached."
+  (let (skipped cancel)
+    ;; Invalidate the whole batch before teardown or a call-skipped observer
+    ;; can deliver a result or start another turn on a sibling's old chat.
+    (dolist (call (gptel-runner-run-calls run))
+      (unless (or (gptel-runner--call-terminal-p call)
+                  (memq call gptel-runner--resuming-chats))
+        (cl-incf (gptel-runner-call-generation call))
+        (setf (gptel-runner-call-on-complete call) nil)
+        (if (memq (gptel-runner-call-state call) '(paused waiting-feedback))
+            (progn
+              (setf (gptel-runner-call-state call) 'skipped
+                    (gptel-runner-call-finished-at call) (float-time))
+              (push call skipped))
+          ;; A live attempt needs driver cancellation, timer and slot release.
+          (push call cancel))))
+    (dolist (call (nreverse cancel))
+      (gptel-runner-abort-call call 'superseded-by-resume))
+    (dolist (call (nreverse skipped))
       (gptel-runner--emit run 'call-skipped
                           (gptel-runner-call-node call) call
                           'superseded-by-resume))))
 
-(defun gptel-runner--restart-run (run event data &optional callback)
+(cl-defun gptel-runner--restart-run (run event data &optional callback)
   "Restart RUN from a safe checkpoint and emit EVENT containing DATA.
 When CALLBACK is non-nil, replace the previous terminal callback with it."
   (when callback
     (setf (gptel-runner-run-callback run) callback
           (gptel-runner-run-callback-called run) nil))
-  (gptel-runner--supersede-paused-calls run)
+  (let ((generation (gptel-runner-run-generation run)))
+    (gptel-runner--supersede-paused-calls run)
+    ;; An observer may have cancelled or resumed RUN, or started a revision
+    ;; in one of the chats reserved for discussion.
+    (when (or (/= generation (gptel-runner-run-generation run))
+              (gptel-runner-run-active-calls run))
+      (cl-return-from gptel-runner--restart-run run)))
   (let* ((root (gptel-runner--source-root run))
          (phase (plist-get (gptel-runner-run-finalization run) :phase))
          (finalizer (and (eq (gptel-runner-node-kind root) 'finalize)
@@ -1721,18 +1768,16 @@ When CALLBACK is non-nil, replace the previous terminal callback with it."
       (gptel-runner--rewind-subtree run finalizer)
       (setf (gptel-runner-run-finalization run) nil))
     (gptel-runner--prepare-node-states-for-resume run subtree))
-  (cl-incf (gptel-runner-run-generation run))
   (setf (gptel-runner-run-state run) 'running
         (gptel-runner-run-paused-at run) nil
         (gptel-runner-run-finished-at run) nil
         (gptel-runner-run-terminal-data run) nil
-        (gptel-runner-run-active-calls run) nil
-        (gptel-runner-run-queue run) nil
-        (gptel-runner-run-active-count run) 0
-        (gptel-runner-run-writer-active run) 0)
-  (gptel-runner--emit run event nil nil data)
-  (gptel-runner--start-execution run)
-  (gptel-runner--checkpoint run)
+        (gptel-runner-run-queue run) nil)
+  (let ((generation (cl-incf (gptel-runner-run-generation run))))
+    (gptel-runner--emit run event nil nil data)
+    (when (gptel-runner--continuation-current-p run generation nil)
+      (gptel-runner--start-execution run)
+      (gptel-runner--checkpoint run)))
   run)
 
 (defun gptel-runner--feedback-in-progress-p (run)
@@ -1748,7 +1793,8 @@ When CALLBACK is non-nil, replace the previous terminal callback with it."
 (defun gptel-runner-resume-run (run &optional feedback callback)
   "Resume paused RUN with optional human FEEDBACK and CALLBACK.
 Completed nodes remain complete.  The first unfinished agent prompt receives
-FEEDBACK, and execution restarts from the workflow AST's safe checkpoint."
+FEEDBACK, and execution restarts from the workflow AST's safe checkpoint.
+Wait for any active review requests to finish before resuming."
   (unless (eq (gptel-runner-run-state run) 'paused)
     (user-error "Run %s is not paused" (gptel-runner-run-id run)))
   (when (gptel-runner--feedback-in-progress-p run)
@@ -1776,14 +1822,6 @@ Require an integer when INTEGER-ONLY is non-nil."
                        (or (not integer-only) (integerp value)))))
     (user-error "%s must be %s"
                 name (if integer-only "a positive integer" "positive"))))
-
-(defun gptel-runner--resolve-run (run)
-  "Resolve RUN as a run object or a session-local string identifier."
-  (when (stringp run)
-    (setq run (gptel-runner-find-run run)))
-  (unless (gptel-runner-run-p run)
-    (user-error "Unknown gptel-runner run"))
-  run)
 
 (defun gptel-runner--terminal-failure-data (run)
   "Return RUN's retained or session-local terminal failure data."
@@ -1836,24 +1874,28 @@ and finalizers with a separate budget."
                            (gptel-runner--provider-failure-p run child)))
                     (gptel-runner-node-children node))))))))
 
-(defun gptel-runner--exhausted-budget-kinds (run)
-  "Return run-level budget kinds exhausted by failed RUN.
-For snapshots written before terminal data was retained, infer exhaustion from
-finite limits whose accounting has reached the limit."
-  (let* ((failure (gptel-runner--terminal-failure-data run))
-         (type (and (listp failure) (plist-get failure :type)))
-         (at-limit (gptel-runner--budget-kinds-at-limit run)))
+(defun gptel-runner--failure-budget-kinds (run node failure)
+  "Return the limits requiring extension for NODE's FAILURE in RUN."
+  (let ((type (and (listp failure) (plist-get failure :type)))
+        (at-limit (gptel-runner--budget-kinds-at-limit run)))
     (cond
      ((eq type 'budget)
       (delete-dups (cons (plist-get failure :kind) at-limit)))
      ;; The compact snapshot classification can be just `other'.  Node
      ;; outcomes preserve the provider diagnosis even after a worker exits.
      ((and (or (memq 'calls at-limit) (memq 'requests at-limit))
-           (gptel-runner-run-workflow run)
-           (gptel-runner--provider-failure-p run (gptel-runner--source-root run)))
-      at-limit)
-     (failure nil)
-     (t at-limit))))
+           node (gptel-runner--provider-failure-p run node))
+      at-limit))))
+
+(defun gptel-runner--exhausted-budget-kinds (run)
+  "Return run-level budget kinds exhausted by failed RUN.
+For snapshots written before terminal data was retained, infer exhaustion from
+finite limits whose accounting has reached the limit."
+  (if-let* ((failure (gptel-runner--terminal-failure-data run)))
+      (gptel-runner--failure-budget-kinds
+       run (and (gptel-runner-run-workflow run) (gptel-runner--source-root run))
+       failure)
+    (gptel-runner--budget-kinds-at-limit run)))
 
 (defun gptel-runner--extension-for-kind
     (kind additional-requests additional-calls additional-duration)
@@ -2559,8 +2601,9 @@ for the extended run's next terminal transition."
         (gptel-runner--accept-agent-result call (cdr parsed) value))
       (setf (gptel-runner-call-on-complete call) nil)
       (gptel-runner--finish-call call 'succeeded value)
-      ;; Parallel reviewers can both have finished answers waiting for a human.
-      ;; Restarting now would supersede the other reviewer's pending acceptance.
+      ;; A reviewer revising an answer holds an active slot even while the
+      ;; run is paused.  It returns to waiting-feedback after its last tool
+      ;; or provider round.  Only the last acceptance may resume the run.
       (if (and (eq (gptel-runner-run-state run) 'paused)
                (not (gptel-runner--feedback-in-progress-p run))
                (not (cl-find 'waiting-feedback (gptel-runner-run-calls run)

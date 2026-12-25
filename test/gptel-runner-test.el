@@ -187,6 +187,30 @@
       (should (plist-get (gptel-runner-run-options automatic) :allow-unconfirmed-tools))
       (should-not (plist-get (gptel-runner-run-options guarded) :allow-unconfirmed-tools)))))
 
+(ert-deftest gptel-runner-auto-approve-tools-is-run-local ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'worker :workspace-mode 'write)
+    (gptel-runner-defworkflow trusted (:auto-approve-tools t)
+      (gptel-runner-test--step 'build 'worker))
+    (let ((driver (gptel-runner-fake-driver-create)))
+      (gptel-runner-fake-queue driver 'worker '(:manual t) '(:manual t) '(:manual t))
+      (should-error (gptel-runner-start 'trusted :driver driver) :type 'user-error)
+      (should-error (gptel-runner-start 'trusted :driver driver :allow-writes t
+                                        :auto-approve-tools "no") :type 'user-error)
+      (let ((first (gptel-runner-start 'trusted :driver driver :allow-writes t))
+            (second (gptel-runner-start 'trusted :driver driver :allow-writes t
+                                        :auto-approve-tools nil)))
+        (should (gptel-runner-auto-approve-tools-p first))
+        (should-not (gptel-runner-auto-approve-tools-p second))
+        (gptel-runner-set-auto-approve-tools (gptel-runner-run-id second) t)
+        (should (gptel-runner-auto-approve-tools-p second))
+        (gptel-runner-set-auto-approve-tools first nil)
+        (should-not (gptel-runner-auto-approve-tools-p first))
+        (should (gptel-runner-auto-approve-tools-p second))
+        (gptel-runner-fake-release driver (car (gptel-runner-run-calls second)) '(:value "done"))
+        (should-error (gptel-runner-set-auto-approve-tools second t) :type 'user-error)
+        (should-not (gptel-runner-auto-approve-tools-p (gptel-runner-rerun second)))))))
+
 (ert-deftest gptel-runner-node-workspaces-validate-before-dispatch ()
   (gptel-runner-test--isolated
     (gptel-runner-register-agent 'worker :preset 'p)
@@ -837,6 +861,55 @@
                          (and recover "complete proposal")))
           (should (equal (gptel-runner-get run 'report)
                          (and recover "report"))))))))
+
+(ert-deftest gptel-runner-exhausted-stream-retries-offer-checkpoint-recovery ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent
+     'reader :retry-policy (gptel-runner-retry-policy-create
+                            :max-retries 1 :base-delay 0 :jitter 0))
+    (let* ((gptel-runner-snapshot-directory (make-temp-file "runner-recovery-" t))
+           (gptel-runner-dashboard-columns '(state))
+           (driver (gptel-runner-fake-driver-create))
+           (failure '(:status transient :value "Interrupted"
+                      :metadata (:http-status 200 :retryable t :curl-exit-code 92
+                                 :summary "Stream interrupted (curl 92)"))))
+      (unwind-protect
+          (progn
+            (gptel-runner-defworkflow stream-recovery (:persist t)
+              (gptel-runner-finalize
+               :id 'delivery :max-duration 30 :max-requests 3 :max-calls 1
+               :body (gptel-runner-sequence
+                      :id 'work
+                      (gptel-runner-test--step 'first 'reader 'evidence)
+                      (gptel-runner-test--step 'plan 'reader 'proposal)
+                      (gptel-runner-test--step 'implement 'reader 'result))
+               :finally (gptel-runner-test--step 'report 'reader 'record)))
+            (gptel-runner-fake-queue driver 'reader '(:value "original")
+                                     failure failure '(:value "failure report"))
+            (let* ((run (gptel-runner-start 'stream-recovery :driver driver))
+                   (call (cadr (gptel-runner-run-calls run))))
+              (should (string-search "Retry 2/2" (gptel-runner-ui--call-state call)))
+              (should (eq (gptel-runner-test--wait run) 'failed))
+              (should (string-search "curl 92" (gptel-runner-ui--call-state call)))
+              (should (eq (gptel-runner-node-state run 'implement) 'skipped))
+              (should (equal (gptel-runner-get run 'record) "failure report"))
+              (should (eq (gptel-runner-test--wait-for-snapshot run) 'clean))
+              (let ((file (gptel-runner-run-snapshot-file run)))
+                (gptel-runner-forget-run run)
+                (setq run (gptel-runner-load-run file nil driver)))
+              (should (string-search "? t" (aref (cadr (gptel-runner-ui--run-entry run)) 0)))
+              (should (equal 92 (plist-get (plist-get (gptel-runner-node-error run 'plan)
+                                                       :metadata) :curl-exit-code)))
+              (gptel-runner-fake-queue driver 'reader '(:value "recovered")
+                                       '(:value "done") '(:value "success report"))
+              (gptel-runner-retry run)
+              (should (eq (gptel-runner-run-state run) 'succeeded))
+              (should (equal (gptel-runner-get run 'evidence) "original"))
+              (should (equal (gptel-runner-get run 'proposal) "recovered"))
+              (should (equal (gptel-runner-get run 'result) "done"))
+              (should (equal (gptel-runner-get run 'record) "success report"))
+              (should (eq (gptel-runner-test--wait-for-snapshot run) 'clean))))
+        (delete-directory gptel-runner-snapshot-directory t)))))
 
 (ert-deftest gptel-runner-cancellation-during-backoff-stops-retry ()
   (gptel-runner-test--isolated
@@ -2189,6 +2262,7 @@
                (gptel-runner-test--step 'exhausted 'worker))
               :driver budget-driver :max-calls 1)))
         (should (eq (gptel-runner-run-state run) 'failed))
+        (should (string-search "? b" (gptel-runner-ui--request-recovery run)))
         (let ((error (should-error (gptel-runner-retry run)
                                    :type 'user-error)))
           (should (string-match-p "gptel-runner-extend"
@@ -3186,6 +3260,81 @@
       (gptel-runner-dashboard-retry-node)
       (should (equal arguments (list run :from-node 'review :feedback "Fixed tests")))
       (should refreshed))))
+
+(ert-deftest gptel-runner-dashboard-extends-the-unhandled-repeat ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let ((driver (gptel-runner-fake-driver-create))
+          (gptel-runner-dashboard-columns '(state)))
+      (gptel-runner-fake-queue driver 'worker '(:value "revise") '(:value "pass"))
+      (let* ((run
+              (gptel-runner-start
+               (gptel-runner-finalize
+                :max-duration 30
+                :body (gptel-runner-sequence
+                       (gptel-runner-try
+                        :body (gptel-runner-repeat-until
+                               :id 'handled :max 1
+                               :body (gptel-runner-elisp-step :function #'ignore))
+                        :catch (gptel-runner-elisp-step :function #'ignore))
+                       (gptel-runner-repeat-until
+                        :id 'review-cycle :max 1
+                        :until (lambda (r) (equal (gptel-runner-get r 'result) "pass"))
+                        :body (gptel-runner-test--step 'review 'worker 'result)))
+                :finally (gptel-runner-elisp-step :id 'report :function #'ignore))
+               :driver driver :max-requests 1 :max-calls 2))
+             (state (aref (cadr (gptel-runner-ui--run-entry run)) 0))
+             (answers '(1 1 0)))
+        (should (equal state "failed · repeat limit · ? b"))
+        (should (string-search "review-cycle" (get-text-property 0 'help-echo state)))
+        (should (eq (gptel-runner-node-state run 'report) 'skipped))
+        (cl-letf (((symbol-function 'gptel-runner-ui--run-at-point) (lambda () run))
+                  ((symbol-function 'read-number) (lambda (&rest _) (pop answers)))
+                  ((symbol-function 'revert-buffer) #'ignore))
+          (should (gptel-runner-ui--extendable-run-at-point-p))
+          (gptel-runner-dashboard-extend-run))
+        (should (eq (gptel-runner-run-state run) 'succeeded))
+        (should (= (gptel-runner-iteration run 'review-cycle) 2))
+        (should (= (gethash 'handled (gptel-runner-run-repeat-limits run)) 1))
+        (should (eq (gptel-runner-node-state run 'report) 'succeeded))))))
+
+(ert-deftest gptel-runner-dashboard-extends-legacy-repeat-without-extra-budgets ()
+  (gptel-runner-test--isolated
+    (let ((run (gptel-runner-start
+                (gptel-runner-repeat-until
+                 :id 'cycle :max 1
+                 :until (lambda (r) (= (gptel-runner-iteration r 'cycle) 2))
+                 :body (gptel-runner-elisp-step :function #'ignore))
+                :max-requests 10)))
+      (setf (gptel-runner-run-terminal-data run) '(:type iteration-budget :max 1))
+      (cl-letf (((symbol-function 'gptel-runner-ui--run-at-point) (lambda () run))
+                ((symbol-function 'read-number) (lambda (_prompt default) default))
+                ((symbol-function 'revert-buffer) #'ignore))
+        (gptel-runner-dashboard-extend-run))
+      (should (eq (gptel-runner-run-state run) 'succeeded))
+      (should (= (gptel-runner-budget-max-requests (gptel-runner-run-budget run)) 10)))))
+
+(ert-deftest gptel-runner-dashboard-offers-request-extension-on-deferred-run ()
+  (gptel-runner-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let ((driver (gptel-runner-fake-driver-create))
+          (gptel-runner-dashboard-columns '(state)))
+      (gptel-runner-fake-queue driver 'worker '(:value "pass"))
+      (let ((run (gptel-runner-start
+                  (gptel-runner-finalize
+                   :max-duration 30
+                   :body (gptel-runner-test--step 'review 'worker)
+                   :finally (gptel-runner-elisp-step :id 'report :function #'ignore))
+                  :driver driver :max-requests 0)))
+        (should (equal (aref (cadr (gptel-runner-ui--run-entry run)) 0)
+                       "failed · request limit · ? b"))
+        (cl-letf (((symbol-function 'gptel-runner-ui--run-at-point) (lambda () run))
+                  ((symbol-function 'read-number) (lambda (&rest _) 1))
+                  ((symbol-function 'revert-buffer) #'ignore))
+          (should (gptel-runner-ui--extendable-run-at-point-p))
+          (gptel-runner-dashboard-extend-run))
+        (should (eq (gptel-runner-run-state run) 'succeeded))
+        (should (eq (gptel-runner-node-state run 'report) 'succeeded))))))
 
 (ert-deftest gptel-runner-dashboard-menu-actions-follow-row-state ()
   (let* ((workflow (gptel-runner-workflow-create :name 'menu-workflow))

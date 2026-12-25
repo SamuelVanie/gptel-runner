@@ -167,6 +167,139 @@
                                (plist-put (copy-sequence owner) :host "another-host"))
       (should-not (gptel-runner-jobs--lock lock owner)))))
 
+(ert-deftest gptel-runner-jobs-lock-interrupted-publication-can-recover ()
+  ;; Exiting a real contender bypasses Lisp cleanup, unlike a write error.
+  (dolist (stage '(initial reclaim published))
+    (ert-info ((format "Interruption during %s" stage))
+      (gptel-runner-jobs-lock-test--directory
+        (let* ((file (expand-file-name "owner.el" lock))
+               (dead (gptel-runner-jobs-lock-test--dead-owner))
+               (next (gptel-runner-jobs--owner "next" nil))
+               (form
+                `(let ((write (symbol-function 'gptel-runner-jobs--write)))
+                   (cl-letf (((symbol-function 'gptel-runner-jobs--write)
+                              (lambda (path data)
+                                (when (and ,(not (eq stage 'published))
+                                           (string-suffix-p "/owner.el" path))
+                                  (kill-emacs 71))
+                                (funcall write path data))))
+                     (when (gptel-runner-jobs--lock
+                            ,lock (gptel-runner-jobs--owner "interrupted" nil))
+                       (kill-emacs 72))))))
+          (when (eq stage 'reclaim) (gptel-runner-jobs--write file dead))
+          (should (= (if (eq stage 'published) 72 71)
+                     (call-process (expand-file-name invocation-name invocation-directory)
+                                   nil nil nil "-Q" "--batch" "-L"
+                                   gptel-runner-jobs--package-directory
+                                   "--eval" "(setq load-prefer-newer t)"
+                                   "-l" "gptel-runner-jobs"
+                                   "--eval" (prin1-to-string form))))
+          (pcase stage
+            ('initial (should-not (file-exists-p lock)))
+            ('reclaim (should (equal (gptel-runner-jobs--read file) dead)))
+            ('published
+             (should (equal (plist-get (gptel-runner-jobs--read file) :token)
+                            "interrupted"))))
+          (should (gptel-runner-jobs--lock lock next))
+          (should (equal (gptel-runner-jobs--read file) next)))))))
+
+(ert-deftest gptel-runner-jobs-lock-interrupted-launch-releases-live-reservation ()
+  ;; A quit can leave the launching Emacs alive.  Waiting for its death
+  ;; would block future invocations even though no worker was started.
+  (dolist (stage '(reservation manifest))
+    (gptel-runner-jobs-lock-test--directory
+      (let* ((gptel-runner-job-directory root)
+             (job '(:id "example" :workflow example))
+             (directory (gptel-runner-jobs--job-lock "example"))
+             (publish (symbol-function 'gptel-runner-jobs--publish-lock))
+             (write (symbol-function 'gptel-runner-jobs--write)))
+        (cl-letf (((symbol-function 'gptel-runner-jobs--publish-lock)
+                   (lambda (path owner)
+                     (funcall publish path owner)
+                     (when (eq stage 'reservation) (throw 'interrupted t))))
+                  ((symbol-function 'gptel-runner-jobs--write)
+                   (lambda (path data)
+                     (when (eq (plist-get data :format) 'runner-invocation)
+                       (throw 'interrupted t))
+                     (funcall write path data))))
+          (should (catch 'interrupted
+                    (gptel-runner-jobs--new-invocation job 'test 'direct)
+                    nil)))
+        (should-not (file-exists-p directory))
+        (should (eq 'starting (plist-get (gptel-runner-jobs--new-invocation job 'test 'direct)
+                                         :state)))))))
+
+(ert-deftest gptel-runner-jobs-lock-only-live-owners-count-as-overlap ()
+  (gptel-runner-jobs-lock-test--directory
+    (let* ((gptel-runner-job-directory root)
+           (job '(:id "example" :workflow example :enabled t))
+           (directory (gptel-runner-jobs--job-lock "example"))
+           (file (expand-file-name "owner.el" directory))
+           (owner (gptel-runner-jobs--owner "existing" nil))
+           (contents (lambda ()
+                       (when (file-exists-p file)
+                         (with-temp-buffer (insert-file-contents file) (buffer-string)))))
+           launches
+           (gptel-runner-job-launch-function (lambda (run) (push run launches))))
+      (make-directory directory t)
+      (dolist (kind '(missing unreadable uncertain foreign))
+        (pcase kind
+          ('unreadable (write-region "(:pid" nil file nil 'silent))
+          ('uncertain (gptel-runner-jobs--write
+                       file (plist-put (copy-sequence owner) :uncertain t)))
+          ('foreign (gptel-runner-jobs--write
+                     file (plist-put (copy-sequence owner) :host "another-host"))))
+        (let ((before (funcall contents)))
+          (should-error (gptel-runner-job-run job 'schedule) :type 'file-error)
+          (should (file-directory-p directory))
+          (should (equal before (funcall contents)))))
+      (let ((runs (gptel-runner-invocation-list)))
+        (should (= (length runs) 4))
+        (dolist (run runs)
+          (should (eq (plist-get run :state) 'startup-error))
+          (should (eq (plist-get run :phase) 'closed))
+          (should (string-match-p "owner" (plist-get run :error)))))
+      (gptel-runner-jobs--write file owner)
+      (let ((duplicate (gptel-runner-job-run job 'schedule)))
+        (should (eq (plist-get duplicate :state) 'skipped))
+        (should (eq (plist-get duplicate :reason) 'overlap)))
+      (should-not launches))))
+
+(ert-deftest gptel-runner-jobs-lock-interrupted-release-does-not-block-successor ()
+  (gptel-runner-jobs-lock-test--directory
+    (should (gptel-runner-jobs--lock lock (gptel-runner-jobs--owner "first" nil)))
+    ;; Interrupt recursive removal between deleting owner.el and its directory.
+    (cl-letf (((symbol-function 'delete-directory)
+               (lambda (path &rest _)
+                 (delete-file (expand-file-name "owner.el" path))
+                 (throw 'interrupted t))))
+      (should (catch 'interrupted (gptel-runner-jobs--unlock lock "first") nil)))
+    (should-not (file-exists-p lock))
+    (should (gptel-runner-jobs--lock lock (gptel-runner-jobs--owner "next" nil)))
+    (should-not (gptel-runner-jobs--unlock lock "first"))))
+
+(ert-deftest gptel-runner-jobs-lock-scheduled-exit-distinguishes-unknown-and-busy ()
+  (gptel-runner-jobs-lock-test--directory
+    (let* ((gptel-runner-job-directory root)
+           (directory (gptel-runner-jobs--job-lock "example"))
+           (file (expand-file-name "owner.el" directory))
+           (status (lambda ()
+                     (let ((command-line-args-left '("scheduled-run" "example")))
+                       (catch 'exit (gptel-runner-jobs-batch-main)))))
+           started)
+      (cl-letf (((symbol-function 'kill-emacs) (lambda (code) (throw 'exit code)))
+                ((symbol-function 'gptel-runner-job-get)
+                 (lambda (_) '(:id "example" :workflow example :enabled t)))
+                ((symbol-function 'gptel-runner-jobs-worker)
+                 (lambda (&rest _) (setq started t) 0)))
+        (make-directory directory t)
+        (should (= (funcall status) 2))
+        (gptel-runner-jobs--write file (gptel-runner-jobs--owner "live" nil))
+        (should (= (funcall status) 0))
+        (cl-letf (((symbol-function 'gptel-runner-jobs--with-lock-guard) #'ignore))
+          (should (= (funcall status) 2)))
+        (should-not started)))))
+
 (ert-deftest gptel-runner-jobs-lock-guard-survives-a-dead-contender ()
   (gptel-runner-jobs-lock-test--directory
     (let* ((guard (concat lock ".guard"))
@@ -219,6 +352,7 @@
                        :name token :buffer buffer :noquery t
                        :command (list emacs "-Q" "--batch" "-L"
                                       gptel-runner-jobs--package-directory
+                                      "--eval" "(setq load-prefer-newer t)"
                                       "-l" "gptel-runner-jobs"
                                       "--eval" (prin1-to-string form)))
                       processes)))

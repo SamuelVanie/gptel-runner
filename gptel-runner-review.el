@@ -116,7 +116,8 @@ Signal an error for malformed data or an unknown verdict."
                  (prin1-to-string (gptel-runner-normalize-review review)))))
 
 (defun gptel-runner--git-output (directory &rest arguments)
-  "Return Git's stdout in DIRECTORY for ARGUMENTS, or nil on failure."
+  "Return Git's stdout in DIRECTORY for ARGUMENTS, or nil on failure.
+Warn if Git is missing.  Ordinary non-repositories stay quiet."
   (when directory
     (let* ((default-directory (file-name-as-directory directory))
            (coding-system-for-read
@@ -124,10 +125,21 @@ Signal an error for malformed data or an unknown verdict."
              (or file-name-coding-system default-file-name-coding-system 'utf-8) 0))
            (coding-system-for-write coding-system-for-read))
       (with-temp-buffer
-        (when (eql 0 (ignore-error file-error
-                       (apply #'process-file "git" nil '(t nil) nil
-                              "--no-optional-locks" arguments)))
-          (buffer-string))))))
+        (let ((status (ignore-error file-error
+                        (apply #'process-file "git" nil '(t nil) nil
+                               "--no-optional-locks" arguments))))
+          (cond
+           ((eql 0 status) (buffer-string))
+           ;; A remote shell can report command not found as exit 127.
+           ;; Other launch errors could also mean a missing directory.
+           ((or (eql 127 status)
+                (and (null status)
+                     (ignore-error file-error (not (executable-find "git" t)))))
+            (display-warning
+             'gptel-runner
+             (format "Git executable not found.  Install Git to fingerprint workspace %s."
+                     directory))
+            nil)))))))
 
 (defun gptel-runner--git-dirty-path (record)
   "Extract a path needing a content hash from Git porcelain v2 RECORD."

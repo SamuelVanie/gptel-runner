@@ -121,7 +121,7 @@ On Windows the default is `gptel-runner-windows-scheduler-arguments'."
 (defconst gptel-runner-jobs--operations
   '(pause resume cancel retry rerun continue extend extend-repeat decision steer
 	  pause-call cancel-call feedback accept approve approve-all deny reject answer cancel-questions
-          revoke-outside))
+          revoke-outside auto-approve-tools))
 
 (defvar gptel-runner-headless nil)
 (defvar gptel-runner-interaction-hook nil)
@@ -379,11 +379,14 @@ workspace default after loading the initialization file."
                              (and feature (symbolp feature) (not (keywordp feature))))
                            preloads))
       (error "Job :preload-features must be auto or a list of feature symbols"))
-    (cl-loop for (key _value) on arguments by #'cddr
+    (cl-loop for (key value) on arguments by #'cddr
              unless (memq key '(:goal :workspace :inputs :max-requests :max-calls
 				      :max-concurrency :max-duration :allow-writes
-				      :allow-unconfirmed-tools :decision-memory :context :completion))
-             do (error "Unsupported durable job start argument: %S" key))
+				      :allow-unconfirmed-tools :auto-approve-tools
+                                      :decision-memory :context :completion))
+             do (error "Unsupported durable job start argument: %S" key)
+             when (and (eq key :auto-approve-tools) (not (booleanp value)))
+             do (error ":auto-approve-tools must be t or nil"))
     (unless (and (stringp emacs) (file-name-absolute-p emacs)
                  (file-executable-p emacs))
       (error "Job Emacs must be an absolute executable: %S" emacs))
@@ -1007,35 +1010,69 @@ All owner replacement, reclamation, and release must use this guard."
                   (funcall function))))))
       (when (file-exists-p file) (delete-file file)))))
 
-(defun gptel-runner-jobs--lock (directory owner)
-  "Try to acquire lock DIRECTORY for OWNER; return non-nil on success.
-Only a provably dead local owner is reclaimed.  Heartbeats are not leases.
-Missing or unreadable owner records remain busy, including initialization
-interrupted before owner publication."
+(defun gptel-runner-jobs--publish-lock (directory owner)
+  "Publish a new lock DIRECTORY for OWNER while holding its guard.
+A crash before the rename leaves only a private, ignored staging directory."
+  (let ((stage (make-temp-file
+                (expand-file-name ".lock-" (file-name-directory directory)) t)))
+    (unwind-protect
+        (progn
+          (gptel-runner-jobs--write (expand-file-name "owner.el" stage) owner)
+          (rename-file stage directory))
+      (when (file-directory-p stage) (delete-directory stage t)))))
+
+(defun gptel-runner-jobs--try-lock (directory owner)
+  "Try to acquire lock DIRECTORY for OWNER without blocking.
+Return `acquired', `live' or `unknown', or nil if the guard was busy.
+Only a provably dead local owner is reclaimed.  Heartbeats are not leases."
   (setq directory (directory-file-name (expand-file-name directory)))
+  (unless (and (stringp (plist-get owner :token))
+               (eq (gptel-runner-jobs--lock-owner-state owner) 'live))
+    (signal 'file-error (list "Cannot verify new lock owner" directory)))
   (gptel-runner-jobs--with-lock-guard
    directory
    (lambda ()
-     (unless (file-symlink-p directory)
-       (let* ((file (expand-file-name "owner.el" directory))
-              (exists (file-exists-p directory))
-              (previous (and exists
-                             (ignore-errors (gptel-runner-jobs--read file)))))
-         (when (or (not exists)
-                   (and (file-directory-p directory)
-                        (eq (gptel-runner-jobs--lock-owner-state previous) 'dead)))
-           (when exists (delete-directory directory t))
-           (make-directory directory)
-           (condition-case err
-               (progn
-                 (set-file-modes directory #o700)
-                 (gptel-runner-jobs--write file owner)
-                 t)
-             (error
-              ;; Still under the guard: no worker could have acquired this
-              ;; unpublished reservation.  Roll back a caught write failure.
-              (ignore-errors (delete-directory directory t))
-              (signal (car err) (cdr err))))))))))
+     (let ((file (expand-file-name "owner.el" directory)))
+       (cond
+        ((file-symlink-p directory) 'unknown)
+        ((not (file-exists-p directory))
+         (gptel-runner-jobs--publish-lock directory owner)
+         'acquired)
+        ((or (not (file-directory-p directory)) (file-symlink-p file)) 'unknown)
+        (t
+         (pcase (gptel-runner-jobs--lock-owner-state
+                 (ignore-errors (gptel-runner-jobs--read file)))
+           ('dead
+            ;; Keep the old identity recoverable until its atomic replacement.
+            (gptel-runner-jobs--write file owner)
+            'acquired)
+           ('live 'live)
+           (_ 'unknown))))))))
+
+(defun gptel-runner-jobs--lock (directory owner)
+  "Try to acquire lock DIRECTORY for OWNER; return non-nil on success."
+  (eq (gptel-runner-jobs--try-lock directory owner) 'acquired))
+
+(defun gptel-runner-jobs--reserve-job-lock (directory owner)
+  "Claim job lock DIRECTORY for OWNER, returning nil only for a live owner.
+Retry brief guard contention, then signal if ownership cannot be checked."
+  (let ((deadline (+ (float-time) 0.25)) result)
+    (while (and (not (setq result (gptel-runner-jobs--try-lock directory owner)))
+                (< (float-time) deadline))
+      (sleep-for 0.005))
+    (pcase result
+      ('acquired t)
+      ('live nil)
+      ('unknown (signal 'file-error (list "Cannot verify job lock owner" directory)))
+      (_ (signal 'file-error (list "Job lock control is busy; retry launch" directory))))))
+
+(defun gptel-runner-jobs--retire-lock (directory)
+  "Remove verified lock DIRECTORY while holding its guard.
+Withdraw the entire lock before cleanup can interrupt removal of its owner."
+  (let ((retired (expand-file-name (concat ".retired-" (gptel-runner-jobs--id))
+                                   (file-name-directory directory))))
+    (rename-file directory retired)
+    (delete-directory retired t)))
 
 (defun gptel-runner-jobs--unlock (directory token)
   "Release lock DIRECTORY only when it still belongs to TOKEN.
@@ -1059,7 +1096,7 @@ contention signals a file error instead of silently abandoning the lock."
                      (cons
                       t (when (and (stringp token)
                                    (equal token (plist-get owner :token)))
-                          (delete-directory directory t)
+                          (gptel-runner-jobs--retire-lock directory)
                           t)))))))
          (< (float-time) deadline))
       (sleep-for 0.005))
@@ -1115,24 +1152,36 @@ LAUNCHER defaults to the configured detached launcher; the CLI uses `direct'."
          (directory (gptel-runner-jobs--mkdir
                      (expand-file-name (concat "runs/" id) (gptel-runner-jobs--root))))
          (owner (gptel-runner-jobs--owner token id))
-         (claimed (gptel-runner-jobs--lock
-                   (gptel-runner-jobs--job-lock (plist-get job :id)) owner))
+         (lock (gptel-runner-jobs--job-lock (plist-get job :id)))
          (record (list :format 'runner-invocation :version gptel-runner-jobs--version
                        :id id :root (gptel-runner-jobs--root) :directory directory
                        :job-id (plist-get job :id) :job job :epoch 1
                        :workflow (plist-get job :workflow) :trigger trigger
                        :launcher (or launcher (gptel-runner-jobs--launcher))
-                       :created-at (float-time) :worker owner
-                       :worker-state (if claimed 'starting 'exited)
-                       :phase (if claimed 'starting 'closed)
-                       :state (if claimed 'starting 'skipped)
-                       :reason (unless claimed 'overlap))))
-    (condition-case err
-        (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file record) record)
-      (error
-       (when claimed (gptel-runner-jobs--unlock
-                      (gptel-runner-jobs--job-lock (plist-get job :id)) token))
-       (signal (car err) (cdr err))))))
+                       :created-at (float-time) :worker owner))
+         claimed failure published)
+    (unwind-protect
+        (progn
+          (condition-case err
+              (setq claimed (gptel-runner-jobs--reserve-job-lock lock owner))
+            (file-error (setq failure err)))
+          (setq record
+                (nconc record
+                       (list :worker-state (if claimed 'starting 'exited)
+                             :phase (if claimed 'starting 'closed)
+                             :state (cond (claimed 'starting) (failure 'startup-error) (t 'skipped))
+                             :reason (unless (or claimed failure) 'overlap))))
+          (when failure
+            (setq record (plist-put record :error (error-message-string failure))))
+          (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file record) record)
+          ;; Preserve the failure in history and return a nonzero CLI status.
+          (when failure (signal (car failure) (cdr failure)))
+          (setq published t)
+          record)
+      ;; A quit can interrupt acquisition just after its atomic rename, before
+      ;; it even returns.  Unlock checks our unique token under the guard.
+      (unless published
+        (ignore-errors (gptel-runner-jobs--unlock lock token))))))
 
 (defun gptel-runner-jobs--owned-manifest (invocation)
   "Return the durable manifest matching INVOCATION's epoch and token.
@@ -1270,7 +1319,7 @@ adoption writes the job lock before publishing the new manifest owner."
                                        (equal reservation owner))))))
                 ;; Revoke admission before publishing closed.  A late child
                 ;; must pass this guard and the control lock to adopt.
-                (when (equal token reserved-token) (delete-directory lock t))
+                (when (equal token reserved-token) (gptel-runner-jobs--retire-lock lock))
                 (gptel-runner-jobs--close-failed
                  fresh 'startup-error
                  (or (plist-get fresh :error)
@@ -1361,6 +1410,7 @@ the original checkpoint and the scheduled job definition untouched."
             ('cancel-questions (append '(:interaction-id :generation) call-keys))
             ('approve (append '(:interaction-id :generation :allow-outside :allow-folder) call-keys))
             ('approve-all (append '(:interaction-ids :generation :allow-outside) call-keys))
+            ('auto-approve-tools '(:run-epoch :generation :enabled))
             ('deny (append '(:interaction-ids :generation) call-keys))
             ('revoke-outside (cons :generation call-keys))
             ('reject (append '(:interaction-id :generation) call-keys))))
@@ -1376,7 +1426,7 @@ the original checkpoint and the scheduled job definition untouched."
                     (and (stringp value) (not (string-empty-p value))))
                    ((or :node :from-node)
                     (or (symbolp value) (stringp value) (integerp value)))
-                   ((or :reset-budget :allow-outside) (memq value '(nil t)))
+                   ((or :reset-budget :allow-outside :enabled) (memq value '(nil t)))
                    ((or :answers :context)
                     (and (consp value) (proper-list-p value)
                          (cl-every (lambda (s) (and (stringp s) (not (string-blank-p s))))
@@ -1397,13 +1447,14 @@ the original checkpoint and the scheduled job definition untouched."
                    ('extend-repeat '(:node :additional-iterations))
                    ((or 'pause-call 'cancel-call 'accept) call-keys)
                    ('revoke-outside (cons :generation call-keys))
+                   ('auto-approve-tools '(:run-epoch :generation :enabled))
                    ((or 'approve-all 'deny) (append '(:interaction-ids :generation) call-keys))
                    ('feedback (cons :feedback call-keys))
                    ('steer (append '(:text :generation) call-keys))
                    ('answer (append '(:interaction-id :generation :answers) call-keys))
                    ('cancel-questions (append '(:interaction-id :generation) call-keys))
                    ((or 'approve 'reject) (cons :interaction-id call-keys))))
-      (unless (plist-get arguments key)
+      (unless (if (eq key :enabled) (plist-member arguments key) (plist-get arguments key))
         (error "%s requires %S" operation key)))))
 
 (defun gptel-runner-jobs--submit-command (invocation command receipt)
@@ -1433,7 +1484,10 @@ Return a queued receipt; inspect completion with
 `gptel-runner-job-command-status'.  A stopped invocation is restored only
 inside a newly launched worker, never inside the caller's Emacs.
 All worker commands, including the legacy `rerun' operation, act in
-place.  Use `gptel-runner-job-rerun' to launch a separate invocation."
+place.  Use `gptel-runner-job-rerun' to launch a separate invocation.
+For `auto-approve-tools', pass :enabled t or nil, :run-epoch from the
+displayed invocation's :epoch, and its :generation.  Enabling approves
+pending and future tools across the entire live run."
   (gptel-runner-jobs--validate-command-arguments operation arguments)
   (when (stringp invocation) (setq invocation (gptel-runner-invocation-get invocation)))
   (let ((gptel-runner-job-directory (plist-get invocation :root))
@@ -1447,6 +1501,9 @@ place.  Use `gptel-runner-job-rerun' to launch a separate invocation."
 	   (when (and (plist-get arguments :call-epoch)
                       (/= (plist-get arguments :call-epoch) (plist-get invocation :epoch)))
              (error "This call belongs to an earlier worker generation"))
+           (when (and (plist-get arguments :run-epoch)
+                      (/= (plist-get arguments :run-epoch) (plist-get invocation :epoch)))
+             (error "This run belongs to an earlier worker generation"))
 	   (unless (gptel-runner-invocation-live-p invocation)
              (unless (memq operation '(resume retry rerun continue extend extend-repeat cancel))
                (error "This operation requires the original live worker"))
@@ -1456,7 +1513,7 @@ place.  Use `gptel-runner-job-rerun' to launch a separate invocation."
              (let* ((token (gptel-runner-jobs--id))
                     (owner (gptel-runner-jobs--owner token (plist-get invocation :id)))
                     (lock (gptel-runner-jobs--job-lock (plist-get invocation :job-id))))
-               (unless (gptel-runner-jobs--lock lock owner)
+               (unless (gptel-runner-jobs--reserve-job-lock lock owner)
                  (error "Another invocation of this job is active"))
                (setq invocation (plist-put invocation :worker owner)
                      invocation (plist-put invocation :epoch (1+ (plist-get invocation :epoch)))
@@ -1701,6 +1758,8 @@ Opaque runtime objects and circular references are represented by type."
                               gptel-runner-jobs--interactions))
       (dolist (pair (list (cons :state (gptel-runner-run-state run))
                           (cons :run-id (gptel-runner-run-id run))
+                          (cons :generation (gptel-runner-run-generation run))
+                          (cons :auto-approve-tools (gptel-runner-auto-approve-tools-p run))
                           (cons :goal (gptel-runner-run-goal run))
                           (cons :context (plist-get (gptel-runner-run-options run) :context))
                           (cons :max-requests (plist-get (gptel-runner-run-options run) :max-requests))
@@ -1776,6 +1835,10 @@ Opaque runtime objects and circular references are represented by type."
                         (plist-get gptel-runner-jobs--invocation :id))
                  (= (plist-get command :epoch) (plist-get gptel-runner-jobs--invocation :epoch)))
       (error "Stale invocation ownership generation"))
+    (when (and (eq operation 'auto-approve-tools)
+               (or (/= (plist-get args :run-epoch) (plist-get command :epoch))
+                   (/= (plist-get args :generation) (gptel-runner-run-generation run))))
+      (error "Stale run generation"))
     (unless (memq operation gptel-runner-jobs--operations)
       (error "Unsupported worker operation: %S" operation))
     (unless (and (proper-list-p args) (cl-evenp (length args)))
@@ -1783,7 +1846,7 @@ Opaque runtime objects and circular references are represented by type."
     ;; Pause and abort silently do nothing after a terminal transition.
     ;; Reject obsolete controls before claiming any effect in the receipt.
     (when (pcase operation
-            ('pause (not (eq (gptel-runner-run-state run) 'running)))
+            ((or 'pause 'auto-approve-tools) (not (eq (gptel-runner-run-state run) 'running)))
             ('resume (not (eq (gptel-runner-run-state run) 'paused)))
             ('cancel (gptel-runner--run-terminal-p run)))
       (error "Cannot %s a %s run" operation (gptel-runner-run-state run)))
@@ -1830,6 +1893,7 @@ Opaque runtime objects and circular references are represented by type."
       ('approve-all
        (gptel-runner-gptel-approve-interactions
         call (plist-get args :interaction-ids) (plist-get args :allow-outside)))
+      ('auto-approve-tools (gptel-runner-set-auto-approve-tools run (plist-get args :enabled)))
       ('deny (gptel-runner-gptel-deny-interactions call (plist-get args :interaction-ids)))
       ('revoke-outside (gptel-runner-gptel-revoke-outside-access call))
       (_ (error "Unsupported worker operation: %S" operation)))))
