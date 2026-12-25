@@ -994,6 +994,8 @@
                        (run)
                        (with-current-buffer (gptel-runner-child-buffer run id)
                          (should gptel-mode)
+                         (should gptel-agent--child-chat-p)
+                         (should-not (string-search "[main]" (buffer-name)))
                          (should-not buffer-read-only)
                          (should (eq major-mode 'org-mode))
                          (should (eq run gptel-runner-store--child-run))

@@ -42,6 +42,7 @@
 (defvar gptel-mode)
 (defvar gptel-tools)
 (defvar gptel-use-tools)
+(defvar gptel-agent--child-chat-p)
 (defvar gptel-agent-instructions-context-paths)
 
 (defgroup gptel-runner-store nil
@@ -235,14 +236,15 @@ If another write is in progress, the next one waits for it to finish."
        ;; ceiling using the native representation.
        (t (cons 'gptel (gptel-runner-gptel-chat-text buffer)))))))
 
-(defun gptel-runner-store--open-agent-record (record &optional external call discussion)
-  "Open RECORD under EXTERNAL ownership for CALL or a delegated DISCUSSION."
+(defun gptel-runner-store--open-agent-record (record &optional external call)
+  "Open RECORD under EXTERNAL ownership for CALL.
+An EXTERNAL value of `child' identifies a delegated discussion."
   (let* ((data (and call (gptel-runner-call-driver-data call)))
          (preset (and call (gptel-runner-agent-preset (gptel-runner-call-agent call))))
          (submitted (plist-get data :submitted-end))
          (rendered (plist-get data :rendered-end))
          (settings (plist-get record :settings)))
-    (if (or discussion (gptel-runner-store--agent-record-p record))
+    (if (or (eq external 'child) (gptel-runner-store--agent-record-p record))
         (progn
           (gptel-runner-store--require-agent-sessions)
           (when (or (alist-get 'gptel-agent-tool-policy settings)
@@ -486,6 +488,9 @@ and for nodes that execute without a gptel conversation."
   (with-current-buffer buffer
     (setq-local gptel-runner-store--child-run run
                 gptel-runner-store--child-id (plist-get record :id))
+    ;; Native gptel archives rely on the enclosing run for child identity.
+    (when (eq (plist-get record :kind) 'discussion)
+      (setq-local gptel-agent--child-chat-p t))
     (add-hook 'after-change-functions #'gptel-runner-store--child-changed nil t)
     (add-hook 'kill-buffer-hook #'gptel-runner-store--close-child 90 t))
   buffer)
@@ -520,7 +525,7 @@ and for nodes that execute without a gptel conversation."
         run record
         (pcase chat
           (`(gptel-agent . ,data) (gptel-runner-store--open-agent-record
-                                   data t nil (eq (plist-get record :kind) 'discussion)))
+                                   data (if (eq (plist-get record :kind) 'discussion) 'child t)))
           (`(gptel . ,text) (gptel-runner-gptel-chat-from-text text t))
           (`(transcript . ,text) (gptel-runner-store--text-buffer text (plist-get record :name)))
           (_ (user-error "Unknown child transcript format"))))))))
