@@ -65,7 +65,7 @@
               :properties)
              '(:severity (:type "string")
                :file (:type ["string" "null"])
-               :line (:type ["integer" "null"])
+               :line (:type ["integer" "null"] :minimum 1)
                :message (:type "string")
                :suggested_fix (:type ["string" "null"]))))))
 
@@ -109,6 +109,17 @@
                         (:verdict pass :summary "ok" :issues)))
     (should-not (gptel-runner-valid-review-p incomplete))
     (should-error (gptel-runner-parse-review incomplete))))
+
+(ert-deftest gptel-runner-review-checks-lisp-fields-without-mutating-the-input ()
+  (let* ((issue '(:severity "error" :message "fix"))
+         (input (list :verdict "Revise" :summary "review" :issues (list issue))))
+    (should (eq (plist-get (gptel-runner-parse-review input) :verdict) 'revise))
+    (should (equal (plist-get input :verdict) "Revise"))
+    (dolist (fields '((:line 0) (:line "1") (:file 4) (:suggested_fix t) (:file)))
+      (let ((review (list :verdict 'revise :summary "review"
+                          :issues (list (append issue fields)))))
+        (should-not (gptel-runner-valid-review-p review))
+        (should-error (gptel-runner-parse-review review))))))
 
 (ert-deftest gptel-runner-registry-and-blackboard ()
   (gptel-runner-test--isolated

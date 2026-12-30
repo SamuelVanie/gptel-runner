@@ -26,33 +26,35 @@
                       :properties
                       (:severity (:type "string")
                        :file (:type ["string" "null"])
-                       :line (:type ["integer" "null"])
+                       :line (:type ["integer" "null"] :minimum 1)
                        :message (:type "string")
                        :suggested_fix (:type ["string" "null"]))))))
   "JSON schema hint for review agents.")
 
-(defun gptel-runner--plist-symbolize-verdict (review)
-  "Normalize REVIEW's verdict to a symbol and return REVIEW."
-  (let ((verdict (plist-get review :verdict)))
-    (when (stringp verdict)
-      (setq review (plist-put review :verdict (intern (downcase verdict))))))
-  review)
+(defun gptel-runner--valid-issue-p (issue null-value)
+  "Check ISSUE fields, accepting NULL-VALUE for nullable fields."
+  (and (plistp issue)
+       (stringp (plist-get issue :severity))
+       (stringp (plist-get issue :message))
+       (cl-every
+        (lambda (key)
+          (let* ((field (plist-member issue key))
+                 (value (cadr field)))
+            (or (null field) (eq value null-value)
+                (if (eq key :line)
+                    (and (integerp value) (> value 0))
+                  (stringp value)))))
+        '(:file :line :suggested_fix))))
 
 (defun gptel-runner-valid-review-p (review)
   "Return non-nil when REVIEW is a safe, semantically valid review plist."
-  (and (listp review)
+  (and (plistp review)
        (memq (plist-get review :verdict) '(pass revise blocked))
        (stringp (plist-get review :summary))
-       (consp (cdr (plist-member review :issues)))
+       (plist-member review :issues)
        (proper-list-p (plist-get review :issues))
-       (cl-every
-        (lambda (issue)
-          (and (listp issue)
-               (stringp (plist-get issue :severity))
-               (stringp (plist-get issue :message))
-               (let ((line (plist-get issue :line)))
-                 (or (null line) (and (integerp line) (> line 0))))))
-        (plist-get review :issues))))
+       (cl-every (lambda (issue) (gptel-runner--valid-issue-p issue nil))
+                 (plist-get review :issues))))
 
 (defun gptel-runner--review-json-value (value)
   "Convert arrays and nulls in decoded JSON VALUE to the public Lisp form."
@@ -68,15 +70,9 @@
          (issues (and (listp object) (plist-get object :issues))))
     (unless (vectorp issues)
       (error "Review JSON requires an issues array"))
-    (cl-loop for issue across issues do
-             (unless (consp issue)
-               (error "Expected a review issue object with severity and message"))
-             (dolist (key '(:file :line :suggested_fix))
-               (when-let* ((field (plist-member issue key)))
-                 (let ((value (cadr field)))
-                   (unless (or (eq value 'null)
-                               (if (eq key :line) (integerp value) (stringp value)))
-                     (error "Invalid review issue %s: %S" key value))))))
+    ;; JSON {} decodes to nil, distinct from null until normalization.
+    (unless (cl-every (lambda (issue) (gptel-runner--valid-issue-p issue 'null)) issues)
+      (error "Invalid review issue"))
     (gptel-runner--review-json-value object)))
 
 (defun gptel-runner-parse-review (value)
@@ -84,12 +80,14 @@
 JSON must contain an issues array.  A Lisp plist supplies its issues
 as a list, with nil representing an empty array.
 Signal an error for malformed data or an unknown verdict."
-  (let* ((parsed
+  (let* ((review
           (cond
            ((stringp value) (gptel-runner--parse-review-json value))
-           ((listp value) value)
+           ((plistp value) (copy-sequence value))
            (t (error "Review result is neither JSON nor a plist"))))
-         (review (gptel-runner--plist-symbolize-verdict parsed)))
+         (verdict (plist-get review :verdict)))
+    (when (stringp verdict)
+      (setq review (plist-put review :verdict (intern-soft (downcase verdict)))))
     (unless (gptel-runner-valid-review-p review)
       (error "Invalid review result: %S" review))
     review))
