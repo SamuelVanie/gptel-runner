@@ -76,15 +76,19 @@ For binary files, use `gptel-runner-artifact-file' instead."
               (file-name-as-directory
                (make-temp-file (expand-file-name "run-" root) t))))))
 
-(defun gptel-runner-output--publish (run name filename media-type writer)
-  "Retain RUN's named output using FILENAME, MEDIA-TYPE, and WRITER.
+(defun gptel-runner-output--publish (run name filename media-type writer call)
+  "Retain RUN's named output using FILENAME, MEDIA-TYPE, WRITER and CALL.
 WRITER receives a private temporary path.  Register NAME only after its
 completed file has been atomically moved into place."
   (unless (and (gptel-runner-run-p run)
                (stringp name) (not (string-empty-p name))
                (or (null media-type) (stringp media-type)))
     (user-error "Publication needs a run, non-empty name, and optional media type"))
-  (let* ((root (gptel-runner-output--directory run))
+  (when (and call (not (memq call (gptel-runner-run-calls run))))
+    (user-error "Artifact source call does not belong to this run"))
+  (let* ((producer (or call gptel-runner-current-elisp-call (gptel-runner--buffer-call)))
+         (producer (and producer (eq run (gptel-runner-call-run producer)) producer))
+         (root (gptel-runner-output--directory run))
          (directory (expand-file-name "artifacts/" root))
          (basename (replace-regexp-in-string
                     "[^[:alnum:]_.-]" "_" (file-name-nondirectory filename)))
@@ -107,18 +111,23 @@ completed file has been atomically moved into place."
                 (list :name name :file (file-relative-name target root)
                       :media-type media-type
                       :epoch (gptel-runner-run-output-epoch run)
+                      :call-id (and producer (gptel-runner-call-id producer))
                       :published-at (float-time)))
           (setf (gptel-runner-run-artifacts run)
                 (append (gptel-runner-run-artifacts run) (list descriptor))))
       (when (file-exists-p temporary) (delete-file temporary)))
-    (gptel-runner--emit run 'artifact-published nil nil (copy-tree descriptor))
+    (gptel-runner--emit run 'artifact-published
+                        (and producer (gptel-runner-call-node producer))
+                        producer (copy-tree descriptor))
     (gptel-runner--checkpoint run)
     (copy-tree descriptor)))
 
-(defun gptel-runner-publish-artifact (run name file &optional media-type)
+(defun gptel-runner-publish-artifact (run name file &optional media-type call)
   "Copy FILE into RUN's managed storage as NAME and return its descriptor.
 The descriptor always has `:name', relative `:file', `:media-type', `:epoch'
 and `:published-at'.  Epoch is nil locally and a worker generation in jobs.
+`:call-id' identifies the producing CALL, defaulting to the current
+Elisp step or node chat.  It is nil for a run-level publication.
 FILE must be readable and regular; relative paths use RUN's workspace.
 The source remains caller-owned.  Later source edits do not affect the copy.
 Publication appends to `gptel-runner-artifacts'; use `:save-as' or
@@ -130,20 +139,21 @@ Publication appends to `gptel-runner-artifacts'; use `:save-as' or
       (user-error "Artifact source is not a readable regular file: %s" source))
     (gptel-runner-output--publish
      run name source media-type
-     (lambda (target) (copy-file source target t)))))
+     (lambda (target) (copy-file source target t)) call)))
 
-(defun gptel-runner-write-artifact (run name text &optional media-type)
+(defun gptel-runner-write-artifact (run name text &optional media-type call)
   "Write TEXT directly to RUN's managed storage as NAME.
 Return the same descriptor as `gptel-runner-publish-artifact'.  No temporary
 file or launch-mode branch is needed in pipeline code.  TEXT is encoded as
 UTF-8 with Unix line endings.  MEDIA-TYPE defaults to text/plain.  NAME is a
-display name and filename hint, not a path into the workspace."
+display name and filename hint, not a path into the workspace.
+Pass CALL to identify the producer from an asynchronous callback."
   (unless (stringp text) (user-error "Artifact text must be a string"))
   (gptel-runner-output--publish
    run name name (or media-type "text/plain")
    (lambda (target)
      (let ((coding-system-for-write 'utf-8-unix))
-       (write-region text nil target nil 'silent)))))
+       (write-region text nil target nil 'silent))) call))
 
 (provide 'gptel-runner-output)
 ;;; gptel-runner-output.el ends here

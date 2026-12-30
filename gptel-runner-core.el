@@ -53,6 +53,11 @@ deactivated, and to roll back a refused or failed admission attempt.")
 ;; Ownership follows the conversation, even when its presentation mode changes.
 (put 'gptel-runner--call 'permanent-local t)
 
+(defvar gptel-runner-current-elisp-call nil
+  "Call dynamically bound during startup of an Elisp step.
+An asynchronous step can capture this value and pass it to
+`gptel-runner-write-artifact' or `gptel-runner-publish-artifact' later.")
+
 (defvar gptel-runner--agents (make-hash-table :test #'eq)
   "Registered agents by symbolic name.")
 
@@ -1235,22 +1240,23 @@ are never attributed to this function."
                          (deliver 'failed
                                   (list :type 'elisp-timeout
                                         :timeout timeout))))))
-              (with-temp-buffer
-                (setq default-directory (gptel-runner-call-workspace call))
-                (if (plist-get props :async)
-                    (let ((cleanup
-                           (funcall
-                            (plist-get props :function) run node
-                            (lambda (value) (deliver 'succeeded value))
-                            (lambda (error-data)
-                              (deliver 'failed
-                                       (list :type 'elisp-error
-                                             :error error-data))))))
-                      (unless (or (null cleanup) (functionp cleanup))
-                        (error "Async Elisp function must return nil or a cleanup function"))
-                      (setf (gptel-runner-call-elisp-cleanup call) cleanup))
-                  (deliver 'succeeded
-                           (funcall (plist-get props :function) run node)))))
+              (let ((gptel-runner-current-elisp-call call))
+                (with-temp-buffer
+                  (setq default-directory (gptel-runner-call-workspace call))
+                  (if (plist-get props :async)
+                      (let ((cleanup
+                             (funcall
+                              (plist-get props :function) run node
+                              (lambda (value) (deliver 'succeeded value))
+                              (lambda (error-data)
+                                (deliver 'failed
+                                         (list :type 'elisp-error
+                                               :error error-data))))))
+                        (unless (or (null cleanup) (functionp cleanup))
+                          (error "Async Elisp function must return nil or a cleanup function"))
+                        (setf (gptel-runner-call-elisp-cleanup call) cleanup))
+                    (deliver 'succeeded
+                             (funcall (plist-get props :function) run node))))))
           (error (deliver 'failed (list :type 'elisp-error :error err)))
           (quit (deliver 'cancelled (list :type 'elisp-quit :error err))))
         (setq starting nil)
