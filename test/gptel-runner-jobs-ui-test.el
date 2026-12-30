@@ -749,13 +749,29 @@
       (setf (gptel-runner-call-state call) 'succeeded)
       (should-error (gptel-runner-dashboard-send-feedback) :type 'user-error))))
 
+(ert-deftest gptel-runner-dashboard-child-selection-is-scoped-to-one-attempt ()
+  (let* ((children (make-hash-table :test #'equal))
+         (run (gptel-runner-run-create :child-chats children))
+         (call (gptel-runner-call-create :id "second"
+                                         :node (gptel-runner-node-create :id 'draft)))
+         opened)
+    (puthash "a" '(:node draft :call "first" :id "a") children)
+    (puthash "b" '(:node draft :call "second" :id "b") children)
+    (cl-letf (((symbol-function 'gptel-runner-ui--run-at-point) (lambda () run))
+              ((symbol-function 'gptel-runner-ui--call-at-point) (lambda () call))
+              ((symbol-function 'gptel-runner-child-buffer)
+               (lambda (_ id) (setq opened id)))
+              ((symbol-function 'pop-to-buffer) #'ignore))
+      (gptel-runner-dashboard-child-transcripts)
+      (should (equal opened "b")))))
+
 (ert-deftest gptel-runner-dashboard-background-child-selection-keeps-worker-target ()
   (let* ((run '(:id "job-1"
                 :calls ((:node draft :id "c1" :epoch 1
                          :children ((:id "x" :kind agent :node draft :name "worker"
                                      :chat "child-chats/x.chat" :chat-format transcript)))
-                        (:node verify :id "c2" :epoch 1
-                         :children ((:id "y" :kind discussion :node verify :name "chat"))))))
+                        (:node draft :id "c1" :epoch 2
+                         :children ((:id "y" :kind discussion :node draft :name "chat"))))))
          (call (car (plist-get run :calls)))
          opened)
     (cl-letf (((symbol-function 'gptel-runner-jobs-ui--selection)

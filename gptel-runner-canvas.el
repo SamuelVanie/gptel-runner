@@ -339,9 +339,7 @@ Legacy manifests already have an observed leaf per execution."
           (gptel-runner-ui--select-new-run
            (if selected (list 'call (gptel-runner-call-id selected))
              (list 'run (gptel-runner-run-id live)))))))
-    (let ((target (if call (list 'background-call (plist-get run :id)
-                                 (plist-get call :epoch) (plist-get call :id))
-                    (list 'background-run (plist-get run :id)))))
+    (let ((target (gptel-runner-jobs-ui--row-id run call)))
       (cond
        (chat (gptel-runner-background-transcript (gptel-runner-jobs-ui--selection target)))
        (call (gptel-runner-background-open target))

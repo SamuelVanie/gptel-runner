@@ -3249,7 +3249,9 @@
                 (cdr binding))))
   (dolist (key '("a" "b" "c" "d" "e" "k" "K" "l" "p" "P" "r" "s"
                  "t" "T" "v" "V" "x" "X" "C"))
-    (should-not (lookup-key gptel-runner-dashboard-mode-map (kbd key)))))
+    ;; Preserve inherited navigation such as p for previous-line.
+    (should (eq (lookup-key gptel-runner-dashboard-mode-map (kbd key))
+                (lookup-key tabulated-list-mode-map (kbd key))))))
 
 (ert-deftest gptel-runner-dashboard-ret-opens-row-inspection-target ()
   (let ((call (gptel-runner-call-create

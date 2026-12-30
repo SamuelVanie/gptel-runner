@@ -102,8 +102,7 @@
          entries)
         (dolist (call (plist-get run :calls))
           (push
-           (list (list 'background-call id (plist-get call :epoch)
-                       (plist-get call :id))
+           (list (gptel-runner-jobs-ui--row-id run call)
                  (gptel-runner-ui--row-vector
                   `((item . ,(format "    %s" (plist-get call :node)))
                     (node . ,(format "%s" (plist-get call :node)))
@@ -124,6 +123,13 @@
                     (iteration . ,(or (plist-get call :iteration) "-")))))
            entries))))
     (nreverse entries)))
+
+(defun gptel-runner-jobs-ui--row-id (run call)
+  "Return the durable row identity for CALL in RUN."
+  (if call
+      (list 'background-call (plist-get run :id)
+            (plist-get call :epoch) (plist-get call :id))
+    (list 'background-run (plist-get run :id))))
 
 (defun gptel-runner-jobs-ui--target (&optional row)
   "Return the external identity at ROW or point without loading a run."
@@ -291,7 +297,7 @@ at point."
            (lambda ()
              (gptel-runner-background-transcript
               (gptel-runner-jobs-ui--selection
-               (list 'background-call id (plist-get last :epoch) (plist-get last :id)))))))
+               (gptel-runner-jobs-ui--row-id run last))))))
         (gptel-runner-jobs-ui--set-target target)
         (setq-local header-line-format "  ? Actions   ? w Worker controls   q Back")
         t))))
@@ -322,18 +328,14 @@ as on the dashboard, prefer the completed run's last text result to its chat."
      (t (gptel-runner-background-open (nth 2 selection))))))
 
 (defun gptel-runner-background-child-transcripts ()
-  "Open a child transcript published by the selected background node or run."
+  "Open a child transcript published by the selected background call or run."
   (interactive)
   (pcase-let* ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection))
                (children
-                (cl-loop for owner in (plist-get run :calls)
-                         when (or (null call)
-                                  (equal (plist-get owner :node) (plist-get call :node)))
+                (cl-loop for owner in (if call (list call) (plist-get run :calls))
                          append (mapcar
                                  (lambda (record)
-                                   (append (list :target (list 'background-call (plist-get run :id)
-                                                              (plist-get owner :epoch)
-                                                              (plist-get owner :id)))
+                                   (append (list :target (gptel-runner-jobs-ui--row-id run owner))
                                            record))
                                  (plist-get owner :children))))
                (child (gptel-runner-ui--read-child children)))
@@ -357,8 +359,7 @@ as on the dashboard, prefer the completed run's last text result to its chat."
                      (plist-get run :calls) :from-end t)))
     (unless call (user-error "No published chat for node %s" node))
     (gptel-runner-background-visit
-     (list 'background-call (plist-get run :id) (plist-get call :epoch)
-           (plist-get call :id)))))
+     (gptel-runner-jobs-ui--row-id run call))))
 
 (defun gptel-runner-jobs-ui--insert-messages (run node)
   "Read RUN's published journal and display messages involving NODE."

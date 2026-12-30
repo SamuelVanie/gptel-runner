@@ -1147,14 +1147,14 @@ Use the dashboard menu to open the full chat or event journal directly."
       (cdr (assoc (completing-read "Child transcript: " choices nil t) choices)))))
 
 (defun gptel-runner-dashboard-child-transcripts ()
-  "Open a child agent or discussion transcript for the selected node or run."
+  "Open a child agent or discussion transcript for the selected call or run."
   (interactive)
   (let* ((run (or (gptel-runner-ui--run-at-point) (user-error "Select a run or node")))
          (call (gptel-runner-ui--call-at-point))
-         (node (and call (gptel-runner-node-id (gptel-runner-call-node call))))
          (child (gptel-runner-ui--read-child
                  (cl-loop for child being the hash-values of (gptel-runner-run-child-chats run)
-                          when (or (null node) (equal node (plist-get child :node)))
+                          when (or (null call)
+                                   (equal (gptel-runner-call-id call) (plist-get child :call)))
                           collect child))))
     (pop-to-buffer (gptel-runner-child-buffer run (plist-get child :id)))))
 
@@ -1589,10 +1589,6 @@ With prefix argument DELETE-SNAPSHOTS, also delete their durable snapshots."
             #'gptel-runner-ui--dispatch-menu)
 
 (let ((map gptel-runner-dashboard-mode-map))
-  ;; Clear the historical direct bindings when this file is reevaluated.
-  (dolist (key '("RET" "?" "a" "b" "c" "d" "e" "f" "k" "K" "l"
-                 "p" "P" "r" "R" "s" "t" "v" "V" "x" "C" "D"))
-    (define-key map (kbd key) nil))
   (define-key map (kbd "RET") #'gptel-runner-dashboard-open-at-point)
   (define-key map (kbd "TAB") #'gptel-runner-dashboard-toggle-nodes)
   (define-key map [mouse-1] #'gptel-runner-dashboard-mouse-open)
