@@ -312,6 +312,13 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     </section>
   </main>
 </div>
+<dialog id="copy-submission" aria-labelledby="copy-title">
+  <h2 id="copy-title">Copy submitted text</h2>
+  <label>Clipboard access is unavailable. Copy the selection manually.
+    <textarea id="submitted-text" rows="6" readonly></textarea>
+  </label>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
 <dialog id="launch" aria-labelledby="launch-title">
   <div class="spread">
     <h2 id="launch-title">Run a workflow</h2>
@@ -453,12 +460,15 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   const activeRun=()=>runs.find(r=>r.id===state().runId) || runs.find(r=>r.id===currentRun)
     || runs.find(r=>r.attention) || runs.find(r=>!terminal(r)) || runs[0];
   const receipts=new Map();
-  function trackReceipt(id,result) {
-    if(!result?.receipt) return;
+  function addReceipt(id,item) {
     const list=receipts.get(id) || [];
-    list.unshift({receipt:result.receipt,operation:result.operation || "command",status:"queued"});
+    list.unshift(item);
     receipts.set(id,list);
     if(currentRun===id) showReceipts(id);
+  }
+  function trackReceipt(id,result,submission) {
+    if(result?.receipt)
+      addReceipt(id,{receipt:result.receipt,operation:result.operation || "command",status:"queued",submission});
   }
   const pending=item=>["queued","processing"].includes(item.status);
   function updateCommands() {
@@ -467,31 +477,66 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       button.disabled=acting || queued.some(item=>pending(item) && item.operation===button.dataset.command);
     });
   }
+  const copyDialog=byId("copy-submission"),copyField=byId("submitted-text");
+  copyDialog.onclose=()=>{copyField.value="";};
+  async function copySubmission(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify("Submitted text copied.");
+    } catch {
+      // Sandboxed views may have no clipboard permission.
+      copyField.value=text;
+      copyDialog.showModal();
+      copyField.select();
+    }
+  }
+  let receiptView="";
   function showReceipts(id) {
     const box=byId("receipts"),items=receipts.get(id) || [];
-    box.hidden=!items.length;
     updateCommands();
+    // Keep keyboard focus on recovery buttons during routine polls.
+    const key=JSON.stringify([id,items.map(item=>[item.receipt,item.operation,item.status,
+      item.error,item.unavailable,!!item.submission])]);
+    if(key===receiptView) return;
+    receiptView=key;
+    box.hidden=!items.length;
     box.replaceChildren(...items.map(item=>{
       const error=item.unavailable || item.error || "";
-      const hint=item.status==="indeterminate" ? " Check the run before retrying." : "";
-      return div(error || ["rejected","indeterminate"].includes(item.status) ? "error-text" : "small",
-        readable(item.operation)+" · "+readable(item.status)+(error?" — "+error:"")+hint);
+      const uncertain=item.status==="indeterminate" || item.unavailable;
+      const rejected=item.status==="rejected";
+      const hint=uncertain ? " Check the run before retrying." : "";
+      const row=div("row",span(error || rejected || uncertain ? "error-text" : "small",
+        readable(item.operation)+" · "+readable(item.status)+(error?" — "+error:"")+hint));
+      const saved=item.submission;
+      if(saved) {
+        row.append(span("small",saved.label+" · "+(item.receipt || "No receipt")));
+        if(rejected) row.append(button("",()=>restoreDraft(item),"Restore"));
+        row.append(button("",()=>copySubmission(saved.text),"Copy"));
+        if(!pending(item)) row.append(button("",()=>{
+          delete item.submission;
+          showReceipts(id);
+        },"Discard copy"));
+      }
+      return row;
     }));
   }
   async function refreshReceipts(id) {
     const list=receipts.get(id);
     if(!list) return;
-    for (const item of list.filter(pending)) {
+    for (const item of [...list]) {
+      if(item.checking || !pending(item)) continue;
+      item.checking=true;
       try {
         const record=await bridge.call("runner.receipt",{id,receipt:item.receipt});
         item.status=record.status;
         item.error=record.error;
         item.unavailable=null;
+        if(item.status==="applied") delete item.submission;
       } catch(error) {
         item.unavailable=error.message;
-      }
+      } finally { item.checking=false; }
     }
-    receipts.set(id,list.filter((item,index)=>index<3 || pending(item)));
+    receipts.set(id,receipts.get(id).filter((item,index)=>index<3 || pending(item) || item.submission));
     if(currentRun===id) showReceipts(id);
   }
   function actions(target,run,job=false) {
@@ -1005,7 +1050,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   let step=null,editing=null,queueKey="",sessionSequence=0;
   // Keep the draft across tool and retry transitions. The host still checks
   // the exact state and generation on every send, including after approval.
-  const draftKey=()=>JSON.stringify([step.key,step.call,step.mode,editing]);
+  const draftKey=(message=editing)=>JSON.stringify([step.key,step.call,step.mode,message]);
   const expired=()=>editing && !step.queue.some(item=>item.id===editing);
   function updateSubmit() {
     submit.disabled=acting || !step?.mode || expired() || !draft.value.trim();
@@ -1017,18 +1062,36 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       (feedback?"Feedback for ":"Next instruction for ")+step.label;
     endEdit.hidden=!editing;
     submit.textContent=editing?"Update instruction":feedback?"Send feedback":"Queue instruction";
-    draft.value=drafts.get(draftKey()) || "";
+    draft.value=drafts.get(draftKey())?.text || "";
     updateSubmit();
   }
   draft.oninput=()=>{
     if(!step) return;
-    drafts.set(draftKey(),draft.value);
+    // Object identity distinguishes later edits even if the user retypes
+    // exactly the same text while Emacs is confirming the first submission.
+    drafts.set(draftKey(),{text:draft.value});
     updateSubmit();
   };
   endEdit.onclick=()=>{ editing=null; composer(); draft.focus(); };
+  function restoreDraft(item) {
+    const saved=item.submission;
+    if(!saved || item.status!=="rejected") return;
+    if(!step || draftKey(saved.message)!==saved.key ||
+       (saved.message && !step.queue.some(entry=>entry.id===saved.message && entry.editable)))
+      throw Error("Return to the original step or use Copy if it no longer accepts this instruction.");
+    if(drafts.get(saved.key)?.text)
+      throw Error("This draft already has text. Use Copy or clear the draft first.");
+    drafts.set(saved.key,{text:saved.text});
+    delete item.submission;
+    editing=saved.message;
+    composer();
+    draft.focus();
+    showReceipts(step.id);
+  }
   async function sendInstruction(operation,message=null) {
     if(acting || !step?.mode || (operation==="edit" && expired())) return;
-    const saved=step, key=draftKey(), value=draft.value;
+    const saved=step, key=draftKey(), value=draft.value, before=drafts.get(key);
+    const submission=operation==="cancel" ? null : {key,message,text:value,label:saved.label+" · "+saved.call};
     const args={id:saved.id,node:saved.node,revision:saved.revision,target:saved.target,operation};
     if(message) args.message=message;
     if(operation!=="cancel") args.text=value;
@@ -1038,17 +1101,21 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     statusLine.textContent="Confirm in Emacs…";
     try {
       const result=await bridge.call("runner.message",args);
-      trackReceipt(saved.id,result);
-      if(operation!=="cancel" && drafts.get(key)===value) drafts.delete(key);
-      if(step?.key===saved.key && saved.call===step.call) {
+      trackReceipt(saved.id,result,submission);
+      const unchanged=drafts.get(key)===before;
+      if(operation!=="cancel" && unchanged) drafts.delete(key);
+      if(step && draftKey()===key) {
         statusLine.textContent=result.message;
-        if(editing===message && draft.value===value && (operation==="edit" || operation==="cancel")) {
-          drafts.delete(key);
+        if(unchanged && editing===message && (operation==="edit" || operation==="cancel")) {
           editing=null;
         }
-        composer();
+        if(unchanged) composer();
       }
     } catch(error) {
+      // The reply itself can be lost. If typing has displaced the original
+      // text, retain a copy without guessing whether the send took effect.
+      if(submission && drafts.get(key)!==before)
+        addReceipt(saved.id,{operation,status:"indeterminate",error:error.message,submission});
       if(step?.key===saved.key) statusLine.textContent=error.message;
       else report(error);
     } finally {
@@ -1071,7 +1138,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       const edit=button("",()=>{
         if(acting) return;
         editing=item.id;
-        if(!drafts.has(draftKey())) drafts.set(draftKey(),item.text);
+        if(!drafts.has(draftKey())) drafts.set(draftKey(),{text:item.text});
         composer();
         draft.focus();
       },"Edit");

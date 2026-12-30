@@ -6,11 +6,12 @@ import {runInNewContext} from "node:vm";
 
 // Run the actual inline Step controls with a delayed Emacs bridge.
 const page=readFileSync(new URL("../gptel-runner-canvas.html",import.meta.url),"utf8");
-const controls=page.slice(page.indexOf("const drafts="),page.indexOf("function displayView("));
-function dashboard(send) {
+const controls=page.slice(page.indexOf("const receipts="),page.indexOf("function actions("))+
+  page.slice(page.indexOf("const drafts="),page.indexOf("function displayView("));
+function dashboard(send,clipboard) {
   const elements=new Map(),buttons=new Map();
   const element=(kind,cls,...children)=>({
-    kind,cls,children,value:"",maxLength:4096,focus(){},
+    kind,cls,children,value:"",maxLength:4096,focus(){},showModal(){this.open=true;},select(){this.selected=true;},
     replaceChildren(...items){this.children=items;},
     append(item){this.children.push(item);},prepend(item){this.children.unshift(item);}
   });
@@ -24,7 +25,8 @@ function dashboard(send) {
     return send(method,args);
   }};
   const scope={
-    byId,bridge,acting:false,updateCommands(){},trackReceipt(){},refresh(){},
+    byId,bridge,acting:false,currentRun:"run",document:{querySelectorAll:()=>[]},
+    navigator:{clipboard},readable:String,notify(){},refresh(){},
     nameOf:node=>node.id,el:element,span:element.bind(null,"span"),div:element.bind(null,"div"),
     button(_,onclick,text){
       const item={onclick,text};
@@ -32,13 +34,17 @@ function dashboard(send) {
       return item;
     },report:error=>{throw error;}
   };
-  const show=runInNewContext(controls+"\nrenderSession",scope);
+  const {renderSession,refreshReceipts}=runInNewContext(controls+"\n({renderSession,refreshReceipts})",scope);
   const draft=byId("draft");
   return {
     byId,draft,click:text=>buttons.get(text).onclick(),type(text){draft.value=text;draft.oninput();},
-    select(call="a",state="running",queue=[]){
-      view={target:call+"/"+state,call,mode:"steer",queue};
-      return show({id:"run",revision:"live"},{id:"read",started:1,actions:["open"]},"step");
+    submit:()=>byId("submit-draft").onclick(),poll:()=>refreshReceipts("run"),
+    recovery(text,index=0){
+      return byId("receipts").children[index]?.children.find(item=>item.text===text)?.onclick;
+    },
+    select(call="a",state="running",queue=[],mode="steer"){
+      view={target:call+"/"+state,call,mode,queue};
+      return renderSession({id:"run",revision:"live"},{id:"read",started:1,actions:["open"]},"step");
     }
   };
 }
@@ -53,6 +59,117 @@ test("drafts follow the call across tool waits, never another iteration",async()
   assert.equal(ui.draft.value,"");
   await ui.select("a");
   assert.equal(ui.draft.value,"Review the tests");
+});
+
+test("rejected worker drafts outlive receipt pruning and restore only to the same call and mode",async()=>{
+  const sent=[];
+  const ui=dashboard((method,args)=>{
+    if(method==="runner.receipt") return {status:args.receipt==="1"?"rejected":"applied"};
+    sent.push(args.text);
+    return {receipt:String(sent.length),operation:args.operation};
+  });
+  await ui.select("a","paused",[],"feedback");
+  ui.type("Fix the review");
+  await ui.submit();
+  assert.equal(ui.draft.value,"");
+  await ui.select("b");
+  for(let i=0;i<4;i++) {
+    ui.type("next "+i);
+    await ui.submit();
+  }
+  await ui.poll();
+  assert.equal(ui.recovery("Copy"),undefined);
+  const restore=ui.recovery("Restore",3);
+  assert.throws(restore,/original step/);
+  await ui.select("a");
+  assert.throws(restore,/original step/);
+  await ui.select("a","paused",[],"feedback");
+  restore();
+  assert.equal(ui.draft.value,"Fix the review");
+  assert.equal(ui.recovery("Restore",3),undefined);
+  assert.equal(sent.length,5);
+});
+
+test("later edits survive an acknowledgement and a rejected receipt, even with identical text",async()=>{
+  let acknowledge,copied;
+  const ui=dashboard(method=>method==="runner.receipt" ? {status:"rejected"} :
+    new Promise(resolve=>{acknowledge=resolve;}),{writeText:text=>{copied=text;}});
+  await ui.select();
+  ui.type("Check this");
+  const pending=ui.submit();
+  ui.type("");
+  ui.type("Check this");
+  acknowledge({receipt:"r"});
+  await pending;
+  assert.equal(ui.draft.value,"Check this");
+  ui.type("A newer instruction");
+  await ui.poll();
+  assert.throws(ui.recovery("Restore"),/already has text/);
+  assert.equal(ui.draft.value,"A newer instruction");
+  await ui.recovery("Copy")();
+  assert.equal(copied,"Check this");
+  ui.recovery("Discard copy")();
+  assert.equal(ui.recovery("Copy"),undefined);
+});
+
+test("unavailable and indeterminate outcomes support manual copy without retries",async()=>{
+  let reads=0,sends=0;
+  const ui=dashboard(method=>{
+    if(method==="runner.receipt") {
+      if(++reads===1) throw Error("offline");
+      return {status:"indeterminate"};
+    }
+    sends++;
+    return {receipt:"worker"};
+  });
+  await ui.select();
+  ui.type("Uncertain");
+  await ui.submit();
+  for(let i=0;i<3;i++) {
+    await ui.poll();
+    assert.equal(ui.recovery("Restore"),undefined);
+    await ui.recovery("Copy")();
+    assert.ok(ui.byId("copy-submission").open);
+    assert.ok(ui.byId("submitted-text").selected);
+    assert.equal(ui.byId("submitted-text").value,"Uncertain");
+    assert.equal(ui.draft.value,"");
+  }
+  assert.equal(sends,1);
+  assert.equal(reads,2);
+});
+
+test("a lost acknowledgement keeps both the submitted copy and the newer draft",async()=>{
+  let fail,copied;
+  const ui=dashboard(()=>new Promise((_,reject)=>{fail=reject;}),{writeText:text=>{copied=text;}});
+  await ui.select();
+  ui.type("Submitted");
+  const pending=ui.submit();
+  ui.type("Unsaved");
+  fail(Error("Connection closed"));
+  await pending;
+  assert.equal(ui.draft.value,"Unsaved");
+  assert.equal(ui.recovery("Restore"),undefined);
+  await ui.recovery("Copy")();
+  assert.equal(copied,"Submitted");
+});
+
+test("rejected edits can return to a live message without replacing the main draft",async()=>{
+  const ui=dashboard(method=>method==="runner.receipt" ? {status:"rejected"} : {receipt:"edit"});
+  const queue=[{id:"first",text:"Original",editable:true}];
+  await ui.select("a","running",queue);
+  ui.type("Separate draft");
+  ui.click("Edit");
+  ui.type("Edited");
+  await ui.submit();
+  assert.equal(ui.draft.value,"Separate draft");
+  await ui.poll();
+  await ui.select();
+  assert.throws(ui.recovery("Restore"),/original step/);
+  await ui.select("a","waiting-tool",queue);
+  ui.recovery("Restore")();
+  assert.equal(ui.draft.value,"Edited");
+  ui.byId("stop-edit").onclick();
+  assert.equal(ui.draft.value,"Separate draft");
 });
 
 test("approval of a submitted instruction leaves later typing intact",async()=>{
