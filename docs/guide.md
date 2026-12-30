@@ -16,6 +16,75 @@ load the workflow definition and use `M-x gptel-runner-open-session` to
 choose it by workflow, date, or goal. The runner dashboard manages the
 session and its conversations together.
 
+### Browser dashboard
+
+`M-x gptel-runner-show-canvas` opens a standalone dashboard connected to
+this Emacs session. Add the [gptel-agent](https://github.com/SamuelVanie/gptel-agent)
+checkout to `load-path` for its local browser host. The host needs Emacs with
+GnuTLS support. The browser view works independently of Emacs's native
+canvas image support and Agent's chat tools.
+
+```elisp
+(add-to-list 'load-path "/path/to/gptel-runner")
+(add-to-list 'load-path "/path/to/gptel-agent")
+(require 'gptel-runner)
+;; Optional on graphical Emacs builds with WebKit
+;; (setq gptel-canvas-display 'xwidget)  ; Default is 'browser
+```
+
+When packaging these projects, keep `gptel-runner-canvas.html` beside
+`gptel-runner-canvas.el` and preserve `gptel-canvas.el`, `gptel-canvas-http.el`
+and `canvas/host.html` in the Agent installation. To try the dashboard
+without a model, load [examples/browser-dashboard.el](../examples/browser-dashboard.el)
+and run `M-x gptel-runner-example-browser-dashboard`.
+
+To preview changes from two sibling checkouts before rebuilding your
+installed packages, run this from the Runner checkout. Leave that Emacs
+open while using its browser tab.
+
+```sh
+emacs -Q --eval '(setq load-prefer-newer t)' \
+  -L "$PWD" -L "$PWD/../gptel-agent" \
+  -l "$PWD/examples/browser-dashboard.el" -f gptel-runner-example-browser-dashboard
+```
+
+![Two simultaneous runs with the selected pipeline at its review step](media/browser-active-runs.png)
+
+Select a run in the sidebar, then a step in its graph. The graph includes
+pending and skipped branches. Older background runs with no saved graph
+show observed calls in time order. Repeated steps show their latest call.
+Use **Final result** for the last call's output on a successful run,
+**Latest output** for other states and **Artifacts** to inspect
+published files, including earlier versions. Text fields show up to 16,384
+characters and artifact previews read up to 32 KiB. Open larger records,
+binary artifacts, chats and pending approvals in Emacs.
+
+![Parallel research branches feeding four review steps and a final release brief](media/browser-dashboard.png)
+
+Use **Run now** to start a saved job with its saved inputs and permissions.
+To offer **Run workflow** for a registered local workflow, list its symbol
+and the input keys it accepts. For example, a workflow named
+`implement-ticket` could accept a ticket ID and a title.
+
+```elisp
+(setq gptel-runner-canvas-workflows '((implement-ticket ticket title)))
+```
+
+Each workflow launch takes a goal and named string inputs. Only list
+trusted workflows that handle untrusted input safely. A workflow uses its
+configured workspace or the directory where you opened the dashboard.
+The launch restores normal tool confirmations. Launch, pause, resume,
+retry and opening artifact files require confirmation in Emacs. Background
+commands queue with the worker and changes appear on refresh.
+
+To let an agent work on this dashboard with you, enable canvas tools in a
+gptel chat and run `M-x gptel-agent-canvas-attach-runner` there. For a
+separate generated app, use `M-x gptel-agent-canvas-connect-runner`.
+A grant exposes all visible runs, saved jobs, prompts, results and
+published artifacts. Keep the local URL private. Closing a tab leaves
+the app available. Use `M-x gptel-canvas-stop` to revoke its URL and
+actions while the pipelines keep running.
+
 ## Optional setup
 
 Opinionated structured-review helpers are separate and optional:

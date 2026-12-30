@@ -1,0 +1,891 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gptel Runner</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --bg:light-dark(#fff,#181a22);
+  --nav:light-dark(#f6f7fb,#1d202a);
+  --card:light-dark(#fff,#242833);
+  --ink:light-dark(#20263a,#e7ebf7);
+  --muted:light-dark(#59657a,#adb6c9);
+  --line:light-dark(#dde1eb,#373e50);
+  --wire:light-dark(#a6afc6,#606c89);
+  --accent:light-dark(#5744bd,#bbabff);
+  --good:light-dark(#047863,#66dfba);
+  --alert:light-dark(#9e5005,#ffbf70);
+  --bad:light-dark(#b63641,#ff8997);
+  --tint:color-mix(in srgb,var(--accent) 10%,var(--bg));
+  --mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  --pad:clamp(18px,3vw,48px);
+  --gap:clamp(36px,4vw,82px);
+}
+* {box-sizing:border-box}
+body {margin:0;color:var(--ink);background:var(--bg);font:14px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+button,select {background:var(--card);border:1px solid var(--line);border-radius:7px;color:inherit;font:inherit;cursor:pointer;min-width:0;max-width:100%;padding:7px 12px}
+button {display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:13px;font-weight:550;transition:background .15s,border-color .15s}
+button:hover {border-color:var(--accent);color:var(--accent)}
+button:focus-visible,select:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+button:disabled {opacity:.55;cursor:progress}
+button.solid {background:var(--ink);color:var(--bg);border-color:transparent}
+button.solid:hover {background:var(--accent)}
+[hidden] {display:none!important}
+h1,h2,h3,p,pre {margin:0}
+h1 {font-size:clamp(21px,2.1vw,30px);letter-spacing:-.03em;line-height:1.28;font-weight:620}
+h2 {font-size:17px;font-weight:630;letter-spacing:-.015em}
+h3 {font-size:14px}
+svg {flex-shrink:0;vertical-align:middle}
+.small,.label,.meta,.state {color:var(--muted);font:12px/1.5 var(--mono)}
+.label {text-transform:uppercase;letter-spacing:.1em;font-size:11px;font-weight:600}
+.row,.spread,.meta {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.spread {justify-content:space-between}
+.meta {gap:3px 14px}
+.state {display:inline-flex;align-items:center;gap:6px;color:var(--tone,var(--muted))}
+.state::before {content:"";width:7px;height:7px;flex:none;border-radius:50%;background:currentColor}
+.ok {--tone:var(--good)}
+.busy {--tone:var(--accent)}
+.block {--tone:var(--alert)}
+.fail {--tone:var(--bad)}
+.off,.pending {--tone:var(--muted)}
+#app {display:grid;grid-template-columns:clamp(240px,21vw,322px) minmax(0,1fr);min-height:100vh}
+aside {position:sticky;top:0;height:100vh;overflow:auto;background:var(--nav);border-right:1px solid var(--line);padding:24px 12px}
+.brand {display:flex;align-items:center;gap:11px;padding:0 12px 19px;font-size:19px;letter-spacing:-.04em;font-weight:640}
+.brand svg {color:var(--accent)}
+.brand b {font-weight:420;color:var(--muted);margin-right:1px}
+#connection {margin-left:auto}
+#connection::before {width:6px;height:6px}
+aside .label {padding:17px 12px 10px}
+nav {display:grid;gap:4px}
+nav button,#jobs-tab {width:100%;background:transparent;border:0;text-align:left;justify-content:start;padding:11px 12px}
+nav button {display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
+nav .name {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
+nav button:hover,#jobs-tab:hover {background:var(--tint)}
+nav button[aria-current=true],#jobs-tab[aria-current=true] {box-shadow:inset 3px 0 var(--accent);background:var(--tint);color:var(--accent)}
+nav .small,nav .state {font-size:11px}
+nav .empty {padding:4px 12px}
+#jobs-tab {font-size:14px;margin-bottom:8px}
+#job-count {margin-left:auto}
+#jobs-tab svg {color:var(--muted)}
+#new-run {width:calc(100% - 10px);margin:0 5px 12px}
+dialog {width:min(520px,92vw);padding:24px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 14px 40px #10163820}
+dialog::backdrop {background:#0d102566}
+dialog label {display:grid;gap:6px;margin-block:15px;font-weight:550}
+dialog select,textarea {width:100%;padding:10px;font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px}
+textarea {resize:vertical;min-height:56px}
+#launch-error {margin:10px 0}
+#narrow {display:none;padding:0 5px}
+#picker {width:100%}
+#recent {border-top:1px solid var(--line);margin-top:12px}
+main {min-width:0}
+.title {padding:30px var(--pad) 24px}
+.title h1 {margin:10px 0 7px;max-width:64ch;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.title .meta span {max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty {color:var(--muted);font-size:14px}
+.placeholder {padding:var(--pad)}
+.placeholder p {margin-top:10px}
+#notice {position:sticky;top:0;z-index:3;display:flex;align-items:center;justify-content:space-between;gap:18px;background:var(--tint);padding:10px var(--pad);color:var(--ink);border-bottom:1px solid var(--line)}
+#notice.error {background:color-mix(in srgb,var(--bad) 12%,var(--bg))}
+#notice button {background:transparent;border:0;padding:4px 7px}
+#map {background-color:color-mix(in srgb,var(--nav) 53%,var(--bg));border-block:1px solid var(--line)}
+.map-head {padding:16px var(--pad);gap:14px}
+.map-head .row {gap:14px}
+.notice-link {font-size:12px;border-color:color-mix(in srgb,var(--alert) 38%,transparent);color:var(--alert);background-color:color-mix(in srgb,var(--alert) 10%,var(--bg))}
+#pan {overflow-x:auto;background-image:radial-gradient(color-mix(in srgb,var(--wire) 38%,transparent) 1px,transparent 1px);background-size:16px 16px}
+#diagram {position:relative;min-width:max-content;padding:20px var(--pad) 36px}
+#wires {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+#track,.series,.fan,.lane,.column {display:flex}
+#track {gap:var(--gap);align-items:stretch;position:relative;min-height:170px;margin:auto}
+#track:has(>.column:only-child) {max-width:460px}
+#track:has(>.column:nth-child(2):last-child) {max-width:780px}
+.column {flex:1 0 auto;flex-direction:column;min-width:158px;gap:16px}
+.column>.lane {flex:1;align-items:center}
+.stage {display:flex;align-items:center;gap:10px;font:600 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.stage b {color:var(--accent);font-weight:550}
+.stage span {max-width:168px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.series,.fan {width:100%}
+.series {align-items:center;gap:var(--gap)}
+.fan {flex-direction:column;gap:9px}
+.fan>.node {flex-basis:auto;padding-block:8px;row-gap:2px}
+.group {flex:1 0 auto;display:grid;gap:10px;min-width:158px}
+.group .label {font-size:10px}
+.node {position:relative;display:grid;grid-template-columns:19px minmax(0,1fr);align-content:center;align-items:center;text-align:left;gap:4px 10px;width:100%;flex:1 0 158px;min-width:158px;padding:12px 13px;border-radius:10px;box-shadow:0 2px 6px #10163808}
+.node .name {font-size:14px;letter-spacing:-.01em;line-height:1.25;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:clamp(112px,10vw,190px)}
+.node .name::first-letter {text-transform:uppercase}
+.node .sub {grid-column:2;font:11px/1.4 var(--mono);color:var(--tone);white-space:normal;max-width:146px}
+.node .mark {display:grid;place-items:center;grid-row:1/3;border-radius:50%;width:19px;height:19px;color:var(--tone);background:color-mix(in srgb,var(--tone) 15%,transparent)}
+.node .mark svg {width:13px;height:13px}
+.node.ok .mark {background:var(--good);color:var(--bg)}
+.node.block,.node.fail,.node.busy {background:color-mix(in srgb,var(--tone) 7%,var(--card));border-color:color-mix(in srgb,var(--tone) 45%,var(--line))}
+.node.pending,.node.off {border-style:dashed;color:var(--muted);box-shadow:none;background:var(--nav)}
+.node:hover {border-color:var(--accent)}
+.node[aria-pressed=true] {--ring:var(--tone);border-style:solid;border-color:var(--ring);box-shadow:0 0 0 1px var(--ring),0 0 0 5px color-mix(in srgb,var(--ring) 12%,transparent)}
+.node[aria-pressed=true].off,.node[aria-pressed=true].pending {--ring:var(--accent)}
+/* A single-file pipeline uses the same scene, with room for larger labels. */
+#track.straight {min-height:146px}
+.straight .node {padding:17px 13px;gap:7px 10px}
+.inspector {padding:24px var(--pad)}
+.inspector .meta {margin-top:6px}
+.inspector .label {margin-bottom:5px}
+#panels {gap:18px;border-bottom:1px solid var(--line);padding:0 var(--pad)}
+#panels button {border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);background:transparent;padding:13px 0}
+#panels button[aria-pressed=true],#panels button:hover {color:var(--accent);border-color:var(--accent)}
+#files {margin-bottom:15px}
+#files button[aria-pressed=true] {background:var(--tint);border-color:var(--accent)}
+#text {margin-top:18px;display:grid;gap:14px}
+pre {padding:15px 17px;border-radius:8px;border:1px solid var(--line);background:var(--nav);font:13px/1.65 var(--mono);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;max-height:46vh;overflow:auto}
+details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:8px}
+.error-text {color:var(--bad)}
+#jobs {padding-bottom:26px}
+.job-list {padding:4px var(--pad) 18px;display:grid;gap:6px}
+.job {display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;align-items:center;gap:14px;text-align:left;width:100%;padding:15px 12px;border-color:transparent}
+.job.label {padding-bottom:5px}
+.job:not(.label) {font-size:14px}
+.job[aria-pressed=true] {background:var(--tint);box-shadow:inset 3px 0 var(--accent)}
+.history-bars {display:flex;gap:4px;align-items:flex-end;height:28px}
+.history-bars i {width:8px;max-width:8%;background:var(--tone);border-radius:2px}
+#job-details {border-top:1px solid var(--line)}
+.history {display:flex;flex-direction:column;margin-top:16px}
+.history button {justify-content:space-between;padding:12px;gap:12px;flex-wrap:wrap;border-width:1px 0 0;border-radius:0;text-align:left}
+.history button:hover {background:var(--nav)}
+@media(max-height:780px) {
+  .title {padding-block:18px}
+  .title h1 {margin-block:5px}
+  .map-head {padding-block:12px}
+  #diagram {padding-block:8px 20px}
+  .column {gap:12px}
+  .fan {gap:8px}
+  .fan>.node {padding-block:6px;row-gap:0}
+  .inspector {padding-block:16px}
+  #text {margin-top:12px}
+}
+@media(min-width:851px) and (max-width:1110px),(min-width:620px) and (max-width:790px) {
+  :root {--gap:28px;--pad:18px}
+  .column,.group,.node {min-width:120px}
+  .node {flex-basis:120px;gap:6px;padding-inline:8px}
+  .node .name,.node .sub {max-width:90px}
+  .node .name {font-size:13px}
+  .stage span {max-width:80px}
+}
+@media(max-width:850px) {
+  #app {display:block}
+  aside {height:auto;position:static;border:0;border-bottom:1px solid var(--line);padding:15px}
+  .brand {padding:0 5px 12px;font-size:17px}
+  #narrow {display:block}
+  #wide {display:none}
+  .title {padding-block:20px}
+  .node {min-height:48px}
+  .job {grid-template-columns:1fr 1fr}
+  .job.label {display:none}
+}
+@media(min-width:1600px) {
+  .node .name {font-size:15px}
+  main {max-width:1720px}
+}
+@media(pointer:coarse) {
+  button,select {min-height:44px}
+  select {font-size:16px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <div class="brand">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="var(--accent)" stroke-width="1.8" aria-hidden="true"><path d="M5 6v11q0 2 2 2h10M6 6h5q2 0 2 2v2q0 2 2 2h2"/><circle cx="5" cy="5" r="2.5"/><circle cx="19" cy="12" r="2.1"/><circle cx="19" cy="19" r="2.1"/></svg>
+      <span><b>gptel</b> Runner</span>
+      <span class="state" id="connection">Syncing</span>
+    </div>
+    <button id="new-run" hidden>＋ Run workflow</button>
+    <div id="wide">
+      <button id="jobs-tab">
+        <svg viewBox="0 0 20 20" fill="none" width="17" height="17" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="2" y="4" width="16" height="14" rx="3"/><path d="M6 2v4m8-4v4M2 9h16"/></svg>
+        Scheduled jobs <span class="small" id="job-count"></span>
+      </button>
+      <div id="active"></div>
+      <div id="recent"></div>
+    </div>
+    <div id="narrow"><select id="picker" aria-label="Switch run or show scheduled jobs"></select></div>
+  </aside>
+  <main>
+    <div id="notice" role="status" hidden><span></span><button aria-label="Dismiss message">×</button></div>
+    <div id="empty" class="placeholder"><h1>Loading runs…</h1></div>
+    <section id="run" hidden>
+      <div id="run-title" class="title"></div>
+      <div id="map">
+        <div class="spread map-head" id="summary"></div>
+        <div id="pan">
+          <div id="diagram">
+            <svg id="wires" aria-hidden="true"></svg>
+            <div id="track"></div>
+          </div>
+        </div>
+      </div>
+      <div id="panels" class="row" role="group" aria-label="Inspect run"></div>
+      <div class="inspector">
+        <div id="files" class="row" hidden></div>
+        <div id="node-info"></div>
+        <div id="text"></div>
+      </div>
+    </section>
+    <section id="jobs" hidden>
+      <div class="title"><h1>Scheduled jobs</h1><p id="jobs-heading" class="small"></p></div>
+      <div id="job-list" class="job-list"></div>
+      <div id="job-details" class="inspector"></div>
+    </section>
+  </main>
+</div>
+<dialog id="launch" aria-labelledby="launch-title">
+  <div class="spread">
+    <h2 id="launch-title">Run a workflow</h2>
+    <button id="close-launch" aria-label="Close workflow launcher">×</button>
+  </div>
+  <label>Workflow<select id="workflow"></select></label>
+  <label>Goal<textarea required rows="2" id="goal"></textarea></label>
+  <div id="inputs"></div>
+  <p id="launch-error" role="alert" class="error-text"></p>
+  <div class="spread"><span class="small">Requires confirmation in Emacs</span>
+    <button id="start" class="solid">Start run</button>
+  </div>
+</dialog>
+<script>
+"use strict";
+(() => {
+  const byId = id => document.getElementById(id);
+  const el = (tag, cls, ...children) => {
+    const item = document.createElement(tag);
+    if (cls) item.className = cls;
+    for (const value of children) if (value != null && value !== false) item.append(value);
+    return item;
+  };
+  const span = (cls,...parts) => el("span",cls,...parts);
+  const div = (cls,...parts) => el("div",cls,...parts.map(value=>
+    typeof value==="string" || typeof value==="number" ? span("",value) : value));
+  const button = (cls,action,...parts) => {
+    const item = el("button",cls,...parts);
+    item.onclick = () => Promise.resolve().then(action).catch(report);
+    return item;
+  };
+  // Only draw trusted path data. All content from the session becomes literal text.
+  function svgElement(tag,fields) {
+    const node=document.createElementNS("http://www.w3.org/2000/svg",tag);
+    for(const [key,value] of Object.entries(fields)) node.setAttribute(key,value);
+    return node;
+  }
+  const icons = {
+    ok:"M3 8l3 3 7-7", busy:"M6 4l5 4-5 4Z", fail:"M4 4l8 8m0-8-8 8",
+    block:"M8 3v6m0 3v1", off:"M4 8h8", pending:"M8 3a5 5 0 1 1 0 10 5 5 0 1 1 0-10"
+  };
+  function mark(tone) {
+    const icon=svgElement("svg",{viewBox:"0 0 16 16","aria-hidden":"true"});
+    icon.append(svgElement("path",{d:icons[tone],fill:tone==="busy"?"currentColor":"none",
+      stroke:"currentColor","stroke-linecap":"round","stroke-linejoin":"round","stroke-width":1.8}));
+    return span("mark",icon);
+  }
+  const terminal = s => ["succeeded","failed","blocked","stalled","cancelled","skipped","interrupted"].includes(s);
+  function tone(row) {
+    if (row.attention || ["waiting-feedback","waiting-confirmation","paused"].includes(row.state)) return "block";
+    if (row.state==="succeeded") return "ok";
+    if (["cancelled","skipped"].includes(row.state)) return "off";
+    if (terminal(row.state)) return "fail";
+    if (["pending","queued","unknown"].includes(row.state) || !row.state) return "pending";
+    return "busy";
+  }
+  const readable = s => String(s || "unknown").replace(/[-_]/g," ").replace(/^./, c=>c.toUpperCase());
+  const status = row => row.attention ? "Needs input" : readable(row.state);
+  const badge = row => span("state "+tone(row),status(row));
+  const shortId = id => "#"+id.split("-").pop().slice(-9);
+  const runName = r => r.goal || readable(r.workflow);
+  const elapsed = r => Math.max(0, (r.finished || Date.now()/1000)-r.started);
+  function duration(row) {
+    if(!row.started) return "";
+    const s = elapsed(row);
+    if (s<1) return "<1s";
+    if (s<60) return Math.floor(s)+"s";
+    if (s<3600) return Math.floor(s/60)+"m "+Math.floor(s%60)+"s";
+    return Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m";
+  }
+  function timeText(row) {
+    const time=span("small",duration(row));
+    if(row.started && !row.finished && !terminal(row.state)) time.dataset.started=row.started;
+    return time;
+  }
+  function stamp(seconds) {
+    return seconds ? new Date(seconds*1000).toLocaleString(undefined,
+      {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}) : "";
+  }
+  const notice=byId("notice");
+  let connectionWarning=false;
+  function notify(message,error=false) {
+    connectionWarning=false;
+    notice.hidden=!message;
+    notice.classList.toggle("error",error);
+    notice.firstElementChild.textContent=message;
+  }
+  const report = error => notify(error.message || String(error),true);
+  notice.lastElementChild.onclick=()=>notify("");
+
+  const bridge = window.gptel;
+  if (!bridge) {
+    byId("connection").textContent="Offline";
+    byId("empty").replaceChildren(el("h1","","Open Runner from Emacs"),
+      el("p","empty","Use M-x gptel-runner-show-canvas to connect this dashboard to your session."));
+    return;
+  }
+  let runs=[],jobs=[],loaded=false,detail=null,selected=null;
+  let previousNavigation="", previousGraph="", previousJobs="", inspected="", inspecting=0;
+  let currentRun=null,refreshVersion=0,refreshing=false,acting=false,viewUpdate;
+  const rememberedNodes=new Map();
+  const state=()=>bridge.state.value || {};
+  const showingJobs=()=>state().view==="jobs";
+  const activeJob=()=>jobs.find(j=>j.id===state().jobId) || jobs[0];
+  const activeRun=()=>runs.find(r=>r.id===state().runId) || runs.find(r=>r.id===currentRun)
+    || runs.find(r=>r.attention) || runs.find(r=>!terminal(r.state)) || runs[0];
+  function actions(target,run,job=false) {
+    const controls=div("row");
+    const captions={pause:"Pause run",resume:"Resume run",retry:"Retry run",chat:"Open chat ↗",
+      open:run ? (target.attention?"Review in Emacs ↗":"Open step ↗"):"Open in Emacs ↗",run:"Run now"};
+    for (const action of target.actions || []) {
+      const args=job ? {job:target.id,revision:target.revision}
+        : {id:run?.id ?? target.id, revision:run?.revision ?? target.revision};
+      if(run) args.node=target.id;
+      const title=captions[action] || readable(action);
+      const control=button(["resume","retry","run"].includes(action)?"solid":"",
+        ()=>perform({...args,action}),title);
+      control.dataset.command=action;
+      control.disabled=acting;
+      controls.append(control);
+    }
+    return controls;
+  }
+  async function perform(args) {
+    if (acting) return;
+    acting=true;
+    document.querySelectorAll("[data-command]").forEach(b=>b.disabled=true);
+    notify(["chat","open"].includes(args.action)?"Opening in Emacs…":"Confirm this action in Emacs.");
+    try {
+      const result=await bridge.call("runner.action",args);
+      notify(result.message || "Sent to Emacs.");
+      if(args.job && result.id) await showRun(result.id);
+    } finally {
+      acting=false;
+      document.querySelectorAll("[data-command]").forEach(b=>b.disabled=false);
+      await refresh();
+    }
+  }
+
+  // The host limits this list to explicitly allowed workflows and rechecks
+  // the definition and permission at launch. Never infer an input from code.
+  const launcher=byId("launch"), workflow=byId("workflow");
+  let allowed=[];
+  async function loadWorkflows() {
+    try {
+      const {workflows}=await bridge.call("runner.workflows",{});
+      if(launcher.open) return;
+      allowed=workflows || [];
+      byId("new-run").hidden=!allowed.length;
+    } catch (error) {
+      byId("new-run").hidden=true;
+    }
+  }
+  function chooseWorkflow() {
+    const spec=allowed[workflow.selectedIndex];
+    const fields=(spec.inputs || []).map(key=>{
+      const field=el("textarea");
+      field.rows=2;
+      field.name=key;
+      return el("label","",key,field);
+    });
+    byId("inputs").replaceChildren(...fields);
+  }
+  function prepareRun({name,goal,inputs}={}) {
+    if(launcher.open) throw new Error("A workflow draft is already open.");
+    const index=name ? allowed.findIndex(item=>item.name===name) : 0;
+    if(index<0 || !allowed[index]) throw new Error("No matching workflow is enabled.");
+    workflow.replaceChildren(...allowed.map(item=>new Option(item.name,item.name)));
+    workflow.selectedIndex=index;
+    chooseWorkflow();
+    byId("goal").value=goal || "";
+    for (const field of byId("inputs").querySelectorAll("textarea"))
+      if(inputs && Object.hasOwn(inputs,field.name)) field.value=inputs[field.name];
+    byId("launch-error").textContent="";
+    launcher.showModal();
+    return {workflow:workflow.value};
+  }
+  byId("new-run").onclick=()=>prepareRun();
+  byId("close-launch").onclick=()=>launcher.close();
+  workflow.onchange=chooseWorkflow;
+  byId("start").onclick=async()=>{
+    const goal=byId("goal").value.trim();
+    if(!goal) { byId("goal").focus(); byId("launch-error").textContent="Enter a goal."; return; }
+    const fields=Array.from(byId("inputs").querySelectorAll("textarea"));
+    const inputs=Object.fromEntries(fields.map(field=>[field.name,field.value]));
+    const controls=launcher.querySelectorAll("button, select, textarea");
+    controls.forEach(button=>button.disabled=true);
+    acting=true;
+    byId("launch-error").textContent="Confirm the launch in Emacs.";
+    try {
+      const result=await bridge.call("runner.start",{workflow:workflow.value,goal,inputs});
+      launcher.close();
+      notify(result.message);
+      await showRun(result.id);
+    } catch (error) {
+      if(launcher.open) byId("launch-error").textContent=error.message;
+      else report(error);
+    } finally {
+      acting=false;
+      controls.forEach(button=>button.disabled=false);
+    }
+  };
+  launcher.oncancel=event=>{if(acting) event.preventDefault();};
+
+  function navigation() {
+    const id=activeRun()?.id, isJobs=showingJobs();
+    const key=JSON.stringify([id,isJobs,runs,jobs.length]);
+    if(previousNavigation===key) return;
+    previousNavigation=key;
+    byId("jobs-tab").setAttribute("aria-current",String(isJobs));
+    byId("job-count").textContent=jobs.length;
+    const picker=byId("picker");
+    picker.replaceChildren(new Option("Scheduled jobs ("+jobs.length+")","jobs",false,isJobs));
+    runs.forEach((r,k)=>picker.add(new Option([shortId(r.id),runName(r),status(r)].join(" · "),
+      String(k),false,!isJobs&&r.id===id)));
+    for (const [area,label,rows] of [
+      ["active","Active runs",runs.filter(r=>!terminal(r.state))],
+      ["recent","History",runs.filter(r=>terminal(r.state))]
+    ]) {
+      const list=el("nav");
+      list.setAttribute("aria-label",label);
+      for(const row of rows) {
+        const name=span("name",runName(row));
+        const meta=div("spread",badge(row),span("small",shortId(row.id)));
+        const entry=button("",()=>selectRun({id:row.id}),name,meta);
+        entry.title=[runName(row),row.workflow,row.id,stamp(row.started)].filter(Boolean).join(" · ");
+        entry.setAttribute("aria-current",String(!isJobs&&row.id===id));
+        list.append(entry);
+      }
+      if (!rows.length) list.append(el("p","empty",area==="active"?"No active runs":"No finished runs"));
+      byId(area).replaceChildren(div("label",label+" · "+rows.length),list);
+    }
+  }
+  byId("jobs-tab").onclick=()=>showJobs().catch(report);
+  byId("picker").onchange=event=>{
+    const v=event.target.value;
+    (v==="jobs"?showJobs():selectRun({id:runs[Number(v)].id})).catch(report);
+  };
+
+  // A run has one tree of containers and steps. The same renderer handles
+  // a linear pipeline, a nested fan-out and a historical list of observed calls.
+  const children=n=>n.children || [];
+  const nameOf=n=>n.label || n.id;
+  const serial=n=>["sequence","observed","try","finalize"].includes(n.kind);
+  const leaves=n=>children(n).length ? children(n).flatMap(leaves) : [n];
+  function groupLabel(n) {
+    const kind=n.kind==="try"?"Recovery":readable(n.kind);
+    return [n.role,kind,n.iteration?"×"+n.iteration:null].filter(Boolean).join(" · ");
+  }
+  function subtree(n,root=false) {
+    if(!children(n).length) {
+      const state=tone(n);
+      const title=span("name",nameOf(n));
+      const sub=span("sub",status(n));
+      const node=button("node "+state,()=>selectNode({id:detail.id,node:n.id}),mark(state),title,sub);
+      node.title=[nameOf(n),n.role,n.agent,status(n)].filter(Boolean).join(" · ");
+      node.dataset.node=n.id;
+      node.dataset.tone=state;
+      node.setAttribute("aria-pressed",String(n.id===selected?.id));
+      return node;
+    }
+    const group=div(serial(n)?"series":"fan",...children(n).map(child=>subtree(child)));
+    group.dataset.kind=n.kind;
+    if(root) return group;
+    return div("group",span("label",groupLabel(n)),group);
+  }
+  function drawGraph(run,stages) {
+    const track=byId("track");
+    track.classList.toggle("straight",stages.every(n=>!children(n).length));
+    track.dataset.kind=run.root.kind;
+    const focused=document.activeElement.dataset.node;
+    track.replaceChildren(...stages.map((n,k)=>{
+      const index=String(k+1).padStart(2,"0");
+      const group=children(n).length>0;
+      const caption=div("stage",el("b","",group ? index : "Step "+index),
+        group ? nameOf(n) : n.role ? readable(n.role) : timeText(n));
+      caption.title=group ? groupLabel(n) : readable(n.kind);
+      return div("column",caption,div("lane",subtree(n,true)));
+    }));
+    if(focused) Array.from(track.querySelectorAll(".node")).find(b=>b.dataset.node===focused)?.focus({preventScroll:true});
+    drawConnections();
+  }
+  function drawConnections() {
+    const svg=byId("wires"),track=byId("track");
+    if (!svg.clientWidth || !track.children.length) return;
+    const area=svg.getBoundingClientRect();
+    const paths=document.createDocumentFragment();
+    const point=(x,y,tone)=>({x,y,tone});
+    function line(a,b,tone,dashed) {
+      const mid=(a.x+b.x)/2;
+      const d="M"+a.x+" "+a.y+" C"+mid+" "+a.y+" "+mid+" "+b.y+" "+b.x+" "+b.y;
+      const path=svgElement("path",{d,fill:"none",class:tone,stroke:"var(--tone,var(--wire))",
+        "stroke-width":1.65,"stroke-linecap":"round"});
+      if(dashed) path.setAttribute("stroke-dasharray","4 5");
+      paths.append(path);
+    }
+    function join(left,right,conditional=false) {
+      const from=Math.max(...left.map(p=>p.x)),to=Math.min(...right.map(p=>p.x));
+      const ys=[...left,...right].map(p=>p.y);
+      const mid=point((from+to)/2,(Math.max(...ys)+Math.min(...ys))/2);
+      const dashed=conditional || right.every(p=>["pending","off"].includes(p.tone));
+      const isLive=left.every(p=>["ok","off"].includes(p.tone));
+      const color=isLive&&!conditional?"ok":"";
+      for(const p of left) line(p,mid,conditional||p.tone==="pending"?"":p.tone,dashed || p.tone==="off");
+      for(const p of right) line(mid,p,color,dashed || p.tone==="off");
+      if(left.length>1 || right.length>1) {
+        paths.append(svgElement("circle",{cx:mid.x,cy:mid.y,r:3.4,class:color,fill:"var(--tone,var(--wire))"}));
+      } else {
+        paths.append(svgElement("path",{d:"M"+(to-6)+" "+(right[0].y-4)+"l5 4-5 4",fill:"none",
+          class:color,stroke:"var(--tone,var(--wire))","stroke-width":1.65}));
+      }
+    }
+    function ports(part) {
+      if(part.classList.contains("node")) {
+        const box=part.getBoundingClientRect(),y=box.top-area.top+box.height/2;
+        return {into:[point(box.left-area.left,y,part.dataset.tone)],
+          out:[point(box.right-area.left,y,part.dataset.tone)]};
+      }
+      if(part.classList.contains("column")||part.classList.contains("lane")||part.classList.contains("group"))
+        return ports(part.lastElementChild);
+      const pieces=Array.from(part.children,ports);
+      if (part.classList.contains("fan"))
+        return {into:pieces.flatMap(p=>p.into),out:pieces.flatMap(p=>p.out)};
+      const weak=["observed","try"].includes(part.dataset.kind);
+      for(let i=1;i<pieces.length;i++) join(pieces[i-1].out,pieces[i].into,weak);
+      return {into:pieces[0].into,out:pieces[pieces.length-1].out};
+    }
+    const ends=ports(track);
+    // Standalone parallel phases also show their common entry and exit.
+    for(const [edges,sign] of [[ends.into,-1],[ends.out,1]]) {
+      if(edges.length<2) continue;
+      const pointX=sign<0?Math.min(...edges.map(e=>e.x)):Math.max(...edges.map(e=>e.x));
+      const center=point(pointX+sign*16,(edges[0].y+edges[edges.length-1].y)/2);
+      for(const edge of edges) line(edge,center,edge.tone==="ok"?"ok":"",edge.tone==="pending");
+      paths.append(svgElement("circle",{cx:center.x,cy:center.y,r:3,fill:"var(--wire)"}));
+    }
+    svg.replaceChildren(paths);
+  }
+  new ResizeObserver(drawConnections).observe(byId("track"));
+  function renderRun(run) {
+    const steps=leaves(run.root);
+    const attention=steps.filter(n=>n.attention || tone(n)==="block" || tone(n)==="fail");
+    const chosen=state().runId===run.id ? state().nodeId : rememberedNodes.get(run.id);
+    const previous=selected;
+    selected=steps.find(n=>n.id===chosen) || attention[0] || steps.find(n=>tone(n)==="busy")
+      || steps.filter(n=>n.state==="succeeded").pop() || steps[0];
+    const serialRoot=serial(run.root) && children(run.root).length;
+    const stages=serialRoot ? children(run.root) : [run.root];
+    const pane=currentPanel();
+    const key=JSON.stringify([run,selected.id,pane,state().artifact]);
+    if(previousGraph===key) return;
+    previousGraph=key;
+    const headline=el("h1","",runName(run));
+    headline.title=runName(run);
+    const runId=span("small",shortId(run.id));
+    runId.title=run.id;
+    byId("run-title").replaceChildren(
+      div("spread",div("row",badge(run),span("small",readable(run.source)),runId),
+        actions(run)),headline,div("meta",span("",run.workflow),stamp(run.started),timeText(run)));
+    const done=steps.filter(n=>n.state==="succeeded").length;
+    const observed=run.root.kind==="observed";
+    const count=observed?"Time order only":done+" of "+steps.length+" complete";
+    const summary=div("row",el("h2","",observed?"Observed calls":"Pipeline"),span("small",count));
+    if(attention.length) {
+      const next=attention[(attention.indexOf(selected)+1)%attention.length];
+      byId("summary").replaceChildren(summary,button("notice-link",()=>selectNode({id:run.id,node:next.id}),
+        attention.length+" need"+(attention.length===1?"s":"")+" attention →"));
+    } else byId("summary").replaceChildren(summary);
+    drawGraph(run,stages);
+    if(!previous || previous.id!==selected.id) {
+      const panel=byId("pan"),target=panel.querySelector('[aria-pressed="true"]');
+      const p=panel.getBoundingClientRect(),t=target.getBoundingClientRect();
+      if(t.right>p.right || t.left<p.left) panel.scrollLeft+=t.left-p.left+(t.width-p.width)/2;
+    }
+    const files=run.artifacts || [];
+    const panels=[["step","Step"],["result",run.state==="succeeded"?"Final result":"Latest output"],
+      ["artifacts","Artifacts · "+files.length]];
+    const buttons=panels.map(([panel,name])=>{
+      const item=button("",()=>selectPanel({id:run.id,panel}),name);
+      item.setAttribute("aria-pressed",String(panel===pane));
+      return item;
+    });
+    byId("panels").replaceChildren(...buttons);
+    byId("files").hidden=pane!=="artifacts";
+    if(pane==="artifacts") {
+      renderFiles(run,files);
+    } else if(pane==="result") {
+      byId("node-info").replaceChildren(div("row",el("h2","",readable(run.workflow)),badge(run)));
+      inspect(run,null);
+    } else {
+      const meta=div("meta",selected.agent,selected.role,timeText(selected),
+        selected.attempts ? "Attempts "+selected.attempts:null,
+        selected.iteration ? "Iteration "+selected.iteration:null);
+      byId("node-info").replaceChildren(div("spread",
+        div("",div("row",el("h2","",nameOf(selected)),badge(selected)),meta),
+        actions(selected,run)));
+      inspect(run,selected);
+    }
+  }
+  const currentPanel=()=>detail && state().runId===detail.id ? state().panel || "step" : "step";
+  const currentFile=(files=[])=>files.find(f=>f.id===state().artifact) || files[0];
+  function renderFiles(run,files) {
+    const file=currentFile(files);
+    if(!file) {
+      ++inspecting;
+      inspected="";
+      byId("files").replaceChildren();
+      byId("node-info").replaceChildren(el("p","empty","No published artifacts for this run."));
+      byId("text").replaceChildren();
+      return;
+    }
+    byId("files").replaceChildren(...files.map((f,i)=>{
+      const item=button("",()=>selectPanel({id:run.id,panel:"artifacts",artifact:f.id}),
+        span("small",i+1),f.name);
+      item.setAttribute("aria-pressed",String(f.id===file.id));
+      return item;
+    }));
+    const args={id:run.id,artifact:file.id};
+    const open=button("",async()=>{
+      if(acting) return;
+      open.disabled=acting=true;
+      notify("Confirm opening this artifact in Emacs.");
+      try {
+        const reply=await bridge.call("runner.readArtifact",{...args,open:true});
+        notify(reply.message);
+      } finally { open.disabled=acting=false; }
+    },"Open in Emacs ↗");
+    byId("node-info").replaceChildren(div("spread",div("",el("h2","",file.name),
+      div("meta",file.mediaType,file.epoch!=null?"Epoch "+file.epoch:null,stamp(file.published))),open));
+    inspect(run,null,false,file);
+  }
+  async function inspect(run,node,force=false,file=null) {
+    const item=node || run;
+    const key=JSON.stringify([run.id,item.id,item.state,item.finished,item.attempts,item.iteration,item.attention,
+      file?.id,file?.published,node || file ? null : leaves(run.root).map(n=>n.state)]);
+    if(!force && key===inspected) return;
+    inspected=key;
+    const request=++inspecting;
+    const box=byId("text");
+    if(node?.state==="pending" && !node.started) {
+      box.replaceChildren(el("p","empty","Waiting for this step to start."));
+      return;
+    }
+    box.replaceChildren(el("p","small","Loading…"));
+    try {
+      const data=file ? await bridge.call("runner.readArtifact",{id:run.id,artifact:file.id})
+        : await bridge.call("runner.inspect",node?{id:run.id,node:node.id}:{id:run.id});
+      if(request!==inspecting) return;
+      const parts=[];
+      if(file) {
+        parts.push(data.binary ? el("p","empty","Open this binary artifact in Emacs to inspect it.")
+          : el("pre","",data.text || "(Empty file)"));
+        if(data.truncated) parts.push(el("p","empty","Preview shortened. Open in Emacs for the complete file."));
+      }
+      if(data.error) parts.push(el("pre","error-text",data.error));
+      if(data.result) parts.push(el("pre","",data.result));
+      if(data.prompt) {
+        const prompt=el("details","",el("summary","","Prompt"),el("pre","",data.prompt));
+        prompt.open=!parts.length;
+        parts.push(prompt);
+      }
+      if(!parts.length) parts.push(el("p","empty",item.attention ?
+        "Your input is needed in Emacs." : terminal(item.state) ?
+        "No text result available." : "No output yet."));
+      box.replaceChildren(...parts);
+    } catch(error) {
+      if(request===inspecting) box.replaceChildren(el("p","empty",error.message),
+        button("",()=>inspect(run,node,true,file),"Retry inspection"));
+    }
+  }
+
+  function history(job) {
+    return runs.filter(r=>r.job===job.id).sort((a,b)=>b.started-a.started);
+  }
+  function schedule(value) {
+    if(!value || value==="manual") return "Manual";
+    const interval=/^every (\d+)s$/.exec(value);
+    if(!interval) return value;
+    const seconds=Number(interval[1]);
+    for (const [size,unit] of [[86400,"day"],[3600,"hour"],[60,"minute"],[1,"second"]]) {
+      if(seconds%size===0) return seconds===size ? "Every "+unit : "Every "+seconds/size+" "+unit+"s";
+    }
+  }
+  function bars(rows) {
+    if(!rows.length) return span("small","No runs");
+    const recent=rows.slice(0,10).reverse();
+    const max=Math.max(1,...recent.filter(r=>r.started).map(elapsed));
+    const graph=div("history-bars");
+    const description=[];
+    for (const r of recent) {
+      const bar=el("i",tone(r));
+      bar.style.height=(r.started ? Math.max(12,100*elapsed(r)/max) : 12)+"%";
+      bar.title=[stamp(r.started),status(r),duration(r)].join(" · ");
+      description.push(bar.title);
+      graph.append(bar);
+    }
+    graph.setAttribute("role","img");
+    graph.setAttribute("aria-label",description.join(", "));
+    return graph;
+  }
+  function renderJobs() {
+    const job=activeJob();
+    const key=JSON.stringify([job?.id,jobs,runs]);
+    if(previousJobs===key) return;
+    previousJobs=key;
+    byId("jobs-heading").textContent=jobs.length+" registered job"+(jobs.length===1?"":"s");
+    const content=byId("job-details");
+    const list=byId("job-list");
+    content.hidden=!job;
+    if(!job) {
+      list.replaceChildren(el("p","empty","Register a job in Emacs to see its schedule and run history."));
+      return;
+    }
+    const header=div("job label","Job","Schedule","Last 10 runs","Latest");
+    list.replaceChildren(header,...jobs.map(item=>{
+      const rows=history(item);
+      const entry=button("job",()=>selectJob({id:item.id}),span("",item.name || item.id),
+        span("small",schedule(item.schedule)),bars(rows),rows.length ? badge(rows[0]) : span("small","—"));
+      entry.setAttribute("aria-pressed",String(item.id===job.id));
+      return entry;
+    }));
+    const rows=history(job);
+    const record=div("history");
+    for (const r of rows) record.append(button("",()=>selectRun({id:r.id}),
+      div("row",span("small",shortId(r.id)),span("",runName(r))),div("meta",stamp(r.started),timeText(r),badge(r))));
+    if(!rows.length) record.append(el("p","empty","This job has no visible runs."));
+    content.replaceChildren(div("spread",div("",el("h2","",job.name || job.id),
+      div("meta",job.workflow,job.scheduler ? "Scheduler "+job.scheduler : null)),actions(job,null,true)),record);
+  }
+
+  function displayPage(page) {
+    for(const id of ["run","jobs","empty"]) byId(id).hidden=page!==id;
+  }
+  async function refresh() {
+    const version=++refreshVersion;
+    refreshing=true;
+    const connection=byId("connection");
+    try {
+      const snapshot=await bridge.call("runner.snapshot",{});
+      if(version!==refreshVersion) return;
+      runs=snapshot.runs || [];
+      jobs=snapshot.jobs || [];
+      loaded=true;
+      const row=activeRun();
+      navigation();
+      if(showingJobs()) {
+        displayPage("jobs");
+        renderJobs();
+      } else if(!row) {
+        currentRun=detail=selected=null;
+        previousGraph=inspected="";
+        ++inspecting;
+        displayPage("empty");
+        byId("empty").replaceChildren(el("h1","","No runs yet"),
+          el("p","empty","Start a workflow in Emacs or choose a registered job."),
+          button("",showJobs,"Scheduled jobs →"));
+      } else {
+        const result=await bridge.call("runner.detail",{id:row.id});
+        if(version!==refreshVersion) return;
+        displayPage("run");
+        if(currentRun!==row.id) {
+          selected=null;
+          byId("pan").scrollTo(0,0);
+        }
+        currentRun=row.id;
+        detail=result;
+        renderRun(detail);
+      }
+      connection.className="state ok";
+      connection.textContent="Live";
+      if(connectionWarning) notify("");
+    } catch(error) {
+      if(version!==refreshVersion) return;
+      connection.className="state fail";
+      connection.textContent="Offline";
+      if(!loaded) byId("empty").replaceChildren(el("h1","","Cannot reach Runner"),
+        el("p","empty",error.message),button("",refresh,"Reconnect"));
+      else {
+        report(error);
+        connectionWarning=true;
+      }
+      return error;
+    } finally { if(version===refreshVersion) refreshing=false; }
+  }
+  async function showRun(id) {
+    await bridge.state.patch({view:"runs",runId:id,nodeId:rememberedNodes.get(id) || null,panel:"step",artifact:null});
+    return {id};
+  }
+  async function selectRun({id}) {
+    if(!runs.some(r=>r.id===id)) throw new Error("Run is no longer available.");
+    return showRun(id);
+  }
+  async function selectNode({id,node}) {
+    const target=id===detail?.id ? detail : await bridge.call("runner.detail",{id});
+    if(!leaves(target.root).some(n=>n.id===node)) throw new Error("Unknown step.");
+    rememberedNodes.set(id,node);
+    await bridge.state.patch({view:"runs",runId:id,nodeId:node,panel:"step",artifact:null});
+    return {id,node};
+  }
+  async function selectPanel({id,panel,artifact=null}) {
+    if(!["result","step","artifacts"].includes(panel)) throw new Error("Unknown inspection panel.");
+    const target=id===detail?.id ? detail : await bridge.call("runner.detail",{id});
+    if(artifact && (panel!=="artifacts" || !target.artifacts?.some(f=>f.id===artifact)))
+      throw new Error("Unknown artifact.");
+    if(panel==="artifacts" && !artifact) artifact=target.artifacts?.[0]?.id || null;
+    await bridge.state.patch({view:"runs",runId:id,panel,artifact,
+      nodeId:id===detail?.id ? selected?.id : rememberedNodes.get(id) || null});
+    return {id,panel,artifact};
+  }
+  async function selectJob({id}) {
+    if(!jobs.some(j=>j.id===id)) throw new Error("Job is no longer registered.");
+    await bridge.state.patch({view:"jobs",jobId:id});
+    return {id};
+  }
+  async function showJobs() {
+    await bridge.state.patch({view:"jobs"});
+    return {view:"jobs"};
+  }
+  bridge.action("view.selectRun","Show one run using {id} from runner.snapshot.",selectRun);
+  bridge.action("view.selectNode","Show a step using {id, node} with run ID and leaf ID.",selectNode);
+  bridge.action("view.selectPanel","Show {id, panel, artifact?} for a run. Panel is step, result or artifacts. Optional artifact ID selects a preview.",selectPanel);
+  bridge.action("view.selectJob","Show the schedule and history for a job using {id}.",selectJob);
+  bridge.action("view.showJobs","Open the list of registered jobs.",showJobs);
+  bridge.action("view.prepareRun","Open the launch form with optional {name,goal,inputs}.",prepareRun);
+  bridge.action("view.inspect","Read the displayed run, step or job ID.",async()=>{
+    // A state patch can complete while the new selection is still loading.
+    await viewUpdate;
+    if(showingJobs()) return {view:"jobs",job:activeJob()?.id};
+    return {view:"runs",id:detail?.id,node:selected?.id,panel:currentPanel(),
+      artifact:currentPanel()==="artifacts" ? currentFile(detail?.artifacts)?.id : null};
+  });
+  bridge.action("view.refresh","Refresh Runner state in this window.",async()=>{
+    inspected=previousGraph="";
+    const error=await refresh();
+    if(error) throw error;
+    await loadWorkflows();
+    return {runs:runs.length,jobs:jobs.length};
+  });
+  bridge.state.watch(()=>{viewUpdate=refresh();});
+  loadWorkflows();
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden) {refresh(); loadWorkflows();}});
+  setInterval(()=>{
+    if(!document.hidden && !refreshing && !acting) refresh();
+  },2000);
+  setInterval(()=>{
+    if(!document.hidden) for(const time of document.querySelectorAll("[data-started]"))
+      time.textContent=duration({started:Number(time.dataset.started)});
+  },1000);
+})();
+</script>
+</body>
+</html>

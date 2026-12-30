@@ -27,5 +27,7 @@
 (require 'gptel-runner-jobs)
 (require 'gptel-runner-jobs-ui)
 
+(autoload 'gptel-runner-show-canvas "gptel-runner-canvas" nil t)
+
 (provide 'gptel-runner)
 ;;; gptel-runner.el ends here

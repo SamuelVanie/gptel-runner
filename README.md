@@ -58,6 +58,15 @@ git clone https://github.com/SamuelVanie/gptel-runner.git ~/.emacs.d/gptel-runne
 then run `M-x gptel-runner-example-release-brief-demo`. The dashboard opens
 and all twelve agents run without a model connection.
 
+**Try the browser dashboard.** Add a checkout of
+[gptel-agent](https://github.com/SamuelVanie/gptel-agent) to `load-path`
+for its optional local browser host. Run `M-x gptel-runner-show-canvas` to
+switch between runs, follow their graphs and inspect results. For three
+scripted runs, type `M-: (load "examples/browser-dashboard") RET` and run
+`M-x gptel-runner-example-browser-dashboard`. The usual Emacs dashboard
+remains available via `M-x gptel-runner-show-dashboard`.
+[Browser setup and controls](docs/guide.md#browser-dashboard)
+
 [Workflow guide](docs/guide.md)
 
 ## Building and testing from source

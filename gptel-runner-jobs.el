@@ -785,6 +785,16 @@ history, and running workers."
           (puthash file (cons stamp record) cache)
           record)))))
 
+(defun gptel-runner-jobs--observed (record)
+  "Project a dead worker as interrupted without modifying its RECORD."
+  (if (or (and (memq (plist-get record :phase) '(open closing))
+               (not (gptel-runner-invocation-live-p record)))
+          (and (eq (plist-get record :phase) 'starting)
+               (eq (gptel-runner-jobs--lock-owner-state
+                    (plist-get record :worker)) 'dead)))
+      (plist-put (copy-sequence record) :state 'interrupted)
+    record))
+
 (defun gptel-runner-invocation-list (&optional cache)
   "Return saved invocation manifests, newest first.
 An interrupted or corrupt manifest does not hide other invocations.
@@ -805,15 +815,7 @@ checked on every call."
                 (unless (numberp (plist-get record :created-at))
                   (error "Missing or invalid creation time"))
                 (when seen (puthash file t seen))
-                (when (or (and (memq (plist-get record :phase) '(open closing))
-                               (not (gptel-runner-invocation-live-p record)))
-                          (and (eq (plist-get record :phase) 'starting)
-                               (eq (gptel-runner-jobs--lock-owner-state
-                                    (plist-get record :worker)) 'dead)))
-                  ;; This is an inspection projection only; do not rewrite a
-                  ;; possibly live worker's files from the dashboard.
-                  (setq record (plist-put (copy-sequence record) :state 'interrupted)))
-                (push record records))
+                (push (gptel-runner-jobs--observed record) records))
             (error (message "Cannot read job history %s: %s"
                             entry (error-message-string err)))))))
     (when cache
@@ -1553,11 +1555,13 @@ Return the published manifest before any command can target this epoch."
       (unless published
         (gptel-runner-jobs--withdraw-start invocation lock)))))
 
-(defun gptel-runner-job-command (invocation operation &optional arguments)
+(defun gptel-runner-job-command (invocation operation &optional arguments check-state)
   "Send typed OPERATION with ARGUMENTS to INVOCATION or its ID.
 Return a queued receipt; inspect completion with
 `gptel-runner-job-command-status'.  A stopped invocation is restored only
 inside a newly launched worker, never inside the caller's Emacs.
+When CHECK-STATE is non-nil, verify the supplied invocation's state and
+ownership again under the command lock before submission.
 All worker commands, including the legacy `rerun' operation, act in
 place.  Use `gptel-runner-job-rerun' to launch a separate invocation.
 For `auto-approve-tools', pass :enabled t or nil, :run-epoch from the
@@ -1572,7 +1576,14 @@ pending and future tools across the entire live run."
         (gptel-runner-jobs--with-control-lock
          invocation
          (lambda ()
-           (setq invocation (gptel-runner-invocation-get (plist-get invocation :id)))
+           (let ((current (gptel-runner-invocation-get (plist-get invocation :id))))
+             (when (and check-state
+                        (cl-some (lambda (key)
+                                   (not (equal (plist-get current key)
+                                               (plist-get invocation key))))
+                                 '(:epoch :generation :state :forgotten-epoch)))
+               (user-error "Invocation changed, refresh before acting"))
+             (setq invocation current))
            (when (and (plist-get arguments :call-epoch)
                       (/= (plist-get arguments :call-epoch) (plist-get invocation :epoch)))
              (error "This call belongs to an earlier worker generation"))
@@ -1733,6 +1744,24 @@ Opaque runtime objects and circular references are represented by type."
           (puthash relative cached gptel-runner-jobs--exports))
         (list :chat relative :chat-format (cdr cached))))))
 
+(defun gptel-runner-jobs--node-tree (run node &optional role)
+  "Describe NODE and its children in RUN for read-only inspection.
+ROLE identifies the arm of a conditional or recovery container.  Never
+include executable properties, prompts or output values in the tree."
+  (let* ((props (gptel-runner-node-properties node))
+         (id (gptel-runner-node-id node))
+         (kind (gptel-runner-node-kind node)))
+    (list :node id :kind kind :role role
+          :state (gethash id (gptel-runner-run-node-states run) 'pending)
+          :agent (and (eq kind 'agent) (plist-get props :agent))
+          :children
+          (mapcar
+           (lambda (child)
+             (gptel-runner-jobs--node-tree
+              run child (cl-find-if (lambda (key) (eq child (plist-get props key)))
+                                    '(:then :else :body :catch :finally))))
+           (gptel-runner-node-children node)))))
+
 (defun gptel-runner-jobs--publish ()
   "Publish current worker inspection data and its compact manifest."
   (when gptel-runner-jobs--run
@@ -1820,6 +1849,8 @@ Opaque runtime objects and circular references are represented by type."
                           (cons :finished-at (gptel-runner-run-finished-at run))
                           (cons :heartbeat (float-time))
                           (cons :calls (append previous (nreverse calls)))
+                          (cons :tree (gptel-runner-jobs--node-tree
+                                       run (gptel-runner--source-root run)))
                           (cons :outputs (mapcar #'car outputs))
                           (cons :outputs-file "outputs.el")
                           (cons :nodes-file "nodes.el")
