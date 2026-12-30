@@ -70,6 +70,12 @@ nav .empty {padding:4px 12px}
 #job-count {margin-left:auto}
 #jobs-tab svg {color:var(--muted)}
 #new-run {width:calc(100% - 10px);margin:0 5px 12px}
+#follow-label {display:flex;align-items:center;gap:6px;padding:4px 8px 10px;cursor:pointer;font-size:13px}
+#follow {accent-color:var(--accent)}
+#receipts,#run-error {padding:0 var(--pad) 14px}
+#receipts {display:grid;gap:6px}
+#run-error {white-space:pre-wrap}
+#workspace-path {font:12px/1.5 var(--mono);font-weight:400}
 dialog {width:min(520px,92vw);padding:24px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 14px 40px #10163820}
 dialog::backdrop {background:#0d102566}
 dialog label {display:grid;gap:6px;margin-block:15px;font-weight:550}
@@ -90,7 +96,9 @@ main {min-width:0}
 #notice.error {background:color-mix(in srgb,var(--bad) 12%,var(--bg))}
 #notice button {background:transparent;border:0;padding:4px 7px}
 #map {background-color:color-mix(in srgb,var(--nav) 53%,var(--bg));border-block:1px solid var(--line)}
-.map-head {padding:16px var(--pad);gap:14px}
+.map-head {padding:16px var(--pad);display:flex;align-items:center;gap:14px}
+#summary {flex:1;min-width:0}
+#pipeline-toggle {flex:none}
 .map-head .row {gap:14px}
 .notice-link {font-size:12px;border-color:color-mix(in srgb,var(--alert) 38%,transparent);color:var(--alert);background-color:color-mix(in srgb,var(--alert) 10%,var(--bg))}
 #pan {overflow-x:auto;background-image:radial-gradient(color-mix(in srgb,var(--wire) 38%,transparent) 1px,transparent 1px);background-size:16px 16px}
@@ -135,6 +143,23 @@ main {min-width:0}
 #files {margin-bottom:15px}
 #files button[aria-pressed=true] {background:var(--tint);border-color:var(--accent)}
 #text {margin-top:18px;display:grid;gap:14px}
+#step-body,#text,#changes,#step-session,#queue {min-width:0}
+#step-session,#queue {display:grid;gap:10px}
+#step-session {margin-top:14px}
+#step-session textarea {min-height:72px}
+#queue:empty {display:none}
+#queue .queued {padding:10px;border-left:3px solid var(--accent);background:var(--nav)}
+#queue .queued p {white-space:pre-wrap;max-width:100%}
+#changes {margin-top:16px;display:grid;align-content:start;gap:10px}
+#changes pre {padding:0;max-height:58dvh}
+#changes pre>span {display:block;padding:0 10px;min-height:1.55em}
+#changes .add {background:color-mix(in srgb,var(--good) 12%,transparent)}
+#changes .remove {background:color-mix(in srgb,var(--bad) 12%,transparent)}
+#changes .hunk {color:var(--accent);background:var(--tint)}
+#changes .hunk button {margin:4px 6px 4px 0;padding:2px 6px;font-size:12px}
+@media(min-width:1050px) {
+  #step-body:has(#changes:not([hidden])) {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px;align-items:start}
+}
 pre {padding:15px 17px;border-radius:8px;border:1px solid var(--line);background:var(--nav);font:13px/1.65 var(--mono);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;max-height:46vh;overflow:auto}
 details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:8px}
 .error-text {color:var(--bad)}
@@ -171,14 +196,38 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
 }
 @media(max-width:850px) {
   #app {display:block}
-  aside {height:auto;position:static;border:0;border-bottom:1px solid var(--line);padding:15px}
-  .brand {padding:0 5px 12px;font-size:17px}
-  #narrow {display:block}
+  #app>aside {height:auto;position:static;border:0;border-bottom:1px solid var(--line);
+    padding:10px var(--pad);display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
+  #app>aside .brand {flex:auto;padding:0;font-size:17px}
+  #app>aside #new-run {width:auto;margin:0}
+  #app>aside #follow-label {padding-block:6px;min-height:36px}
+  #narrow {display:block;flex:1 0 54%;min-width:0;padding:0}
+  #picker {text-overflow:ellipsis;padding-inline-end:24px}
   #wide {display:none}
-  .title {padding-block:20px}
   .node {min-height:48px}
   .job {grid-template-columns:1fr 1fr}
   .job.label {display:none}
+}
+@media(max-width:850px),(max-height:600px) {
+  #app .title {padding-block:12px}
+  #run-title h1 {margin-block:4px;-webkit-line-clamp:2}
+  #map .map-head {padding-block:8px;gap:8px}
+  #summary,#summary .row {gap:4px 10px}
+  #summary h2 {font-size:15px}
+  #pan {max-height:max(170px,35dvh);overflow:auto}
+  #diagram {padding-block:10px 15px}
+  #track,#track.straight {min-height:112px}
+  #panels {gap:0 14px}
+  #panels button {padding-block:10px}
+  #run .inspector {padding-block:12px}
+  #text {margin-top:10px}
+  #text pre {max-height:65dvh}
+}
+@media(max-width:480px) {
+  :root {--pad:12px}
+  #panels {justify-content:space-between;gap:0 6px}
+  #panels button {font-size:12px}
+  #map .notice-link {padding:5px 8px}
 }
 @media(min-width:1600px) {
   .node .name {font-size:15px}
@@ -199,6 +248,9 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       <span class="state" id="connection">Syncing</span>
     </div>
     <button id="new-run" hidden>＋ Run workflow</button>
+    <label id="follow-label" title="Mirror agent navigation from the active Runner tab">
+      <input type="checkbox" id="follow">Follow agent
+    </label>
     <div id="wide">
       <button id="jobs-tab">
         <svg viewBox="0 0 20 20" fill="none" width="17" height="17" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="2" y="4" width="16" height="14" rx="3"/><path d="M6 2v4m8-4v4M2 9h16"/></svg>
@@ -214,8 +266,13 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     <div id="empty" class="placeholder"><h1>Loading runs…</h1></div>
     <section id="run" hidden>
       <div id="run-title" class="title"></div>
+      <p id="run-error" role="alert" class="error-text" hidden></p>
+      <div id="receipts" role="status" hidden></div>
       <div id="map">
-        <div class="spread map-head" id="summary"></div>
+        <div class="map-head">
+          <div class="spread" id="summary"></div>
+          <button id="pipeline-toggle" aria-controls="pan" hidden>Show graph</button>
+        </div>
         <div id="pan">
           <div id="diagram">
             <svg id="wires" aria-hidden="true"></svg>
@@ -227,7 +284,25 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       <div class="inspector">
         <div id="files" class="row" hidden></div>
         <div id="node-info"></div>
-        <div id="text"></div>
+        <div id="step-body">
+          <div>
+            <div id="text"></div>
+            <div id="step-session" hidden>
+              <div class="row"><button id="review-diff">Review changes</button><span class="small" id="step-status" role="status"></span></div>
+              <div id="queue"></div>
+              <div id="instruction" hidden>
+                <label for="draft" id="draft-label"></label>
+                <textarea id="draft" maxlength="4096" rows="2"></textarea>
+                <div class="row">
+                  <button class="solid" id="submit-draft"></button>
+                  <button id="stop-edit" hidden>Stop editing</button>
+                  <span class="small">Confirm in Emacs</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <section id="changes" aria-label="Workspace changes" hidden></section>
+        </div>
       </div>
     </section>
     <section id="jobs" hidden>
@@ -243,6 +318,8 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     <button id="close-launch" aria-label="Close workflow launcher">×</button>
   </div>
   <label>Workflow<select id="workflow"></select></label>
+  <label>Workspace<select id="workspace"></select><span id="workspace-path"></span></label>
+  <p id="access" class="small"></p>
   <label>Goal<textarea required rows="2" id="goal"></textarea></label>
   <div id="inputs"></div>
   <p id="launch-error" role="alert" class="error-text"></p>
@@ -252,6 +329,34 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
 </dialog>
 <script>
 "use strict";
+// Graph visibility is local to this view, even when following another tab.
+(() => {
+  const compact = matchMedia("(max-width:850px),(max-height:600px)");
+  const toggle = document.getElementById("pipeline-toggle");
+  const pan = document.getElementById("pan");
+  let expanded = false;
+  function layout() {
+    const focused = document.activeElement;
+    toggle.hidden = !compact.matches;
+    pan.hidden = compact.matches && !expanded;
+    toggle.setAttribute("aria-expanded", String(!pan.hidden));
+    toggle.textContent = pan.hidden ? "Show graph" : "Hide graph";
+    if (pan.hidden && pan.contains(focused)) toggle.focus({preventScroll:true});
+    if (!pan.hidden) {
+      const current = pan.querySelector('[aria-pressed="true"]');
+      if (current) {
+        if (toggle.hidden && focused === toggle) current.focus({preventScroll:true});
+        const view = pan.getBoundingClientRect(), node = current.getBoundingClientRect();
+        pan.scrollLeft += node.left-view.left+(node.width-view.width)/2;
+        pan.scrollTop += node.top-view.top+(node.height-view.height)/2;
+      }
+    }
+  }
+  toggle.onclick = () => { expanded = !expanded; layout(); };
+  compact.addEventListener("change", layout);
+  layout();
+})();
+
 (() => {
   const byId = id => document.getElementById(id);
   const el = (tag, cls, ...children) => {
@@ -284,12 +389,14 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       stroke:"currentColor","stroke-linecap":"round","stroke-linejoin":"round","stroke-width":1.8}));
     return span("mark",icon);
   }
-  const terminal = s => ["succeeded","failed","blocked","stalled","cancelled","skipped","interrupted"].includes(s);
+  const terminal = row => row.closed || ["succeeded","failed","blocked","stalled","cancelled",
+    "skipped","interrupted","startup-error","storage-error","worker-error"].includes(row.state);
   function tone(row) {
     if (row.attention || ["waiting-feedback","waiting-confirmation","paused"].includes(row.state)) return "block";
     if (row.state==="succeeded") return "ok";
     if (["cancelled","skipped"].includes(row.state)) return "off";
-    if (terminal(row.state)) return "fail";
+    if (terminal(row)) return "fail";
+    if (row.state==="launch-uncertain") return "block";
     if (["pending","queued","unknown"].includes(row.state) || !row.state) return "pending";
     return "busy";
   }
@@ -298,9 +405,9 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   const badge = row => span("state "+tone(row),status(row));
   const shortId = id => "#"+id.split("-").pop().slice(-9);
   const runName = r => r.goal || readable(r.workflow);
-  const elapsed = r => Math.max(0, (r.finished || Date.now()/1000)-r.started);
+  const elapsed = r => Math.max(0, (r.finished || (terminal(r) ? r.started : Date.now()/1000))-r.started);
   function duration(row) {
-    if(!row.started) return "";
+    if(!row.started || (!row.finished && terminal(row))) return "";
     const s = elapsed(row);
     if (s<1) return "<1s";
     if (s<60) return Math.floor(s)+"s";
@@ -309,7 +416,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   }
   function timeText(row) {
     const time=span("small",duration(row));
-    if(row.started && !row.finished && !terminal(row.state)) time.dataset.started=row.started;
+    if(row.started && !row.finished && !terminal(row)) time.dataset.started=row.started;
     return time;
   }
   function stamp(seconds) {
@@ -338,15 +445,61 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   let previousNavigation="", previousGraph="", previousJobs="", inspected="", inspecting=0;
   let currentRun=null,refreshVersion=0,refreshing=false,acting=false,viewUpdate;
   const rememberedNodes=new Map();
-  const state=()=>bridge.state.value || {};
+  const follow=byId("follow");
+  let tabView={};
+  const state=()=>tabView;
   const showingJobs=()=>state().view==="jobs";
   const activeJob=()=>jobs.find(j=>j.id===state().jobId) || jobs[0];
   const activeRun=()=>runs.find(r=>r.id===state().runId) || runs.find(r=>r.id===currentRun)
-    || runs.find(r=>r.attention) || runs.find(r=>!terminal(r.state)) || runs[0];
+    || runs.find(r=>r.attention) || runs.find(r=>!terminal(r)) || runs[0];
+  const receipts=new Map();
+  function trackReceipt(id,result) {
+    if(!result?.receipt) return;
+    const list=receipts.get(id) || [];
+    list.unshift({receipt:result.receipt,operation:result.operation || "command",status:"queued"});
+    receipts.set(id,list);
+    if(currentRun===id) showReceipts(id);
+  }
+  const pending=item=>["queued","processing"].includes(item.status);
+  function updateCommands() {
+    const queued=receipts.get(currentRun) || [];
+    document.querySelectorAll("[data-command]").forEach(button=>{
+      button.disabled=acting || queued.some(item=>pending(item) && item.operation===button.dataset.command);
+    });
+  }
+  function showReceipts(id) {
+    const box=byId("receipts"),items=receipts.get(id) || [];
+    box.hidden=!items.length;
+    updateCommands();
+    box.replaceChildren(...items.map(item=>{
+      const error=item.unavailable || item.error || "";
+      const hint=item.status==="indeterminate" ? " Check the run before retrying." : "";
+      return div(error || ["rejected","indeterminate"].includes(item.status) ? "error-text" : "small",
+        readable(item.operation)+" · "+readable(item.status)+(error?" — "+error:"")+hint);
+    }));
+  }
+  async function refreshReceipts(id) {
+    const list=receipts.get(id);
+    if(!list) return;
+    for (const item of list.filter(pending)) {
+      try {
+        const record=await bridge.call("runner.receipt",{id,receipt:item.receipt});
+        item.status=record.status;
+        item.error=record.error;
+        item.unavailable=null;
+      } catch(error) {
+        item.unavailable=error.message;
+      }
+    }
+    receipts.set(id,list.filter((item,index)=>index<3 || pending(item)));
+    if(currentRun===id) showReceipts(id);
+  }
   function actions(target,run,job=false) {
     const controls=div("row");
-    const captions={pause:"Pause run",resume:"Resume run",retry:"Retry run",chat:"Open chat ↗",
-      open:run ? (target.attention?"Review in Emacs ↗":"Open step ↗"):"Open in Emacs ↗",run:"Run now"};
+    const captions={pause:"Pause run",resume:"Resume run",retry:"Retry run",
+      chat:run?.source==="background"?"Open local copy ↗":"Open chat ↗",
+      open:!run?"Open in Emacs ↗":target.attention?"Review in Emacs ↗":
+        run.source==="background"?"Worker controls ↗":"Open step ↗",run:"Run now"};
     for (const action of target.actions || []) {
       const args=job ? {job:target.id,revision:target.revision}
         : {id:run?.id ?? target.id, revision:run?.revision ?? target.revision};
@@ -363,15 +516,16 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   async function perform(args) {
     if (acting) return;
     acting=true;
-    document.querySelectorAll("[data-command]").forEach(b=>b.disabled=true);
+    updateCommands();
     notify(["chat","open"].includes(args.action)?"Opening in Emacs…":"Confirm this action in Emacs.");
     try {
       const result=await bridge.call("runner.action",args);
-      notify(result.message || "Sent to Emacs.");
+      trackReceipt(args.id,result);
+      notify(result.receipt?"":result.message || "Sent to Emacs.");
       if(args.job && result.id) await showRun(result.id);
     } finally {
       acting=false;
-      document.querySelectorAll("[data-command]").forEach(b=>b.disabled=false);
+      updateCommands();
       await refresh();
     }
   }
@@ -379,11 +533,13 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   // The host limits this list to explicitly allowed workflows and rechecks
   // the definition and permission at launch. Never infer an input from code.
   const launcher=byId("launch"), workflow=byId("workflow");
-  let allowed=[];
+  const workspace=byId("workspace");
+  let allowed=[],launchTarget=null;
   async function loadWorkflows() {
     try {
-      const {workflows}=await bridge.call("runner.workflows",{});
+      const {workflows,defaultTarget}=await bridge.call("runner.workflows",{});
       if(launcher.open) return;
+      launchTarget??=defaultTarget;
       allowed=workflows || [];
       byId("new-run").hidden=!allowed.length;
     } catch (error) {
@@ -392,6 +548,13 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   }
   function chooseWorkflow() {
     const spec=allowed[workflow.selectedIndex];
+    const targets=spec.targets || [];
+    const fixed=new Set(targets.map(target=>target.workspace)).size===1;
+    const choices=fixed ? [targets.find(t=>t.id===launchTarget) || targets[0]] : targets;
+    workspace.replaceChildren(...choices.map(t=>new Option(t.workspace,t.id,false,t.id===launchTarget)));
+    workspace.hidden=fixed;
+    byId("workspace-path").textContent=workspace.selectedOptions[0]?.text || "";
+    byId("access").textContent=spec.writes ? "Workspace writes enabled" : "No workspace writes requested";
     const fields=(spec.inputs || []).map(key=>{
       const field=el("textarea");
       field.rows=2;
@@ -417,6 +580,10 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   byId("new-run").onclick=()=>prepareRun();
   byId("close-launch").onclick=()=>launcher.close();
   workflow.onchange=chooseWorkflow;
+  workspace.onchange=()=>{
+    launchTarget=workspace.value;
+    byId("workspace-path").textContent=workspace.selectedOptions[0].text;
+  };
   byId("start").onclick=async()=>{
     const goal=byId("goal").value.trim();
     if(!goal) { byId("goal").focus(); byId("launch-error").textContent="Enter a goal."; return; }
@@ -427,7 +594,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     acting=true;
     byId("launch-error").textContent="Confirm the launch in Emacs.";
     try {
-      const result=await bridge.call("runner.start",{workflow:workflow.value,goal,inputs});
+      const result=await bridge.call("runner.start",{workflow:workflow.value,goal,inputs,target:workspace.value});
       launcher.close();
       notify(result.message);
       await showRun(result.id);
@@ -437,6 +604,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     } finally {
       acting=false;
       controls.forEach(button=>button.disabled=false);
+      updateCommands();
     }
   };
   launcher.oncancel=event=>{if(acting) event.preventDefault();};
@@ -453,8 +621,8 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     runs.forEach((r,k)=>picker.add(new Option([shortId(r.id),runName(r),status(r)].join(" · "),
       String(k),false,!isJobs&&r.id===id)));
     for (const [area,label,rows] of [
-      ["active","Active runs",runs.filter(r=>!terminal(r.state))],
-      ["recent","History",runs.filter(r=>terminal(r.state))]
+      ["active","Active runs",runs.filter(r=>!terminal(r))],
+      ["recent","History",runs.filter(terminal)]
     ]) {
       const list=el("nav");
       list.setAttribute("aria-label",label);
@@ -596,9 +764,14 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     byId("run-title").replaceChildren(
       div("spread",div("row",badge(run),span("small",readable(run.source)),runId),
         actions(run)),headline,div("meta",span("",run.workflow),stamp(run.started),timeText(run)));
+    byId("run-error").hidden=!run.error;
+    byId("run-error").textContent=run.error || "";
+    showReceipts(run.id);
     const done=steps.filter(n=>n.state==="succeeded").length;
+    const skipped=steps.filter(n=>n.state==="skipped").length;
     const observed=run.root.kind==="observed";
-    const count=observed?"Time order only":done+" of "+steps.length+" complete";
+    const count=observed?"Time order only":done+" of "+(steps.length-skipped)+" complete"+
+      (skipped?" · "+skipped+" skipped":"");
     const summary=div("row",el("h2","",observed?"Observed calls":"Pipeline"),span("small",count));
     if(attention.length) {
       const next=attention[(attention.indexOf(selected)+1)%attention.length];
@@ -610,6 +783,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       const panel=byId("pan"),target=panel.querySelector('[aria-pressed="true"]');
       const p=panel.getBoundingClientRect(),t=target.getBoundingClientRect();
       if(t.right>p.right || t.left<p.left) panel.scrollLeft+=t.left-p.left+(t.width-p.width)/2;
+      if(t.bottom>p.bottom || t.top<p.top) panel.scrollTop+=t.top-p.top+(t.height-p.height)/2;
     }
     const files=run.artifacts || [];
     const panels=[["step","Step"],["result",run.state==="succeeded"?"Final result":"Latest output"],
@@ -691,15 +865,15 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
           : el("pre","",data.text || "(Empty file)"));
         if(data.truncated) parts.push(el("p","empty","Preview shortened. Open in Emacs for the complete file."));
       }
-      if(data.error) parts.push(el("pre","error-text",data.error));
+      if(data.error && data.error!==run.error) parts.push(el("pre","error-text",data.error));
       if(data.result) parts.push(el("pre","",data.result));
       if(data.prompt) {
         const prompt=el("details","",el("summary","","Prompt"),el("pre","",data.prompt));
         prompt.open=!parts.length;
         parts.push(prompt);
       }
-      if(!parts.length) parts.push(el("p","empty",item.attention ?
-        "Your input is needed in Emacs." : terminal(item.state) ?
+      if(!parts.length && !run.error) parts.push(el("p","empty",item.attention ?
+        "Your input is needed in Emacs." : terminal(item) ?
         "No text result available." : "No output yet."));
       box.replaceChildren(...parts);
     } catch(error) {
@@ -804,6 +978,9 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
         currentRun=row.id;
         detail=result;
         renderRun(detail);
+        renderSession(detail,selected,currentPanel());
+        await refreshReceipts(row.id);
+        if(version!==refreshVersion) return;
       }
       connection.className="state ok";
       connection.textContent="Live";
@@ -821,45 +998,220 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       return error;
     } finally { if(version===refreshVersion) refreshing=false; }
   }
-  async function showRun(id) {
-    await bridge.state.patch({view:"runs",runId:id,nodeId:rememberedNodes.get(id) || null,panel:"step",artifact:null});
+  // Drafts, review previews and editing selection belong to this window.
+  const drafts=new Map(),sessionBox=byId("step-session"),changes=byId("changes");
+  const draft=byId("draft"),submit=byId("submit-draft"),endEdit=byId("stop-edit");
+  const statusLine=byId("step-status"),reviewButton=byId("review-diff");
+  let step=null,editing=null,queueKey="",sessionSequence=0;
+  // Keep the draft across tool and retry transitions. The host still checks
+  // the exact state and generation on every send, including after approval.
+  const draftKey=()=>JSON.stringify([step.key,step.call,step.mode,editing]);
+  const expired=()=>editing && !step.queue.some(item=>item.id===editing);
+  function updateSubmit() {
+    submit.disabled=acting || !step?.mode || expired() || !draft.value.trim();
+  }
+  function composer() {
+    const feedback=step.mode==="feedback";
+    byId("instruction").hidden=!step.mode;
+    byId("draft-label").textContent=editing ? "Edit queued instruction" :
+      (feedback?"Feedback for ":"Next instruction for ")+step.label;
+    endEdit.hidden=!editing;
+    submit.textContent=editing?"Update instruction":feedback?"Send feedback":"Queue instruction";
+    draft.value=drafts.get(draftKey()) || "";
+    updateSubmit();
+  }
+  draft.oninput=()=>{
+    if(!step) return;
+    drafts.set(draftKey(),draft.value);
+    updateSubmit();
+  };
+  endEdit.onclick=()=>{ editing=null; composer(); draft.focus(); };
+  async function sendInstruction(operation,message=null) {
+    if(acting || !step?.mode || (operation==="edit" && expired())) return;
+    const saved=step, key=draftKey(), value=draft.value;
+    const args={id:saved.id,node:saved.node,revision:saved.revision,target:saved.target,operation};
+    if(message) args.message=message;
+    if(operation!=="cancel") args.text=value;
+    acting=true;
+    updateCommands();
+    submit.disabled=true;
+    statusLine.textContent="Confirm in Emacs…";
+    try {
+      const result=await bridge.call("runner.message",args);
+      trackReceipt(saved.id,result);
+      if(operation!=="cancel" && drafts.get(key)===value) drafts.delete(key);
+      if(step?.key===saved.key && saved.call===step.call) {
+        statusLine.textContent=result.message;
+        if(editing===message && draft.value===value && (operation==="edit" || operation==="cancel")) {
+          drafts.delete(key);
+          editing=null;
+        }
+        composer();
+      }
+    } catch(error) {
+      if(step?.key===saved.key) statusLine.textContent=error.message;
+      else report(error);
+    } finally {
+      acting=false;
+      updateCommands();
+      updateSubmit();
+      await refresh();
+    }
+  }
+  submit.onclick=()=>sendInstruction(editing?"edit":step.mode,editing);
+  function renderQueue(messages) {
+    const key=JSON.stringify(messages);
+    if(key===queueKey) return;
+    queueKey=key;
+    if(expired()) {
+      statusLine.textContent="This instruction left the queue. Copy any edits you need before you stop editing.";
+      updateSubmit();
+    }
+    byId("queue").replaceChildren(...messages.map(item=>{
+      const edit=button("",()=>{
+        if(acting) return;
+        editing=item.id;
+        if(!drafts.has(draftKey())) drafts.set(draftKey(),item.text);
+        composer();
+        draft.focus();
+      },"Edit");
+      edit.disabled=!item.editable;
+      return div("queued",div("spread",span("small","Queued for next request"),
+        div("row",edit,button("",()=>sendInstruction("cancel",item.id),"Cancel"))),
+        el("p","",item.text));
+    }));
+  }
+  function showChanges(result) {
+    const close=button("",()=>{changes.hidden=true;reviewButton.textContent="Review changes";},"Close");
+    const preview=el("pre");
+    let path="";
+    for (const line of result.diff.split("\n")) {
+      if(line.startsWith("diff --git ")) path="";
+      if(!path && line.startsWith("--- ")) path=line.slice(4).replace(/^a\//,"");
+      const hunk=line.match(/^@@ -[0-9,]+ \+[0-9,]+ @@/);
+      const row=span(hunk?"hunk":line.startsWith("+")?"add":line.startsWith("-")?"remove":"",line);
+      if(hunk && step.mode) {
+        const reference=path+" "+hunk[0];
+        row.prepend(button("",()=>{
+          const text=(draft.value?draft.value+"\n":"")+reference+" ";
+          if(text.length>draft.maxLength) throw Error("The draft is full.");
+          draft.value=text;
+          draft.oninput();
+          draft.focus();
+        },"Comment"));
+      }
+      preview.append(row);
+    }
+    changes.replaceChildren(div("spread",el("h3","","Workspace changes"),close),
+      span("small",result.workspace),span("small","Tracked files against HEAD · Includes pre-existing edits"),
+      result.diff?preview:el("p","empty","No tracked changes."));
+    if(result.truncated) changes.append(span("small","Preview shortened. Review the full changes in Emacs."));
+    changes.hidden=false;
+    reviewButton.textContent="Refresh changes";
+  }
+  reviewButton.onclick=async()=>{
+    if(acting || !step) return;
+    const {id,node,revision,target,key}=step;
+    acting=reviewButton.disabled=true;
+    updateCommands();
+    statusLine.textContent="Confirm in Emacs…";
+    try {
+      const result=await bridge.call("runner.changes",{id,node,revision,target});
+      if(key===step?.key && target===step.target) {statusLine.textContent="";showChanges(result);}
+    } catch(error) {
+      if(key===step?.key) statusLine.textContent=error.message;
+    } finally { acting=reviewButton.disabled=false;updateCommands();updateSubmit(); }
+  };
+  async function renderSession(run,selected,pane) {
+    const sequence=++sessionSequence;
+    const key=JSON.stringify([run.id,selected?.id,selected?.iteration,selected?.started]);
+    if(step?.key!==key || pane!=="step" || !selected?.actions?.length) {
+      step=null;
+      sessionBox.hidden=changes.hidden=true;
+      changes.replaceChildren();
+      statusLine.textContent="";
+      reviewButton.textContent="Review changes";
+      editing=null;
+      queueKey="";
+    }
+    if(pane!=="step" || !selected?.actions?.length) return;
+    const args={id:run.id,node:selected.id,revision:run.revision};
+    try {
+      const data=await bridge.call("runner.session",args);
+      if(sequence!==sessionSequence) return;
+      const changed=data.call!==step?.call || data.mode!==step?.mode;
+      step={...args,...data,key,label:nameOf(selected)};
+      sessionBox.hidden=false;
+      if(changed) {
+        queueKey="";
+        editing=null;
+        composer();
+        changes.hidden=true;
+        reviewButton.textContent="Review changes";
+      }
+      renderQueue(data.queue);
+    } catch(error) {
+      if(sequence===sessionSequence) {
+        step=null;
+        sessionBox.hidden=changes.hidden=true;
+        report(error);
+      }
+    }
+  }
+
+  // The host chooses one active tab for agent actions. Only agent navigation
+  // is broadcast to other tabs. Local clicks never move another reader.
+  function displayView(view) {
+    tabView=view;
+    return viewUpdate=refresh();
+  }
+  async function navigate(view,agent) {
+    if(agent) {
+      await bridge.state.patch(view);
+      if(follow.checked && tabView.view===view.view &&
+         Object.keys(view).every(key=>tabView[key]===view[key])) return viewUpdate;
+    } else follow.checked=false;
+    return displayView({...tabView,...view});
+  }
+  async function showRun(id,agent=false) {
+    await navigate({view:"runs",runId:id,nodeId:rememberedNodes.get(id) || null,panel:"step",artifact:null},agent);
     return {id};
   }
-  async function selectRun({id}) {
+  async function selectRun({id},agent=false) {
     if(!runs.some(r=>r.id===id)) throw new Error("Run is no longer available.");
-    return showRun(id);
+    return showRun(id,agent);
   }
-  async function selectNode({id,node}) {
+  async function selectNode({id,node},agent=false) {
     const target=id===detail?.id ? detail : await bridge.call("runner.detail",{id});
     if(!leaves(target.root).some(n=>n.id===node)) throw new Error("Unknown step.");
     rememberedNodes.set(id,node);
-    await bridge.state.patch({view:"runs",runId:id,nodeId:node,panel:"step",artifact:null});
+    await navigate({view:"runs",runId:id,nodeId:node,panel:"step",artifact:null},agent);
     return {id,node};
   }
-  async function selectPanel({id,panel,artifact=null}) {
+  async function selectPanel({id,panel,artifact=null},agent=false) {
     if(!["result","step","artifacts"].includes(panel)) throw new Error("Unknown inspection panel.");
     const target=id===detail?.id ? detail : await bridge.call("runner.detail",{id});
     if(artifact && (panel!=="artifacts" || !target.artifacts?.some(f=>f.id===artifact)))
       throw new Error("Unknown artifact.");
     if(panel==="artifacts" && !artifact) artifact=target.artifacts?.[0]?.id || null;
-    await bridge.state.patch({view:"runs",runId:id,panel,artifact,
-      nodeId:id===detail?.id ? selected?.id : rememberedNodes.get(id) || null});
+    await navigate({view:"runs",runId:id,panel,artifact,
+      nodeId:id===detail?.id ? selected?.id : rememberedNodes.get(id) || null},agent);
     return {id,panel,artifact};
   }
-  async function selectJob({id}) {
+  async function selectJob({id},agent=false) {
     if(!jobs.some(j=>j.id===id)) throw new Error("Job is no longer registered.");
-    await bridge.state.patch({view:"jobs",jobId:id});
+    await navigate({view:"jobs",jobId:id},agent);
     return {id};
   }
-  async function showJobs() {
-    await bridge.state.patch({view:"jobs"});
+  async function showJobs(agent=false) {
+    await navigate({view:"jobs",jobId:activeJob()?.id || null},agent);
     return {view:"jobs"};
   }
-  bridge.action("view.selectRun","Show one run using {id} from runner.snapshot.",selectRun);
-  bridge.action("view.selectNode","Show a step using {id, node} with run ID and leaf ID.",selectNode);
-  bridge.action("view.selectPanel","Show {id, panel, artifact?} for a run. Panel is step, result or artifacts. Optional artifact ID selects a preview.",selectPanel);
-  bridge.action("view.selectJob","Show the schedule and history for a job using {id}.",selectJob);
-  bridge.action("view.showJobs","Open the list of registered jobs.",showJobs);
+  bridge.action("view.selectRun","Show one run using {id} from runner.snapshot.",args=>selectRun(args,true));
+  bridge.action("view.selectNode","Show a step using {id, node} with run ID and leaf ID.",args=>selectNode(args,true));
+  bridge.action("view.selectPanel","Show {id, panel, artifact?} for a run. Panel is step, result or artifacts. Optional artifact ID selects a preview.",args=>selectPanel(args,true));
+  bridge.action("view.selectJob","Show the schedule and history for a job using {id}.",args=>selectJob(args,true));
+  bridge.action("view.showJobs","Open the list of registered jobs.",()=>showJobs(true));
   bridge.action("view.prepareRun","Open the launch form with optional {name,goal,inputs}.",prepareRun);
   bridge.action("view.inspect","Read the displayed run, step or job ID.",async()=>{
     // A state patch can complete while the new selection is still loading.
@@ -875,7 +1227,12 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     await loadWorkflows();
     return {runs:runs.length,jobs:jobs.length};
   });
-  bridge.state.watch(()=>{viewUpdate=refresh();});
+  bridge.state.watch(view=>{if(follow.checked && view?.view) displayView(view);});
+  follow.onchange=()=>{
+    const shared=bridge.state.value;
+    if(follow.checked && shared?.view) displayView(shared);
+  };
+  displayView({});
   loadWorkflows();
   document.addEventListener("visibilitychange",()=>{if(!document.hidden) {refresh(); loadWorkflows();}});
   setInterval(()=>{

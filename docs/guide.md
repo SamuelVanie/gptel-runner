@@ -51,13 +51,45 @@ emacs -Q --eval '(setq load-prefer-newer t)' \
 ![Two simultaneous runs with the selected pipeline at its review step](media/browser-active-runs.png)
 
 Select a run in the sidebar, then a step in its graph. The graph includes
-pending and skipped branches. Older background runs with no saved graph
+pending and skipped branches. Progress counts the selected branches and
+lists skipped steps separately. The graph scrolls to the newly selected
+step when it falls outside the visible area. Older background runs with no saved graph
 show observed calls in time order. Repeated steps show their latest call.
 Use **Final result** for the last call's output on a successful run,
 **Latest output** for other states and **Artifacts** to inspect
 published files, including earlier versions. Text fields show up to 16,384
 characters and artifact previews read up to 32 KiB. Open larger records,
 binary artifacts, chats and pending approvals in Emacs.
+Narrow or short windows start with the graph collapsed. Toggle **Show
+graph** and **Hide graph** as you resize the window.
+
+On the **Step** tab, **Queue instruction** steers a running gptel agent
+at its next model request, after pending tools and approvals. Use **Edit**
+or **Cancel** while the instruction is still pending. For a paused agent
+awaiting review, use **Send feedback**. Each send, edit and cancellation
+requires confirmation in Emacs. Drafts stay in this tab while you switch
+steps. Reloading the tab discards unsent drafts. In Emacs use `? S` to
+steer and `? E` to edit or remove a pending instruction.
+
+**Review changes** asks in Emacs before showing the current tracked Git
+diff against HEAD under the step's local workspace. This includes
+pre-existing edits and omits untracked files. It is a live workspace
+preview, even for an old run. Use **Refresh changes** to fetch it again.
+On steps accepting instructions, **Comment** adds a file and hunk
+reference to the draft for you to edit before sending. The preview
+shows up to 65,536 characters. These actions belong to the dedicated
+Runner dashboard. Connecting a generated app to Runner does not add them.
+
+Open two tabs to inspect different runs side by side. Each tab keeps its
+own selection. When an attached agent requests a view change, the active
+tab receives the request. Turn on **Follow agent** in another tab to
+mirror the agent's selections there too. Selecting a run, step, panel or
+job yourself turns off following in that tab.
+
+On background steps, **Worker controls** or **Review in Emacs** opens the
+live worker panel. For a step waiting for feedback, use **Send feedback**
+or **Accept response** there. **Open local copy** opens a separate chat
+in Emacs. Replies in that copy stay local.
 
 ![Parallel research branches feeding four review steps and a final release brief](media/browser-dashboard.png)
 
@@ -71,15 +103,29 @@ and the input keys it accepts. For example, a workflow named
 ```
 
 Each workflow launch takes a goal and named string inputs. Only list
-trusted workflows that handle untrusted input safely. A workflow uses its
-configured workspace or the directory where you opened the dashboard.
+trusted workflows that handle untrusted input safely. The launch form
+shows the workspace and whether the workflow declares writes.
+Open the dashboard from a project buffer or use
+`C-u M-x gptel-runner-show-canvas` to choose a directory. The new tab
+defaults to that directory. Existing tabs keep their selection. The
+workspace menu only offers directories opened in Emacs during this
+dashboard session. An absolute workflow workspace overrides that choice.
+Relative workspaces resolve against the selected directory.
 The launch restores normal tool confirmations. Launch, pause, resume,
 retry and opening artifact files require confirmation in Emacs. Background
-commands queue with the worker and changes appear on refresh.
+commands show receipts below the run title. **Queued** and **Processing**
+mean the worker has yet to confirm the outcome. **Applied** confirms the
+action. For steering, this means the worker accepted the instruction
+into its queue. **Rejected** shows the reason. For **Indeterminate**, check the
+worker before retrying because the action may already have taken effect.
+The dashboard shows recent receipts for actions in this tab. The Emacs
+worker menu keeps the complete history under `? h`. Failed launches and
+worker errors appear under **History** with their recorded reason.
 
 To let an agent work on this dashboard with you, enable canvas tools in a
 gptel chat and run `M-x gptel-agent-canvas-attach-runner` there. For a
 separate generated app, use `M-x gptel-agent-canvas-connect-runner`.
+A connected generated app keeps its original launch directory.
 A grant exposes all visible runs, saved jobs, prompts, results and
 published artifacts. Keep the local URL private. Closing a tab leaves
 the app available. Use `M-x gptel-canvas-stop` to revoke its URL and

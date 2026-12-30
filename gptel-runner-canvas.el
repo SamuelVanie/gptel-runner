@@ -12,6 +12,7 @@
 ;;; Code:
 
 (require 'gptel-runner)
+(require 'gptel-runner-canvas-session)
 
 (declare-function gptel-canvas-available-p "gptel-canvas")
 (declare-function gptel-canvas-get "gptel-canvas")
@@ -24,7 +25,8 @@ Each entry lists a workflow symbol followed by allowed string input keys
 as symbols.  For example, ((implement-ticket ticket title)).  All launches
 require confirmation in Emacs.  Only include trusted workflows that handle
 untrusted data as inputs.  Workflows use their configured workspace or the
-directory in effect when the actions were attached."
+directory selected in Emacs when the dashboard was opened.  Generated
+apps use the directory in effect when the actions were attached."
   :group 'gptel-runner
   :type '(repeat (cons (symbol :tag "Workflow") (repeat (symbol :tag "Input")))))
 
@@ -34,6 +36,9 @@ directory in effect when the actions were attached."
 
 (defvar gptel-runner-canvas--app nil
   "Trusted dashboard returned by the canvas host.")
+
+(defvar gptel-runner-canvas--directories nil
+  "Opaque IDs and launch directories opened in this dashboard, newest first.")
 
 (defun gptel-runner-canvas--text (value &optional max)
   "Format VALUE as plain text up to MAX characters."
@@ -52,6 +57,7 @@ directory in effect when the actions were attached."
   (list :local call :id (gptel-runner-call-id call)
         :node (gptel-runner-node-id (gptel-runner-call-node call))
         :state (gptel-runner-call-state call)
+        :feedback-active (plist-get (gptel-runner-call-driver-data call) :feedback-active)
         :started-at (gptel-runner-call-started-at call)
         :finished-at (gptel-runner-call-finished-at call)
         :attempts (gptel-runner-call-request-attempt call)
@@ -103,7 +109,9 @@ directory in effect when the actions were attached."
   (if (and call (eq (plist-get run :state) 'running)
            (equal (plist-get run :epoch) (plist-get call :epoch))
            (not (gptel-runner--terminal-p (plist-get call :state))))
-      (max (if (memq (plist-get call :state) '(waiting-feedback waiting-confirmation))
+      (max (if (or (eq (plist-get call :state) 'waiting-confirmation)
+                   (and (eq (plist-get call :state) 'waiting-feedback)
+                        (not (plist-get call :feedback-active))))
                1 0)
            (length (if-let* ((local (plist-get call :local)))
                        (gptel-runner-gptel-pending-interactions local)
@@ -128,6 +136,7 @@ directory in effect when the actions were attached."
       (job . ,(or (plist-get run :job-id) :null))
       (goal . ,(if goal (gptel-runner-canvas--text goal 500) ""))
       (state . ,(symbol-name (plist-get run :state)))
+      (closed . ,(if (eq (plist-get run :phase) 'closed) t :false))
       (started . ,(or (plist-get run :started-at) (plist-get run :created-at) :null))
       (finished . ,(or (plist-get run :finished-at) :null))
       (attention . ,(cl-loop for call in (plist-get run :calls)
@@ -212,9 +221,13 @@ directory in effect when the actions were attached."
       (label . ,(format "%s" id))
       (kind . ,(symbol-name (or (plist-get node :kind) 'agent)))
       (role . ,(if role (substring (symbol-name role) 1) :null))
-      (state . ,(symbol-name (if (and (eq state 'running) call
-                                      (not (gptel-runner--terminal-p (plist-get call :state))))
-                                 (plist-get call :state) state)))
+      (state . ,(symbol-name
+                 (cond ((and (plist-get call :feedback-active)
+                             (eq (plist-get call :state) 'waiting-feedback)) 'revising)
+                       ((and (eq state 'running) call
+                             (not (gptel-runner--terminal-p (plist-get call :state))))
+                        (plist-get call :state))
+                       (t state))))
       (agent . ,(if agent (format "%s" agent) :null))
       (attention . ,(gptel-runner-canvas--attention run call))
       (started . ,(or (plist-get call :started-at) :null))
@@ -253,6 +266,8 @@ directory in effect when the actions were attached."
          (tree (gptel-runner-canvas--tree run))
          (calls (gptel-runner-canvas--calls run)))
     `((root . ,(gptel-runner-canvas--node run calls tree))
+      (error . ,(if-let* ((failure (plist-get run :error)))
+                    (gptel-runner-canvas--text failure 2048) ""))
       (artifacts . ,(gptel-runner-canvas--artifacts run))
       ,@(gptel-runner-canvas--summary run))))
 
@@ -269,7 +284,10 @@ directory in effect when the actions were attached."
                         '(:result "Large record. Inspect the full result in Emacs."))
                        (t (gptel-runner-invocation-call run call)))))
     `((result . ,(gptel-runner-canvas--text (or (plist-get record :result) "")))
-      (error . ,(gptel-runner-canvas--text (or (plist-get record :error) "")))
+      (error . ,(gptel-runner-canvas--text
+                 (or (plist-get record :error)
+                     (and (memq (alist-get 'node args) '(nil :null)) (plist-get run :error))
+                     "")))
       (prompt . ,(gptel-runner-canvas--text (or (plist-get record :prompt) ""))))))
 
 (defun gptel-runner-canvas--open (run call chat)
@@ -292,8 +310,10 @@ directory in effect when the actions were attached."
     (let ((target (if call (list 'background-call (plist-get run :id)
                                  (plist-get call :epoch) (plist-get call :id))
                     (list 'background-run (plist-get run :id)))))
-      (if chat (gptel-runner-background-transcript (gptel-runner-jobs-ui--selection target))
-        (gptel-runner-background-visit target t))))
+      (cond
+       (chat (gptel-runner-background-transcript (gptel-runner-jobs-ui--selection target)))
+       (call (gptel-runner-background-open target))
+       (t (gptel-runner-background-visit target t)))))
   '((message . "Opened in Emacs")))
 
 (defun gptel-runner-canvas--confirm (prompt)
@@ -368,7 +388,23 @@ directory in effect when the actions were attached."
                             (_ (user-error "Invalid command"))))
            (receipt (gptel-runner-job-command run operation nil t)))
       `((message . ,(format "Worker command %s: %s" action (plist-get receipt :status)))
+        (operation . ,action)
         (receipt . ,(plist-get receipt :id))))))
+
+(defun gptel-runner-canvas--receipt (_app args)
+  "Read one worker receipt for the visible background run in ARGS."
+  (let* ((run (gptel-runner-canvas--resolve args))
+         (id (alist-get 'receipt args))
+         (item (and (not (plist-get run :local))
+                    (stringp id)
+                    (ignore-errors (gptel-runner-job-command-status run id)))))
+    (unless (and item (equal id (plist-get item :id))
+                 (equal (plist-get run :id) (plist-get item :invocation)))
+      (user-error "Command receipt unavailable for this run"))
+    `((operation . ,(symbol-name (plist-get item :operation)))
+      (status . ,(symbol-name (plist-get item :status)))
+      (error . ,(if-let* ((reason (plist-get item :error)))
+                    (gptel-runner-canvas--text reason 1024) "")))))
 
 (defun gptel-runner-canvas--action (_app args)
   "Dispatch the named operation in ARGS after checking state and permissions."
@@ -398,18 +434,45 @@ directory in effect when the actions were attached."
           (gptel-runner-canvas--control run action))
          (t (user-error "Unavailable Runner action")))))))
 
-(defun gptel-runner-canvas--workflows (_app _args)
-  "List the currently registered, explicitly permitted workflows."
-  `((workflows .
-     ,(vconcat
-       (cl-loop for (name . keys) in gptel-runner-canvas-workflows
-                when (gethash name gptel-runner--workflows)
-                collect `((name . ,(symbol-name name))
-                          (inputs . ,(vconcat (mapcar #'symbol-name keys)))))))))
+(defun gptel-runner-canvas--workspace (definition directory)
+  "Resolve DEFINITION's workspace relative to the selected DIRECTORY."
+  (let ((workspace (plist-get (gptel-runner-workflow-options definition) :workspace)))
+    (file-name-as-directory (expand-file-name (or workspace directory) directory))))
 
-(defun gptel-runner-canvas--start (directory _app args)
-  "Launch a registered workflow in DIRECTORY with validated inputs from ARGS."
-  (let* ((default-directory directory)
+(defun gptel-runner-canvas--launch-options (definition targets)
+  "Describe effective workspaces for DEFINITION at dashboard TARGETS."
+  (when targets
+    (let ((writes (gptel-runner--node-writable-p (gptel-runner-workflow-root definition)))
+          (choices (cl-loop for (id . dir) in targets
+                            collect `((id . ,id)
+                                      (workspace . ,(gptel-runner-canvas--workspace
+                                                     definition dir))))))
+      `((writes . ,(if writes t :false)) (targets . ,(vconcat choices))))))
+
+(defun gptel-runner-canvas--workflows (app _args)
+  "List the explicitly permitted workflows and launch choices for APP."
+  (let ((targets (and (gptel-runner-canvas-app-p app) gptel-runner-canvas--directories)))
+    `((workflows .
+       ,(vconcat
+         (cl-loop for (name . keys) in gptel-runner-canvas-workflows
+                  for definition = (gethash name gptel-runner--workflows)
+                  when definition
+                  collect
+                  `((name . ,(symbol-name name))
+                    (inputs . ,(vconcat (mapcar #'symbol-name keys)))
+                    ,@(gptel-runner-canvas--launch-options definition targets)))))
+      ,@(when targets `((defaultTarget . ,(caar targets)))))))
+
+(defun gptel-runner-canvas--start (directory app args)
+  "Launch a registered workflow for APP from DIRECTORY and validated ARGS.
+Only the built-in dashboard can select among Emacs-provided launch targets."
+  (let* ((targets (and (gptel-runner-canvas-app-p app) gptel-runner-canvas--directories))
+         (directory (cond ((assq 'target args)
+                           (or (cdr (assoc (alist-get 'target args) targets))
+                               (user-error "Unknown launch target, reopen the form")))
+                          (targets (cdar targets))
+                          (t directory)))
+         (default-directory directory)
          (requested (alist-get 'workflow args))
          (entry (cl-find requested gptel-runner-canvas-workflows
                          :key (lambda (item) (symbol-name (car item))) :test #'equal))
@@ -419,24 +482,24 @@ directory in effect when the actions were attached."
          (goal (alist-get 'goal args)))
     (unless definition (user-error "Workflow unavailable to this canvas"))
     (unless (and (stringp goal) (not (string-blank-p goal))
-                 (cl-every (lambda (arg) (memq (car arg) '(workflow goal inputs))) args)
+                 (cl-every (lambda (arg) (memq (car arg) '(workflow goal inputs target))) args)
                  (proper-list-p inputs)
                  (cl-every (lambda (item) (and (consp item) (memq (car item) (cdr entry))
                                                (stringp (cdr item))))
                            inputs))
       (user-error "Expected a goal and named string inputs from runner.workflows"))
     (let* ((writes (gptel-runner--node-writable-p (gptel-runner-workflow-root definition)))
-           (workspace (or (plist-get (gptel-runner-workflow-options definition) :workspace)
-                          directory))
+           (workspace (gptel-runner-canvas--workspace definition directory))
            (print-length nil) (print-level nil) (print-escape-newlines t)
            (print-escape-control-characters t))
       (gptel-runner-canvas--confirm
        (format "Start %s%s in %S with goal %S and inputs %S?"
                name (if writes " with writes enabled" "") workspace goal inputs))
       (unless (and (equal entry (assq name gptel-runner-canvas-workflows))
+                   (or (not targets) (gptel-runner-canvas-app-p app))
                    (eq definition (gethash name gptel-runner--workflows)))
         (user-error "Workflow changed while awaiting confirmation"))
-      (let ((run (gptel-runner-start definition :goal goal :inputs inputs
+      (let ((run (gptel-runner-start definition :goal goal :inputs inputs :workspace workspace
                                      :allow-writes writes :allow-unconfirmed-tools nil
                                      :auto-approve-tools nil)))
         `((id . ,(concat "local:" (gptel-runner-run-id run)))
@@ -463,27 +526,39 @@ confirmation in Emacs.  No operation grants tool approvals."
   (and app (eq app gptel-runner-canvas--app)
        (eq app (gptel-canvas-get "runner"))))
 
-(defun gptel-runner-canvas-app ()
-  "Return the dedicated browser dashboard, creating it on first use."
+(defun gptel-runner-canvas-app (&optional directory)
+  "Return the dedicated browser dashboard, registering DIRECTORY for launches.
+DIRECTORY defaults to the current buffer's directory."
   (unless (and (require 'gptel-canvas nil t) (gptel-canvas-available-p))
     (user-error "Install and enable gptel-canvas to use the browser dashboard"))
-  (let ((app (gptel-canvas-get "runner")))
+  (let ((app (gptel-canvas-get "runner"))
+        (directory (file-name-as-directory (expand-file-name (or directory default-directory)))))
     (when (and app (not (gptel-runner-canvas-app-p app)))
       (user-error "A different canvas already uses the reserved Runner identifier"))
-    (or app
-        (setq gptel-runner-canvas--app
-              (gptel-canvas-create
-               :id "runner" :title "Runner"
-               :html (with-temp-buffer
-                       (insert-file-contents gptel-runner-canvas--html)
-                       (buffer-string))
-               :actions (gptel-runner-canvas-actions))))))
+    (unless app
+      (setq gptel-runner-canvas--app
+            (gptel-canvas-create
+             :id "runner" :title "Runner"
+             :html (with-temp-buffer
+                     (insert-file-contents gptel-runner-canvas--html)
+                     (buffer-string))
+             :actions (append (gptel-runner-canvas-actions)
+                              '(("runner.receipt" . gptel-runner-canvas--receipt))
+                              (gptel-runner-canvas-session-actions)))
+            gptel-runner-canvas--directories nil))
+    (let ((target (or (rassoc directory gptel-runner-canvas--directories)
+                      (cons (gptel-runner-jobs--id) directory))))
+      (setq gptel-runner-canvas--directories
+            (cons target (delq target gptel-runner-canvas--directories))))
+    gptel-runner-canvas--app))
 
 ;;;###autoload
-(defun gptel-runner-show-canvas ()
-  "Open the independent Runner dashboard in a browser."
-  (interactive)
-  (let ((app (gptel-runner-canvas-app)))
+(defun gptel-runner-show-canvas (&optional directory)
+  "Open the Runner dashboard with DIRECTORY as the default launch target.
+Use the current directory or, with a prefix argument, prompt for one."
+  (interactive (list (and current-prefix-arg
+                          (read-directory-name "Runner workspace: " nil nil t))))
+  (let ((app (gptel-runner-canvas-app directory)))
     (gptel-canvas-open app)))
 
 (provide 'gptel-runner-canvas)
