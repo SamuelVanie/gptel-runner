@@ -268,18 +268,11 @@ and its predecessor.  Use independent read-only buffers for the snapshots."
   "Build a self-contained, read-only viewer for publication ITEM in SOURCE.
 Use a sandboxed subdocument without permissions for published HTML.  Only
 the trusted wrapper can call back into Emacs, to visit its fixed PRODUCER."
-  (let* ((file (gptel-runner-artifact-file source item))
-         (directory (expand-file-name "artifacts/" (gptel-runner--artifact-root source)))
-         (type (gptel-runner-artifacts--media item)))
+  (let ((file (gptel-runner-artifact-file source item))
+        (type (gptel-runner-artifacts--media item)))
     (unless (member type '("text/html" "image/png" "image/jpeg" "image/gif"
                           "image/webp" "image/svg+xml"))
       (user-error "Preview supports HTML and images.  Use native open for other formats"))
-    ;; A symlink pointing at a sibling or a private invocation manifest can
-    ;; still be inside the run directory.  Never follow it in a preview.
-    (unless (and (equal directory (file-name-directory file))
-                 (not (file-symlink-p (directory-file-name directory)))
-                 (not (file-symlink-p file)))
-      (user-error "Preview needs an unlinked file in the artifact directory"))
     (let ((data (with-temp-buffer
                   (set-buffer-multibyte nil)
                   (insert-file-contents-literally file nil 0

@@ -44,15 +44,22 @@ structure.  Repeated names denote distinct retained versions.")
 SOURCE is a run or background invocation record.  ARTIFACT is a descriptor
 returned by publication or `gptel-runner-artifacts'.  Resolve its relative
 `:file' against managed storage, never against a workspace or current buffer.
-Signal a user error for unregistered, missing, or escaping files."
+Signal a user error for unregistered, missing, linked or escaping files."
   (let ((root (gptel-runner--artifact-root source))
         (relative (plist-get artifact :file)))
     (unless (and root (stringp relative)
                  (not (file-name-absolute-p relative))
                  (member artifact (gptel-runner-artifacts source)))
       (user-error "Artifact does not belong to this run or invocation"))
-    (let ((file (expand-file-name relative root)))
-      (unless (and (file-in-directory-p file root)
+    ;; A symlink can target a different version or a private manifest
+    ;; inside the same run.  Check below ROOT so an alias in a system
+    ;; temporary directory above the managed files still works.
+    (let ((file (expand-file-name relative root))
+          (directory (expand-file-name "artifacts/" root)))
+      (unless (and (equal (file-name-directory file) directory)
+                   (not (file-symlink-p (directory-file-name directory)))
+                   (not (file-symlink-p file))
+                   (file-in-directory-p file root)
                    (file-regular-p file) (file-readable-p file))
         (user-error "Artifact is unavailable or escapes storage: %s" relative))
       file)))
@@ -86,6 +93,8 @@ completed file has been atomically moved into place."
     (user-error "Publication needs a run, non-empty name, and optional media type"))
   (when (and call (not (memq call (gptel-runner-run-calls run))))
     (user-error "Artifact source call does not belong to this run"))
+  (when (and call (plist-get (gptel-runner-call-driver-data call) :historical))
+    (user-error "A historical call cannot publish new artifacts"))
   (let* ((producer (or call gptel-runner-current-elisp-call (gptel-runner--buffer-call)))
          (producer (and producer (eq run (gptel-runner-call-run producer)) producer))
          (root (gptel-runner-output--directory run))
@@ -94,8 +103,9 @@ completed file has been atomically moved into place."
                     "[^[:alnum:]_.-]" "_" (file-name-nondirectory filename)))
          temporary target descriptor)
     (make-directory directory t)
-    (unless (file-in-directory-p directory root)
-      (user-error "Artifact directory escapes output storage"))
+    (unless (and (not (file-symlink-p (directory-file-name directory)))
+                 (file-in-directory-p directory root))
+      (user-error "Artifact directory is linked or escapes output storage"))
     (set-file-modes directory #o700)
     (setq temporary (make-temp-file (expand-file-name ".write-" directory))
           target (expand-file-name
