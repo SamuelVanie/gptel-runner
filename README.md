@@ -67,6 +67,13 @@ scripted runs, type `M-: (load "examples/browser-dashboard") RET` and run
 remains available via `M-x gptel-runner-show-dashboard`.
 [Browser setup and controls](docs/guide.md#browser-dashboard)
 
+**Review a step in Emacs.** Press `RET` on a folded run to visit its
+first pending decision. From a call row, use `? G` for the exact graph
+step, `? A` to open a publication, `? D` to compare versions in Ediff or
+`? B` for a single-file visual preview. The graph and preview use the
+optional Canvas host.
+[Inspect a step and its publications](docs/guide.md#inspecting-a-step-and-its-publications)
+
 [Workflow guide](docs/guide.md)
 
 ## Building and testing from source
@@ -77,6 +84,9 @@ repository root and `test/`, leaving dependency checkouts intact. Use
 in a fresh Emacs without gptel. From a clean checkout, `make release-check`
 also runs the core tests and checks documentation. Compilation warnings
 fail the build.
+
+Run `node --test test/*.test.mjs` to check the bundled dashboard and
+publication viewer with Node's built-in test runner.
 
 To exercise the real gptel request handlers with simulated replies, point
 Emacs at local source checkouts. CI uses gptel v0.9.9.6 and the

@@ -16,6 +16,51 @@ load the workflow definition and use `M-x gptel-runner-open-session` to
 choose it by workflow, date, or goal. The runner dashboard manages the
 session and its conversations together.
 
+Run rows show the workspace project and goal. Hover over the project for
+the full directory. A folded run still counts each waiting review, tool
+approval and question batch. Press `RET` to visit the first decision.
+With Atelier loaded, `M-x gptel-ui-next-decision` includes these same
+requests alongside other chats. Reading a request leaves it pending.
+
+### Inspecting a step and its publications
+
+These commands work on both local and background dashboard rows.
+
+| Menu | Command | What opens |
+| --- | --- | --- |
+| `? G` | `gptel-runner-show-step-in-graph` | The selected call in a graph for just this run |
+| `? A` | `gptel-runner-open-artifact` | A read-only publication, using native image and PDF modes where available |
+| `? D` | `gptel-runner-compare-artifacts` | Two text publications in Ediff |
+| `? B` | `gptel-runner-preview-artifact` | A separate Canvas for one image or self-contained HTML file |
+
+Use the graph command from a node chat, a background worker panel or a
+call row. It opens a new view on that exact call, including its repeat
+iteration and worker epoch. It leaves existing tabs in place. The graph
+and preview commands respect `gptel-canvas-display`. Use `C-u M-x` before
+either command to request WebKit beside the current window.
+
+Choose a publication name first. If it has several versions, press
+`RET` to take the latest or choose a specific copy. Ediff defaults to
+the latest two versions. In an opened publication or an Ediff input,
+`C-c C-j` selects the producing call on the dashboard and `C-c C-v`
+shows it in the graph. If the file is already open outside Runner or
+has unsaved changes, native open leaves that buffer alone and reports
+its name. All views reject symbolic links inside the publication store.
+
+New snapshots preserve the identity, iteration and timing of Elisp
+steps that published files. Reopening a snapshot restores these as
+read-only history, without running the steps or saving their callbacks.
+Older snapshots and manual publications may lack the exact producer.
+Those publications remain available for viewing and comparison, with
+no return link to a different call.
+
+Visual preview accepts PNG, JPEG, GIF, WebP, SVG and UTF-8 HTML up to
+1500 KiB. Zoom works in the viewer. Published HTML runs in a sandbox
+with scripts disabled, so pages that need JavaScript may be incomplete.
+The unsaved viewer receives only the selected file. **Show step in Emacs**
+can return to its recorded producer. The viewer has no chat, filesystem
+or general Runner actions. Use `M-x gptel-canvas-stop` to close access.
+
 ### Browser dashboard
 
 `M-x gptel-runner-show-canvas` opens a standalone dashboard connected to
@@ -32,8 +77,9 @@ canvas image support and Agent's chat tools.
 ;; (setq gptel-canvas-display 'xwidget)  ; Default is 'browser
 ```
 
-When packaging these projects, keep `gptel-runner-canvas.html` beside
-`gptel-runner-canvas.el` and preserve `gptel-canvas.el`, `gptel-canvas-http.el`
+When packaging these projects, keep `gptel-runner-canvas.html` and
+`gptel-runner-artifact.html` alongside the Runner Lisp files. Preserve
+`gptel-canvas.el`, `gptel-canvas-http.el`
 and `canvas/host.html` in the Agent installation. To try the dashboard
 without a model, load [examples/browser-dashboard.el](../examples/browser-dashboard.el)
 and run `M-x gptel-runner-example-browser-dashboard`.
@@ -54,10 +100,14 @@ Select a run in the sidebar, then a step in its graph. The graph includes
 pending and skipped branches. Progress counts the selected branches and
 lists skipped steps separately. The graph scrolls to the newly selected
 step when it falls outside the visible area. Older background runs with no saved graph
-show observed calls in time order. Repeated steps show their latest call.
+show observed calls in time order. Repeated steps follow the current call
+by default. Use the **Follow current step** menu in the inspector to pin
+an earlier call.
+The graph continues to show live progress while you read the older result.
 Use **Final result** for the last call's output on a successful run,
 **Latest output** for other states and **Artifacts** to inspect
-published files, including earlier versions. Text fields show up to 16,384
+published files, including earlier versions. **Show producing step** returns
+to the call that published the selected file. Text fields show up to 16,384
 characters and artifact previews read up to 32 KiB. Open larger records,
 binary artifacts, chats and pending approvals in Emacs.
 Narrow or short windows start with the graph collapsed. Toggle **Show
@@ -71,13 +121,14 @@ requires confirmation in Emacs. Drafts stay in this tab while you switch
 steps. Reloading the tab discards unsent drafts. In Emacs use `? S` to
 steer and `? E` to edit or remove a pending instruction.
 
-**Review changes** asks in Emacs before showing the current tracked Git
+**Review changes** asks in Emacs before showing the **Current workspace** Git
 diff against HEAD under the step's local workspace. This includes
 pre-existing edits and omits untracked files. It is a live workspace
 preview, even for an old run. Use **Refresh changes** to fetch it again.
 On steps accepting instructions, **Comment** adds a file and hunk
-reference to the draft for you to edit before sending. The preview
-shows up to 65,536 characters. These actions belong to the dedicated
+reference to the draft for you to edit before sending. Comments use the
+destination path for additions and changes and the original path for
+deletions. The preview shows up to 65,536 characters. These actions belong to the dedicated
 Runner dashboard. Connecting a generated app to Runner does not add them.
 
 Open two tabs to inspect different runs side by side. Each tab keeps its
@@ -118,6 +169,16 @@ mean the worker has yet to confirm the outcome. **Applied** confirms the
 action. For steering, this means the worker accepted the instruction
 into its queue. **Rejected** shows the reason. For **Indeterminate**, check the
 worker before retrying because the action may already have taken effect.
+
+The browser keeps a submitted instruction or feedback copy with its receipt
+in this tab until the worker applies it, you restore it, or you discard the
+copy. On rejection, return to that step and use **Restore** to fill an
+empty draft. Restoring an edit requires the original queued message.
+If you already typed something else, use **Copy**. For uncertain outcomes
+the dashboard offers copying and never automatically resends. If the
+clipboard is unavailable, copy the selected text from the dialog. Reloading
+the tab clears these copies.
+
 The dashboard shows recent receipts for actions in this tab. The Emacs
 worker menu keeps the complete history under `? h`. Failed launches and
 worker errors appear under **History** with their recorded reason.
@@ -335,13 +396,20 @@ environments. For generated text, no caller-managed temporary file is needed:
  :context (gptel-runner-context-artifact 'report))
 ```
 
-Descriptors contain `:name`, `:file`, `:media-type`, `:epoch`, and
+Descriptors contain `:name`, `:file`, `:media-type`, `:epoch`, `:call-id` and
 `:published-at`. `:file` is relative to managed output storage; always resolve
 it through `gptel-runner-artifact-file`. `:epoch` is nil for local runs and the
 worker generation for background runs. Publication appends to the artifact
 registry; `:save-as` or `gptel-runner-put` separately names a descriptor on the
 blackboard. Repeated publication under the same display name retains distinct
 files, so retries and continuations do not overwrite earlier reports.
+
+Runner records the producing call for publications made inside a synchronous
+Elisp step or its owning chat. In an asynchronous Elisp step, capture
+`gptel-runner-current-elisp-call` when the step starts and pass it as the
+fifth argument to `gptel-runner-write-artifact` or
+`gptel-runner-publish-artifact` in the callback. A manual publication made
+outside a call normally has no producer.
 
 Local files live in a unique private directory under
 `gptel-runner-output-directory`; jobs retain them inside invocation history.
@@ -931,14 +999,17 @@ ignored so the table keeps a stable canonical layout:
 
 ```elisp
 (setq gptel-runner-dashboard-columns
-      '(item agent state elapsed))
+      '(item agent state project goal elapsed))
 ```
 
-Available symbols are `item`, `workflow`, `run`, `node`, `call`, `job`, `agent`, `state`, `elapsed`,
+Available symbols are `item`, `workflow`, `run`, `node`, `call`, `job`, `agent`, `state`,
+`project`, `goal`, `elapsed`,
 `attempts`, `iteration`, `requests`, and `calls`.  Press `g` in an open
 dashboard after changing the variable, or choose `V` from the `?` action menu
 to toggle one column interactively.  The same action is available as
 `M-x gptel-runner-dashboard-toggle-column`.
+The project is the final component of the run's workspace. For older
+worker records Runner falls back to the saved job workspace or base directory.
 The `iteration` column shows the one-based iteration of the innermost repeat
 when the call was queued. Calls outside repeats and older saved calls without
 an iteration show `-`.
