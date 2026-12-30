@@ -203,18 +203,13 @@ must route replies back to that owning process.")
    tools))
 
 (defun gptel-runner-gptel--interactions (call)
-  "Return CALL's private pending interactions, including legacy single entries."
-  (let ((data (gptel-runner-call-driver-data call)))
-    (or (plist-get data :pending-interactions)
-        (when-let* ((pending (plist-get data :pending-interaction)))
-          (list pending)))))
+  "Return CALL's private pending interactions in display order."
+  (plist-get (gptel-runner-call-driver-data call) :pending-interactions))
 
 (defun gptel-runner-gptel--set-interactions (call pending)
-  "Store PENDING interactions for CALL, keeping the single-entry view compatible."
+  "Store PENDING interactions for CALL."
   (setf (gptel-runner-call-driver-data call)
-        (plist-put (plist-put (gptel-runner-call-driver-data call)
-                              :pending-interactions pending)
-                   :pending-interaction (car pending))))
+        (plist-put (gptel-runner-call-driver-data call) :pending-interactions pending)))
 
 (defun gptel-runner-gptel--interaction-overlay (pending)
   "Return the live native preview that still belongs to PENDING."

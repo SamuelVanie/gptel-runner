@@ -170,8 +170,8 @@
   (let* ((call (gptel-runner-call-create
                 :id "call-1" :generation 2 :state 'waiting-confirmation
                 :buffer (current-buffer)
-                :driver-data '(:pending-interaction
-                               (:description (:id "current" :generation 2)))))
+                :driver-data '(:pending-interactions
+                               ((:description (:id "current" :generation 2))))))
          (gptel-runner-jobs--run (gptel-runner-run-create :calls (list call)))
          (gptel-runner-jobs--invocation '(:epoch 3)))
     (should (gptel-runner-jobs--interaction-current-p

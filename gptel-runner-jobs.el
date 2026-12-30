@@ -135,10 +135,10 @@ On Windows the default is `gptel-runner-windows-scheduler-arguments'."
     (decision (:text) (:reason))
     (steer (:call-id :call-epoch :generation :text))
     (steer-edit (:call-id :call-epoch :generation :steering-id) (:text))
-    (pause-call (:call-id :call-epoch))
-    (cancel-call (:call-id :call-epoch))
+    (pause-call (:call-id :call-epoch) (:generation))
+    (cancel-call (:call-id :call-epoch) (:generation))
     (feedback (:call-id :call-epoch :feedback) (:generation))
-    (accept (:call-id :call-epoch) (:result))
+    (accept (:call-id :call-epoch) (:generation :result))
     (approve (:call-id :call-epoch :interaction-id) (:generation :allow-outside :allow-folder))
     (approve-all (:call-id :call-epoch :generation :interaction-ids) (:allow-outside))
     (deny (:call-id :call-epoch :generation :interaction-ids))
@@ -1576,6 +1576,8 @@ Return a queued receipt; inspect completion with
 inside a newly launched worker, never inside the caller's Emacs.
 When CHECK-STATE is non-nil, verify the supplied invocation's state and
 ownership again under the command lock before submission.
+For call controls, include the displayed call's :generation so the worker
+rejects commands for a turn that has since been replaced.
 All worker commands, including the legacy `rerun' operation, act in
 place.  Use `gptel-runner-job-rerun' to launch a separate invocation.
 For `auto-approve-tools', pass :enabled t or nil, :run-epoch from the

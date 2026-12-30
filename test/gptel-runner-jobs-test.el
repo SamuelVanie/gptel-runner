@@ -985,14 +985,19 @@
            (gptel-runner-jobs-test--wait
             invocation (lambda (record) (cl-some (lambda (call) (eq (plist-get call :state) 'running))
                                                  (plist-get record :calls)))))
-     (let* ((call (car (plist-get invocation :calls)))
-            (args (list :call-id (plist-get call :id) :call-epoch 1)))
-       (gptel-runner-jobs-test--command invocation 'pause-call args)
-       (gptel-runner-jobs-test--command invocation 'accept (append args '(:result "Human analysis"))))
-     (setq invocation (gptel-runner-jobs-test--input invocation))
-     (let ((call (car (last (plist-get invocation :calls)))))
+     (cl-labels ((target (call)
+                   (list :call-id (plist-get call :id) :call-epoch (plist-get call :epoch)
+                         :generation (plist-get call :generation))))
+       (gptel-runner-jobs-test--command invocation 'pause-call
+                                        (target (car (plist-get invocation :calls))))
+       ;; Pausing advances the call generation.  Accept the new turn.
+       (setq invocation (gptel-runner-jobs-test--input invocation))
+       (gptel-runner-jobs-test--command
+        invocation 'accept
+        (append (target (car (plist-get invocation :calls))) '(:result "Human analysis")))
+       (setq invocation (gptel-runner-jobs-test--input invocation))
        (gptel-runner-jobs-test--command invocation 'cancel-call
-                                        (list :call-id (plist-get call :id) :call-epoch 1)))
+                                        (target (car (last (plist-get invocation :calls))))))
      (should (eq (plist-get (gptel-runner-jobs-test--finished invocation) :state) 'cancelled)))))
 
 (ert-deftest gptel-runner-jobs-owner-publication-error-can-recover ()
@@ -1256,8 +1261,9 @@
           (should-error (send 'steer-edit '(:call-id "call" :call-epoch 1 :steering-id "id1")))
           (should-error (send 'steer-edit '(:call-id "call" :call-epoch 2 :generation 3
                                             :steering-id "id1")))
-          (should (eq (send 'feedback '(:call-id "call" :call-epoch 1 :generation 2
-                                        :feedback "stale")) 'rejected))
+          (dolist (op '(pause-call cancel-call))
+            (should (eq (send op '(:call-id "call" :call-epoch 1 :generation 2)) 'rejected)))
+          (should (eq (gptel-runner-call-state call) 'running))
           (should (eq (send 'steer-edit '(:call-id "call" :call-epoch 1 :generation 2
                                           :steering-id "id1")) 'rejected))
           (should (eq (send 'steer-edit (append target '(:steering-id "id1" :text "new")))
@@ -1268,8 +1274,13 @@
           (should (eq (send 'steer-edit (append target '(:steering-id "id2"))) 'applied))
           (should-not pending)
           (check-export)
-          (setf (gptel-runner-call-state call) 'waiting-feedback
-                (gptel-runner-call-driver-data call) '(:feedback-active t))
+          (setf (gptel-runner-call-state call) 'waiting-feedback)
+          (should (eq (send 'feedback '(:call-id "call" :call-epoch 1 :generation 2
+                                        :feedback "stale")) 'rejected))
+          (should (eq (send 'accept '(:call-id "call" :call-epoch 1 :generation 2))
+                      'rejected))
+          (should (eq (gptel-runner-call-state call) 'waiting-feedback))
+          (setf (gptel-runner-call-driver-data call) '(:feedback-active t))
           (gptel-runner-jobs--publish)
           (should (plist-get (car (plist-get gptel-runner-jobs--invocation :calls))
                              :feedback-active))
