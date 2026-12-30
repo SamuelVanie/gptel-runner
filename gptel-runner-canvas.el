@@ -57,7 +57,7 @@ apps use the directory in effect when the actions were attached."
   (list :local call :id (gptel-runner-call-id call)
         :node (gptel-runner-node-id (gptel-runner-call-node call))
         :state (gptel-runner-call-state call)
-        :feedback-active (plist-get (gptel-runner-call-driver-data call) :feedback-active)
+        :feedback-active (gptel-runner-attention-revising-p call)
         :started-at (gptel-runner-call-started-at call)
         :finished-at (gptel-runner-call-finished-at call)
         :attempts (gptel-runner-call-request-attempt call)
@@ -233,7 +233,7 @@ apps use the directory in effect when the actions were attached."
       (role . ,(if role (substring (symbol-name role) 1) :null))
       (state . ,(symbol-name
                  (cond ((and (plist-get call :feedback-active)
-                             (eq (plist-get call :state) 'waiting-feedback)) 'revising)
+                             (memq (plist-get call :state) '(paused waiting-feedback))) 'revising)
                        ((and (eq state 'running) call
                              (not (gptel-runner--terminal-p (plist-get call :state))))
                         (plist-get call :state))

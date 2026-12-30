@@ -46,8 +46,7 @@
        ((and (memq (plist-get call :state) '(paused waiting-feedback))
              (if live
                  (and (buffer-live-p (gptel-runner-call-buffer live))
-                      (not (plist-get (gptel-runner-call-driver-data live) :feedback-active))
-                      (not (gptel-runner-gptel-manual-feedback-p live)))
+                      (not (gptel-runner-attention-revising-p live)))
                (not (plist-get call :feedback-active))))
         "feedback")
        ((if live (gptel-runner-gptel-steerable-p live)

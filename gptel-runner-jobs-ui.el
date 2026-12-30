@@ -49,19 +49,19 @@
                 (gptel-runner-invocation-list gptel-runner-jobs-ui--history-cache)))
 
 (defun gptel-runner-jobs-ui--call-interactions (run call)
-  "Return pending requests for CALL's exact epoch in RUN."
-  (cl-remove-if-not
-   (lambda (item)
-     (and (equal (plist-get item :call-id) (plist-get call :id))
-          (equal (plist-get item :epoch) (plist-get call :epoch))))
-   (plist-get run :interactions)))
+  "Return only the current, distinct requests for CALL in RUN."
+  (cl-loop for decision in (if (plist-member run :state)
+                               (gptel-runner-attention-decisions run call)
+                             (gptel-runner-attention--call-decisions run call))
+           for request = (plist-get decision :request)
+           when request collect request))
 
 (defun gptel-runner-jobs-ui--interaction-summary (pending)
   "Describe the questions and approval requests in PENDING."
   (let ((questions 0) (approvals 0))
     (dolist (entry pending)
       (if (eq (plist-get entry :kind) 'question)
-          (cl-incf questions (length (plist-get entry :questions)))
+          (cl-incf questions)
         (cl-incf approvals)))
     (if (zerop questions)
         (gptel-runner-ui--approval-count approvals)

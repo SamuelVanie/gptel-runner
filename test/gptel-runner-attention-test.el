@@ -75,6 +75,10 @@
     (should (equal (gptel-runner-attention-summary decisions) "2 decisions pending"))
     (should (equal (gptel-runner-attention-summary (cdr decisions)) "1 approval pending"))
     (should (equal (gptel-runner-attention-summary (list (car decisions))) "1 question pending"))
+    (let ((requests (gptel-runner-jobs-ui--call-interactions run (car (last (plist-get run :calls))))))
+      (should (equal (mapcar (lambda (item) (plist-get item :id)) requests) '("q" "ask")))
+      (should (equal "1 question · 1 approval"
+                     (gptel-runner-jobs-ui--interaction-summary requests))))
     (should-not (gptel-runner-attention-decisions (cons :phase (cons 'closed run))))
     (should-not (gptel-runner-attention-decisions (cons :forgotten-epoch (cons 2 run))))))
 

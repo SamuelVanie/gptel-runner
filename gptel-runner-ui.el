@@ -243,8 +243,7 @@ An elided value retains its complete unpropertized text as hover help."
   (let ((state (gptel-runner-call-state call)))
     (cond
      (decisions (gptel-runner-attention-summary decisions))
-     ((and (eq state 'waiting-feedback)
-           (plist-get (gptel-runner-call-driver-data call) :feedback-active))
+     ((gptel-runner-attention-revising-p call)
       (gptel-runner-ui--state 'revising))
      ((eq state 'retry-wait)
       (or (gptel-runner-ui--retry-state call) (gptel-runner-ui--state state)))

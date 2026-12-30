@@ -56,6 +56,13 @@ on each refresh and checks worker liveness even on cache hits.")
                            (equal (plist-get item :generation) (plist-get call :generation))))
              collect item)))
 
+(defun gptel-runner-attention-revising-p (call)
+  "Whether live CALL has a pending Runner or ordinary chat revision."
+  (and (memq (gptel-runner-call-state call) '(paused waiting-feedback))
+       (or (plist-get (gptel-runner-call-driver-data call) :feedback-active)
+           (and (fboundp 'gptel-runner-gptel-manual-feedback-p)
+                (gptel-runner-gptel-manual-feedback-p call)))))
+
 (defun gptel-runner-attention--call-decisions (run call)
   "List unique pending requests or feedback for the current CALL of RUN."
   (let* ((live (gptel-runner-call-p call))
@@ -66,9 +73,7 @@ on each refresh and checks worker liveness even on cache hits.")
           (and (null requests)
                (if live
                    (and (eq (gptel-runner-call-state call) 'waiting-feedback)
-                        (not (plist-get (gptel-runner-call-driver-data call) :feedback-active))
-                        (not (and (fboundp 'gptel-runner-gptel-manual-feedback-p)
-                                  (gptel-runner-gptel-manual-feedback-p call))))
+                        (not (gptel-runner-attention-revising-p call)))
                  (and (eq (plist-get call :state) 'waiting-feedback)
                       (not (plist-get call :feedback-active))))))
          (run-id (if (gptel-runner-run-p run) (gptel-runner-run-id run) (plist-get run :id)))

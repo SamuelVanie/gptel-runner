@@ -1,6 +1,7 @@
 ;;; gptel-runner-attention-delegation.el --- Native decision targets -*- lexical-binding: t; -*-
 
 (require 'gptel-runner-delegation-test)
+(require 'gptel-runner-canvas)
 
 (ert-deftest gptel-runner-delegation-attention-visits-child-approval-without-execution ()
   (gptel-runner-delegation-test--with-run
@@ -56,6 +57,12 @@
           (with-current-buffer buffer (goto-char (point-max)) (insert "More") (gptel-send))
           (should (gptel-runner-gptel-manual-feedback-p call))
           (should-not (gptel-runner-attention-items))
+          (should (equal (gptel-runner-ui--call-state call) "revising"))
+          (let* ((view (gptel-runner-canvas--local-run run t))
+                 (step (gptel-runner-canvas--node
+                        view (gptel-runner-canvas--calls view) (plist-get view :tree))))
+            (should (equal (alist-get 'state step) "revising"))
+            (should (zerop (alist-get 'attention step))))
           (let ((ordinary (pop requests)))
             (setf (plist-get (gptel-fsm-info ordinary) :callback) #'gptel--insert-response)
             (gptel-runner-gptel-test--reply ordinary "More detail" "stop")
