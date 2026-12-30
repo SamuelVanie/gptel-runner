@@ -17,7 +17,46 @@
   (should (zerop (gptel-runner-run-active-count run)))
   (should (zerop (gptel-runner-run-writer-active run)))
   (should (zerop (gptel-runner-fake-driver-active driver)))
+  (should (zerop (hash-table-count (gptel-runner-fake-driver-timers driver))))
   (should (zerop (hash-table-count (gptel-runner-fake-driver-pending driver)))))
+
+(ert-deftest gptel-runner-retirement-fake-cancel-during-observation ()
+  (gptel-runner-dispatch-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let* ((driver (gptel-runner-fake-queue
+                    (gptel-runner-fake-driver-create) 'worker
+                    '(:manual t :observations ((waiting-tool "stop")))))
+           (gptel-runner-event-hook
+            (list (lambda (event)
+                    (when (eq 'waiting-tool (gptel-runner-event-type event))
+                      (gptel-runner-abort-run
+                       (gptel-runner-find-run (gptel-runner-event-run-id event)))))))
+           (run (gptel-runner-start
+                 (gptel-runner-agent-step :agent 'worker :prompt "work")
+                 :driver driver)))
+      (should (eq (gptel-runner-run-state run) 'cancelled))
+      (gptel-runner-retirement-test--idle run driver))))
+
+(ert-deftest gptel-runner-retirement-fake-retires-exact-attempt-once ()
+  (gptel-runner-dispatch-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let* ((driver (gptel-runner-fake-queue
+                    (gptel-runner-fake-driver-create) 'worker
+                    '(:manual t) '(:delay 60 :value "done")))
+           (step (gptel-runner-agent-step :agent 'worker :prompt "work"))
+           (first (gptel-runner-start step :driver driver))
+           (call (car (gptel-runner-run-calls first)))
+           (late (gethash (gptel-runner-call-id call)
+                          (gptel-runner-fake-driver-pending driver))))
+      (gptel-runner-abort-run first)
+      (let* ((second (gptel-runner-start step :driver driver))
+             (timer (caar (hash-table-values (gptel-runner-fake-driver-timers driver)))))
+        (cancel-timer timer)
+        (funcall late '(:value "stale"))
+        (should (= (gptel-runner-fake-driver-active driver) 1))
+        (apply (timer--function timer) (timer--args timer))
+        (should (eq (gptel-runner-run-state second) 'succeeded))
+        (gptel-runner-retirement-test--idle second driver)))))
 
 (ert-deftest gptel-runner-retirement-start-error-disarms-before-cancelling ()
   (dolist (failure '(error quit))
