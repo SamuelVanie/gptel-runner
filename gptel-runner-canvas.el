@@ -273,10 +273,11 @@ Legacy manifests already have an observed leaf per execution."
   (vconcat
    (cl-loop with source = (or (plist-get run :local) run)
             for item in (gptel-runner-artifacts source)
+            for media = (gptel-runner-artifacts--media item)
             collect `((id . ,(gptel-runner-canvas--artifact-id item))
                       (name . ,(or (plist-get item :name)
                                    (file-name-nondirectory (plist-get item :file))))
-                      (mediaType . ,(or (plist-get item :media-type) :null))
+                      (mediaType . ,(if (string-empty-p media) :null media))
                       (epoch . ,(or (plist-get item :epoch) :null))
                       (producer . ,(if (gptel-runner-artifacts--target source item)
                                        (gptel-runner-canvas--call-key
@@ -352,18 +353,14 @@ Legacy manifests already have an observed leaf per execution."
   (unless (yes-or-no-p (concat "Runner canvas — " prompt " "))
     (user-error "Runner action declined")))
 
-(defun gptel-runner-canvas--preview (file media)
-  "Read up to 32 KiB of FILE for a plain text preview of type MEDIA."
+(defun gptel-runner-canvas--preview (file item)
+  "Read up to 32 KiB of FILE for a plain text preview of ITEM."
   (with-temp-buffer
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file nil 0 32768)
     (let* ((truncated (> (file-attribute-size (file-attributes file)) (buffer-size)))
-           (binary (or (and media
-                            (string-match-p
-                             (rx bos (or "audio/" "video/" "image/" "application/pdf"
-                                         "application/octet-stream"))
-                             media))
-                       (re-search-forward "[\x00-\x08\x0e-\x1f]" nil t))))
+           (binary (or (gptel-runner-artifacts--binary-media-p item)
+                       (re-search-forward gptel-runner-artifacts--binary-controls nil t))))
       `((binary . ,(if binary t :false))
         (truncated . ,(if truncated t :false))
         (text . ,(if binary "" (gptel-runner-canvas--text
@@ -383,8 +380,7 @@ Legacy manifests already have an observed leaf per execution."
           (let ((current (gptel-runner-canvas--resolve args)))
             (gptel-runner-open-artifact (or (plist-get current :local) current) item)
             '((message . "Opened in Emacs"))))
-      (gptel-runner-canvas--preview (gptel-runner-artifact-file source item)
-                                    (plist-get item :media-type)))))
+      (gptel-runner-canvas--preview (gptel-runner-artifact-file source item) item))))
 
 (defun gptel-runner-canvas--launch-job (args)
   "Launch the saved job selected by ARGS after checking its revision."

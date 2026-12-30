@@ -170,7 +170,8 @@ Worker call IDs can recur, so match the publication epoch as well."
 
 (defun gptel-runner-artifacts--media (item)
   "Return ITEM's normalized MIME type or infer it from its retained file."
-  (let ((type (downcase (car (split-string (or (plist-get item :media-type) "") ";")))))
+  (let* ((media (or (plist-get item :media-type) ""))
+         (type (downcase (string-trim (car (split-string media ";"))))))
     (if (member type '("" "text/plain" "application/octet-stream"))
         (or (cdr (assoc (downcase (or (file-name-extension (plist-get item :file)) ""))
                         '(("html" . "text/html") ("htm" . "text/html")
@@ -211,14 +212,21 @@ already visited outside Runner and buffers with unsaved edits alone."
       (gptel-runner-artifacts--remember source item))
     (pop-to-buffer buffer)))
 
+(defun gptel-runner-artifacts--binary-media-p (item)
+  "Whether ITEM's declared or inferred format requires a binary viewer."
+  (string-match-p (rx bos (or "image/" "audio/" "video/" "application/pdf"
+                              "application/octet-stream"))
+                  (gptel-runner-artifacts--media item)))
+
+(defconst gptel-runner-artifacts--binary-controls "[\x00-\x08\x0e-\x1f]"
+  "Control characters indicating a non-text publication.")
+
 (defun gptel-runner-artifacts--text (source item)
   "Return text from ITEM in SOURCE, rejecting binary publications."
-  (when (string-match-p (rx bos (or "image/" "audio/" "video/" "application/pdf"
-                                    "application/octet-stream"))
-                        (gptel-runner-artifacts--media item))
+  (when (gptel-runner-artifacts--binary-media-p item)
     (user-error "Ediff needs two text publications"))
   (let ((text (gptel-runner-read-artifact source item)))
-    (when (string-match-p "[\x00-\x08\x0e-\x1f]" text)
+    (when (string-match-p gptel-runner-artifacts--binary-controls text)
       (user-error "Ediff needs two text publications"))
     text))
 
