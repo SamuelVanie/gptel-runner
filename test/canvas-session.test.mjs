@@ -87,3 +87,34 @@ test("an expired edit cannot be resubmitted or combined with a separate draft",a
   ui.byId("stop-edit").onclick();
   assert.equal(ui.draft.value,"Separate draft");
 });
+
+test("Git comments use the current destination or deleted source at every hunk",async()=>{
+  const diff=[
+    "diff --git a/new file b/new file",
+    "--- /dev/null","+++ b/new file\t","@@ -0,0 +1 @@","+first",
+    "diff --git a/old b/changed",
+    "--- a/old","+++ b/changed","@@ -1 +1 @@ heading","--- content","+++ content",
+    "@@ -20,2 +20,2 @@",
+    "diff --git a/deleted b/deleted",
+    '--- "a/caf\\303\\251 \\"x\\""','+++ /dev/null',"@@ -1 +0,0 @@","-gone",
+    "diff --git a/quoted b/quoted",
+    '--- "a/a\\tb"','+++ "b/a\\tb"',"@@ -1 +1 @@"
+  ].join("\n");
+  const ui=dashboard(method=>{
+    assert.equal(method,"runner.changes");
+    return {workspace:"/project",diff};
+  });
+  await ui.select();
+  ui.type("Review");
+  await ui.byId("review-diff").onclick();
+  const [header,,,preview]=ui.byId("changes").children;
+  assert.equal(header.children[0].children[0],"Current workspace");
+  for(const row of preview.children.filter(line=>line.cls==="hunk")) {
+    assert.equal(row.children[0].text,"Comment");
+    row.children[0].onclick();
+  }
+  assert.equal(ui.draft.value,[
+    "Review","new file @@ -0,0 +1 @@ ","changed @@ -1 +1 @@ ","changed @@ -20,2 +20,2 @@ ",
+    'café "x" @@ -1 +0,0 @@ ','"a\\tb" @@ -1 +1 @@ '
+  ].join("\n"));
+});

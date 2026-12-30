@@ -145,6 +145,7 @@
     (let ((patch (or (gptel-runner--git-output
                       directory "-c" "core.fsmonitor=false" "diff" "--no-ext-diff"
                       "--no-textconv" "--no-color" "--no-renames" "--relative"
+                      "--src-prefix=a/" "--dst-prefix=b/"
                       "--ignore-submodules=all" "HEAD" "--" ".")
                      (user-error "No Git diff available.  Check Git and the workspace HEAD"))))
       `((workspace . ,directory)

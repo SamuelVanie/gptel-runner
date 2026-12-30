@@ -301,7 +301,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
               </div>
             </div>
           </div>
-          <section id="changes" aria-label="Workspace changes" hidden></section>
+          <section id="changes" aria-label="Current workspace" hidden></section>
         </div>
       </div>
     </section>
@@ -1081,16 +1081,35 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
         el("p","",item.text));
     }));
   }
+  function gitPath(header) {
+    // Git terminates space-containing names with a tab, and C-quotes
+    // special characters and (by default) non-ASCII UTF-8 bytes.
+    const name=header.slice(4).split("\t")[0];
+    if(name==="/dev/null") return "";
+    if(!name.startsWith('"')) return name.replace(/^[ab]\//,"");
+    const quoted=name.replace(/^"[ab]\//,'"');
+    try {
+      const path=JSON.parse(quoted.replace(/\\[\\"]|(?:\\[0-7]{3})+/g,escape=>{
+        if(escape.length===2) return escape;
+        const bytes=escape.replace(/\\([0-7]{3})/g,(_,n)=>"%"+parseInt(n,8).toString(16).padStart(2,"0"));
+        return JSON.stringify(decodeURIComponent(bytes)).slice(1,-1);
+      }));
+      // Keep control characters escaped in a single-line reference.
+      return /[\x00-\x1f\x7f]/.test(path) ? quoted : path;
+    } catch { return quoted; }
+  }
   function showChanges(result) {
     const close=button("",()=>{changes.hidden=true;reviewButton.textContent="Review changes";},"Close");
     const preview=el("pre");
-    let path="";
+    let path="",source="";
     for (const line of result.diff.split("\n")) {
-      if(line.startsWith("diff --git ")) path="";
-      if(!path && line.startsWith("--- ")) path=line.slice(4).replace(/^a\//,"");
+      if(line.startsWith("diff --git ")) path=source="";
+      // Once the header is complete, --- and +++ may be hunk content.
+      if(!path && line.startsWith("--- ")) source=gitPath(line);
+      if(!path && line.startsWith("+++ ")) path=gitPath(line) || source;
       const hunk=line.match(/^@@ -[0-9,]+ \+[0-9,]+ @@/);
       const row=span(hunk?"hunk":line.startsWith("+")?"add":line.startsWith("-")?"remove":"",line);
-      if(hunk && step.mode) {
+      if(hunk && path && step.mode) {
         const reference=path+" "+hunk[0];
         row.prepend(button("",()=>{
           const text=(draft.value?draft.value+"\n":"")+reference+" ";
@@ -1102,7 +1121,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       }
       preview.append(row);
     }
-    changes.replaceChildren(div("spread",el("h3","","Workspace changes"),close),
+    changes.replaceChildren(div("spread",el("h3","","Current workspace"),close),
       span("small",result.workspace),span("small","Tracked files against HEAD · Includes pre-existing edits"),
       result.diff?preview:el("p","empty","No tracked changes."));
     if(result.truncated) changes.append(span("small","Preview shortened. Review the full changes in Emacs."));
