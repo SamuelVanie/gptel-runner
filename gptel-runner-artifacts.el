@@ -183,7 +183,8 @@ Worker call IDs can recur, so match the publication epoch as well."
 
 (defun gptel-runner-open-artifact (source &optional item)
   "Visit a read-only publication from SOURCE, prompting unless given ITEM.
-Use the normal native image or PDF viewer where available."
+Use the normal native image or PDF viewer where available.  Leave files
+already visited outside Runner and buffers with unsaved edits alone."
   (interactive (list (gptel-runner-artifacts--source)))
   (let* ((item (or item (gptel-runner-artifacts--pick
                          (gptel-runner-artifacts--versions source))))
@@ -191,7 +192,16 @@ Use the normal native image or PDF viewer where available."
          (type (gptel-runner-artifacts--media item))
          (enable-local-variables nil)
          (enable-local-eval nil)
-         (buffer (find-file-noselect file)))
+         ;; Check before visiting.  Even asking Emacs to find the file again
+         ;; can prompt to revert a user's buffer when the file has changed.
+         (buffer (if-let* ((existing (find-buffer-visiting file)))
+                     (with-current-buffer existing
+                       (unless (and buffer-read-only (not (buffer-modified-p))
+                                    (equal item (cdr gptel-runner-artifacts--context))
+                                    (verify-visited-file-modtime existing))
+                         (user-error "Publication already open in %s" (buffer-name)))
+                       existing)
+                   (find-file-noselect file))))
     (with-current-buffer buffer
       ;; File dispatch normally selected these modes.  Also cover a
       ;; publication with a MIME type and no filename extension.

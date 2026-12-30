@@ -71,6 +71,47 @@
                 (setf (plist-get source :forgotten-epoch) 3)
                 (should-error (gptel-runner-artifact-context) :type 'user-error)))))))))
 
+(ert-deftest gptel-runner-artifacts-preserve-existing-file-buffers ()
+  (gptel-runner-canvas-test--isolated
+    (let* ((run (gptel-runner-artifacts-test--run))
+           (item (car (gptel-runner-artifacts run)))
+           (buffer (find-file-noselect (gptel-runner-artifact-file run item))))
+      (unwind-protect
+          (with-current-buffer buffer
+            (use-local-map (define-keymap "C-c C-j" #'forward-char "C-c C-v" #'backward-char))
+            (let ((map (current-local-map)))
+              (dolist (edit '(nil t))
+                (when edit (insert "My unsaved draft"))
+                (let ((text (buffer-string)) (position (point)))
+                  (should-error (gptel-runner-open-artifact run item) :type 'user-error)
+                  (should (equal (buffer-string) text))
+                  (should (= (point) position))
+                  (should (eq (buffer-modified-p) edit))
+                  (should-not buffer-read-only)
+                  (should-not (gptel-runner-artifact-context))
+                  (should (eq map (current-local-map)))
+                  (should (eq (key-binding (kbd "C-c C-j")) 'forward-char))
+                  (should (eq (key-binding (kbd "C-c C-v")) 'backward-char))))))
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        (kill-buffer buffer)))))
+
+(ert-deftest gptel-runner-artifacts-reuse-only-unmodified-runner-views ()
+  (gptel-runner-canvas-test--isolated
+    (let* ((run (gptel-runner-artifacts-test--run))
+           (item (car (gptel-runner-artifacts run)))
+           (buffer (cl-letf (((symbol-function 'pop-to-buffer) #'identity))
+                     (gptel-runner-open-artifact run item))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'pop-to-buffer) #'identity))
+            (should (eq (gptel-runner-open-artifact run item) buffer))
+            (with-current-buffer buffer
+              (let ((inhibit-read-only t)) (insert "Personal annotation"))
+              (should-error (gptel-runner-open-artifact run item) :type 'user-error)
+              (should (buffer-modified-p))
+              (should (string-search "Personal annotation" (buffer-string)))))
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        (kill-buffer buffer)))))
+
 (ert-deftest gptel-runner-artifacts-native-viewer-for-extensionless-publications ()
   (gptel-runner-canvas-test--isolated
     (let ((run (gptel-runner-start (gptel-runner-sequence))))
