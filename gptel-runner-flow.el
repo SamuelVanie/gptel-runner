@@ -627,7 +627,7 @@ or directories to remain available.  New execution checks its own inputs."
                         "Parallel children of %S both write blackboard key %S"
                         id key))
                      (puthash key t seen)))))
-              ((or 'sequence) nil)
+              ('sequence nil)
               (_ (user-error "Unknown node kind %S at %S" kind id)))
             (dolist (child (gptel-runner-node-children node))
               (walk child contexts)))))
@@ -639,16 +639,19 @@ or directories to remain available.  New execution checks its own inputs."
 (defun gptel-runner--reset-subtree (run node)
   "Reset NODE and descendants for fresh execution in RUN.
 Repeat-local progress is cleared; collected histories and limits are kept."
-  (remhash (gptel-runner-node-id node) (gptel-runner-run-output-undo run))
-  (remhash (gptel-runner-node-id node) (gptel-runner-run-discussions run))
-  (gptel-runner--clear-repeat-progress run node t)
-  (when (eq (gptel-runner-node-kind node) 'branch)
-    (remhash (list 'gptel-runner-branch (gptel-runner-node-id node))
-             (gptel-runner-run-blackboard run)))
-  (when (eq (gptel-runner-node-kind node) 'try)
-    (remhash (list 'gptel-runner-try (gptel-runner-node-id node))
-             (gptel-runner-run-blackboard run)))
-  (gptel-runner--reset-node-state run (gptel-runner-node-id node))
+  (let ((id (gptel-runner-node-id node))
+        (board (gptel-runner-run-blackboard run)))
+    (remhash id (gptel-runner-run-output-undo run))
+    (remhash id (gptel-runner-run-discussions run))
+    (pcase (gptel-runner-node-kind node)
+      ('repeat
+       (remhash id (gptel-runner-run-iterations run))
+       (remhash id (gptel-runner-run-repeat-writes run))
+       (remhash (list 'gptel-runner-retry-repeat id) board)
+       (remhash (list 'gptel-runner-progress id) board))
+      ('branch (remhash (list 'gptel-runner-branch id) board))
+      ('try (remhash (list 'gptel-runner-try id) board)))
+    (gptel-runner--reset-node-state run id))
   (mapc (lambda (child) (gptel-runner--reset-subtree run child))
         (gptel-runner-node-children node)))
 
@@ -1976,27 +1979,20 @@ CALLBACK, when non-nil, replaces the callback for the next terminal state."
 
 (defun gptel-runner--retry-node-path (run node-id)
   "Return the path to an executed step NODE-ID in RUN, or signal an error."
-  (let ((root (gptel-runner-workflow-root (gptel-runner-run-workflow run))))
-    (cl-labels
-        ((walk (node)
-           (if (equal (gptel-runner-node-id node) node-id)
-               (list node)
-             (when-let* ((path (cl-some #'walk
-                                       (gptel-runner-node-children node))))
-               (cons node path)))))
-      (let* ((path (walk root))
-             (target (car (last path))))
-        (when (and (eq (gptel-runner-node-kind root) 'finalize)
-                   (memq (plist-get (gptel-runner-node-properties root) :finally) path))
-          (user-error "Retry targets must be in the workflow body"))
-        (unless (and target (memq (gptel-runner-node-kind target) '(agent elisp)))
-          (user-error "No agent or Elisp node %S in this workflow" node-id))
-        (dolist (node path)
-          (unless (memq (gethash (gptel-runner-node-id node)
-                                (gptel-runner-run-node-states run))
-                        '(succeeded failed blocked stalled cancelled running))
-            (user-error "Node %S is not on an executed workflow path" node-id)))
-        path))))
+  (let* ((root (gptel-runner--source-root run))
+         (path (gptel-runner-node-path root node-id))
+         (target (car (last path))))
+    (when (and (eq (gptel-runner-node-kind root) 'finalize)
+               (memq (plist-get (gptel-runner-node-properties root) :finally) path))
+      (user-error "Retry targets must be in the workflow body"))
+    (unless (and target (memq (gptel-runner-node-kind target) '(agent elisp)))
+      (user-error "No agent or Elisp node %S in this workflow" node-id))
+    (dolist (node path)
+      (unless (memq (gethash (gptel-runner-node-id node)
+                            (gptel-runner-run-node-states run))
+                    '(succeeded failed blocked stalled cancelled running))
+        (user-error "Node %S is not on an executed workflow path" node-id)))
+    path))
 
 (defun gptel-runner--rewind-entries (run node &optional key)
   "Return undo entries for NODE in RUN, or only its own write to KEY."
@@ -2215,25 +2211,6 @@ use it for the retried run's next terminal transition."
     (unless (memq key gptel-runner--history-keys)
       (remhash key (gptel-runner-run-blackboard run)))))
 
-(defun gptel-runner--clear-repeat-progress (run root &optional node-only)
-  "Reset repeat counters and internal progress at ROOT in RUN.
-Include descendants unless NODE-ONLY is non-nil.  Keep histories and limits."
-  (cl-labels
-      ((walk
-        (node)
-        (when (eq (gptel-runner-node-kind node) 'repeat)
-          (remhash (gptel-runner-node-id node) (gptel-runner-run-iterations run))
-          (remhash (gptel-runner-node-id node) (gptel-runner-run-repeat-writes run))
-          (remhash (list 'gptel-runner-retry-repeat
-                         (gptel-runner-node-id node))
-                   (gptel-runner-run-blackboard run))
-          (remhash (list 'gptel-runner-progress
-                         (gptel-runner-node-id node))
-                   (gptel-runner-run-blackboard run)))
-        (unless node-only
-          (mapc #'walk (gptel-runner-node-children node)))))
-    (walk root)))
-
 (cl-defun gptel-runner-continue
     (run observation
          &key reset-budget additional-requests additional-calls
@@ -2360,8 +2337,7 @@ the terminal callback."
     (when observation (setf (gptel-runner-run-goal run) observation))
     (setf (gptel-runner-run-extension-context run) nil)
     (when (eq restart-mode 'new-cycle)
-      (gptel-runner--reset-subtree run root)
-      (gptel-runner--clear-repeat-progress run root))
+      (gptel-runner--reset-subtree run root))
     (when reset-budget
       (gptel-runner--reset-budget-accounting run))
     (gptel-runner--apply-extensions
