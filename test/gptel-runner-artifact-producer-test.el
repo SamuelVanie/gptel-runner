@@ -1,10 +1,10 @@
 ;;; gptel-runner-artifact-producer-test.el --- Publication identity -*- lexical-binding: t; -*-
 
 (require 'ert)
-(require 'gptel-runner-output-test)
+(require 'gptel-runner-canvas-helpers)
 
 (ert-deftest gptel-runner-artifact-producer-records-exact-iteration ()
-  (gptel-runner-output-test--isolated
+  (gptel-runner-canvas-test--isolated
     (let* ((body (gptel-runner-elisp-step
                   :id 'publish :function
                   (lambda (run _node)
@@ -25,7 +25,7 @@
                              :call-id)))))
 
 (ert-deftest gptel-runner-artifact-producer-supports-async-callbacks ()
-  (gptel-runner-output-test--isolated
+  (gptel-runner-canvas-test--isolated
     (let* (publish
            (run (gptel-runner-start
                  (gptel-runner-elisp-step
