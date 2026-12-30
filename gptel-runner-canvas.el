@@ -167,16 +167,22 @@ apps use the directory in effect when the actions were attached."
   "Return the workflow tree of RUN, or observed calls for legacy workers."
   (or (plist-get run :tree)
       (list :kind 'observed :state (plist-get run :state) :node "Observed calls"
-            :children (mapcar (lambda (call)
-                                (list :observed call :node (plist-get call :node)
-                                      :kind (plist-get call :kind)
-                                      :state (plist-get call :state)))
+            :children (mapcar #'gptel-runner-canvas--observed-node
                               (plist-get run :calls)))))
+
+(defun gptel-runner-canvas--observed-node (call)
+  "Describe an exact CALL independently of later executions."
+  (list :observed call :node (plist-get call :node)
+        :kind (plist-get call :kind) :state (plist-get call :state)))
+
+(defun gptel-runner-canvas--call-key (id epoch)
+  "Return the exact selection key for a call ID and worker EPOCH."
+  (format "call:%s:%s" epoch id))
 
 (defun gptel-runner-canvas--node-key (node)
   "Get a stable opaque key for NODE, distinguishing strings from symbols."
   (if-let* ((observed (plist-get node :observed)))
-      (format "call:%s:%s" (plist-get observed :epoch) (plist-get observed :id))
+      (gptel-runner-canvas--call-key (plist-get observed :id) (plist-get observed :epoch))
     (concat "node:" (prin1-to-string (plist-get node :node)))))
 
 (defun gptel-runner-canvas--find (tree key)
@@ -199,12 +205,20 @@ apps use the directory in effect when the actions were attached."
         (gethash (plist-get node :node) calls))))
 
 (defun gptel-runner-canvas--call (run key)
-  "Find the latest call on RUN for node KEY, or the last call if nil."
+  "Resolve an exact call or latest node KEY on RUN, or its last call if nil."
   (let ((calls (plist-get run :calls)))
-    (if (memq key '(nil :null)) (car (last calls))
+    (cond
+     ((memq key '(nil :null)) (car (last calls)))
+     ((and (stringp key) (string-prefix-p "call:" key))
+      (or (cl-find key calls :test #'equal
+                   :key (lambda (call)
+                          (gptel-runner-canvas--call-key
+                           (plist-get call :id) (plist-get call :epoch))))
+          (user-error "This call is no longer available")))
+     (t
       (let ((node (or (gptel-runner-canvas--find (gptel-runner-canvas--tree run) key)
                       (user-error "Unknown node"))))
-        (gptel-runner-canvas--node-call node (gptel-runner-canvas--calls run))))))
+        (gptel-runner-canvas--node-call node (gptel-runner-canvas--calls run)))))))
 
 (defun gptel-runner-canvas--node (run calls node)
   "Describe NODE of RUN with current execution metadata from CALLS."
@@ -237,6 +251,18 @@ apps use the directory in effect when the actions were attached."
                                       (gptel-runner-canvas--node run calls child))
                                     (plist-get node :children)))))))
 
+(defun gptel-runner-canvas--executions (run calls)
+  "Index exact executions of RUN alongside the latest CALLS in its graph.
+Legacy manifests already have an observed leaf per execution."
+  (vconcat
+   (when (plist-get run :tree)
+     (cl-loop for call in (plist-get run :calls)
+              collect
+              `((node . ,(gptel-runner-canvas--node-key call))
+                (epoch . ,(or (plist-get call :epoch) :null))
+                ,@(gptel-runner-canvas--node
+                   run calls (gptel-runner-canvas--observed-node call)))))))
+
 (defun gptel-runner-canvas--artifact-id (item)
   "Identify retained ITEM without disclosing or accepting a file name."
   (secure-hash 'sha256 (plist-get item :file)))
@@ -250,6 +276,11 @@ apps use the directory in effect when the actions were attached."
                                    (file-name-nondirectory (plist-get item :file))))
                       (mediaType . ,(or (plist-get item :media-type) :null))
                       (epoch . ,(or (plist-get item :epoch) :null))
+                      (producer . ,(if-let* ((id (plist-get item :call-id)))
+                                       (gptel-runner-canvas--call-key
+                                        id (and (not (plist-get run :local))
+                                                (plist-get item :epoch)))
+                                     :null))
                       (published . ,(or (plist-get item :published-at) :null))))))
 
 (defun gptel-runner-canvas--list-artifacts (_app args)
@@ -263,6 +294,7 @@ apps use the directory in effect when the actions were attached."
          (tree (gptel-runner-canvas--tree run))
          (calls (gptel-runner-canvas--calls run)))
     `((root . ,(gptel-runner-canvas--node run calls tree))
+      (executions . ,(gptel-runner-canvas--executions run calls))
       (error . ,(if-let* ((failure (plist-get run :error)))
                     (gptel-runner-canvas--text failure 2048) ""))
       (artifacts . ,(gptel-runner-canvas--artifacts run))
@@ -296,7 +328,7 @@ apps use the directory in effect when the actions were attached."
          ((and (not chat) (gptel-runner-ui--pending-approvals selected))
           (gptel-runner-review-tools selected))
          ((and (not chat) decision) (gptel-runner-attention-visit live decision))
-         ((or chat (and selected (gptel-runner-ui--chat-available-p selected)))
+         (chat
           (pop-to-buffer (or (and selected (gptel-runner-call-chat-buffer selected))
                              (user-error "No chat for this node"))))
          (t
@@ -346,12 +378,8 @@ apps use the directory in effect when the actions were attached."
         (progn
           (gptel-runner-canvas--confirm
            (format "Open artifact %S from run %s?" (plist-get item :name) (plist-get run :id)))
-          (let* ((current (gptel-runner-canvas--resolve args))
-                 (file (gptel-runner-artifact-file (or (plist-get current :local) current)
-                                                   item))
-                 (enable-local-variables nil) (enable-local-eval nil))
-            (pop-to-buffer (find-file-noselect file))
-            (read-only-mode 1)
+          (let ((current (gptel-runner-canvas--resolve args)))
+            (gptel-runner-open-artifact (or (plist-get current :local) current) item)
             '((message . "Opened in Emacs"))))
       (gptel-runner-canvas--preview (gptel-runner-artifact-file source item)
                                     (plist-get item :media-type)))))
@@ -523,6 +551,18 @@ confirmation in Emacs.  No operation grants tool approvals."
   (and app (eq app gptel-runner-canvas--app)
        (eq app (gptel-canvas-get "runner"))))
 
+(defun gptel-runner-canvas--document ()
+  "Read the bundled trusted Runner dashboard."
+  (with-temp-buffer
+    (insert-file-contents gptel-runner-canvas--html)
+    (buffer-string)))
+
+(defun gptel-runner-canvas--dashboard-actions ()
+  "Return the dedicated dashboard bindings, including step controls."
+  (append (gptel-runner-canvas-actions)
+          '(("runner.receipt" . gptel-runner-canvas--receipt))
+          (gptel-runner-canvas-session-actions)))
+
 (defun gptel-runner-canvas-app (&optional directory)
   "Return the dedicated browser dashboard, registering DIRECTORY for launches.
 DIRECTORY defaults to the current buffer's directory."
@@ -536,12 +576,8 @@ DIRECTORY defaults to the current buffer's directory."
       (setq gptel-runner-canvas--app
             (gptel-canvas-create
              :id "runner" :title "Runner"
-             :html (with-temp-buffer
-                     (insert-file-contents gptel-runner-canvas--html)
-                     (buffer-string))
-             :actions (append (gptel-runner-canvas-actions)
-                              '(("runner.receipt" . gptel-runner-canvas--receipt))
-                              (gptel-runner-canvas-session-actions)))
+             :html (gptel-runner-canvas--document)
+             :actions (gptel-runner-canvas--dashboard-actions))
             gptel-runner-canvas--directories nil))
     (let ((target (or (rassoc directory gptel-runner-canvas--directories)
                       (cons (gptel-runner-jobs--id) directory))))
@@ -557,6 +593,74 @@ Use the current directory or, with a prefix argument, prompt for one."
                           (read-directory-name "Runner workspace: " nil nil t))))
   (let ((app (gptel-runner-canvas-app directory)))
     (gptel-canvas-open app)))
+
+(defun gptel-runner-canvas--step-target ()
+  "Identify the exact local or worker call under inspection."
+  (let* ((publication (gptel-runner-artifact-context))
+         (worker (and (not publication) (gptel-runner-jobs-ui--target)))
+         (call (unless (or publication worker)
+                 (or gptel-runner-ui--approval-call (cdr (gptel-runner-ui--run-context)))))
+         (source (or (car publication) (and call (gptel-runner-call-run call))))
+         (live (gptel-runner-run-p source))
+         (id (cond (live (concat "local:" (gptel-runner-run-id source)))
+                   (worker (concat "background:" (nth 1 worker)))
+                   (source (concat "background:" (plist-get source :id)))))
+         (key (cond (publication
+                     (gptel-runner-canvas--call-key
+                      (or (plist-get (cdr publication) :call-id)
+                          (user-error "No producing call recorded for this publication"))
+                      (unless live (plist-get (cdr publication) :epoch))))
+                    ((eq (car-safe worker) 'background-call)
+                     (gptel-runner-canvas--call-key (nth 3 worker) (nth 2 worker)))
+                    (call (gptel-runner-canvas--call-key (gptel-runner-call-id call) nil)))))
+    (unless (and id key) (user-error "Select a Runner call, chat or published artifact"))
+    (let* ((run (gptel-runner-canvas--resolve (list (cons 'id id))))
+           (selected (gptel-runner-canvas--call run key)))
+      (when (and live (or (not (eq source (plist-get run :local)))
+                          (and call (not (eq call (plist-get selected :local))))))
+        (user-error "This call is no longer available"))
+      `((runId . ,id) (nodeId . ,key) (view . "runs") (panel . "step")))))
+
+(defun gptel-runner-canvas--step-actions (id)
+  "Limit the built-in graph to the selected run ID, excluding launches."
+  (let ((store (and (string-prefix-p "background:" id) (gptel-runner-jobs--root))))
+    (cl-loop for (name . handler) in (gptel-runner-canvas--dashboard-actions)
+             when (member name '("runner.snapshot" "runner.detail" "runner.inspect"
+                                 "runner.readArtifact" "runner.action" "runner.session"
+                                 "runner.message" "runner.receipt" "runner.changes"))
+             collect
+             (let ((snapshot (equal name "runner.snapshot"))
+                   (fn handler))
+               (cons name
+                     (lambda (app args)
+                       (when (and store (not (equal store (gptel-runner-jobs--root))))
+                         (user-error "The active Runner job directory has changed"))
+                       (if snapshot
+                           (let ((run (gptel-runner-canvas--resolve (list (cons 'id id)))))
+                             `((runs . ,(vector (gptel-runner-canvas--summary run))) (jobs . [])))
+                         (unless (and (equal id (alist-get 'id args)) (not (assq 'job args)))
+                           (user-error "This graph is limited to one run"))
+                         (funcall fn app args))))))))
+
+;;;###autoload
+(defun gptel-runner-show-step-in-graph (&optional display)
+  "Open the current Runner call or publication's exact step in a new graph.
+Use the configured Canvas DISPLAY.  With a prefix, open beside in WebKit.
+The new view consumes its initial selection after registering its actions.
+No existing Runner tab receives a navigation request."
+  (interactive (list (and current-prefix-arg 'xwidget)))
+  (let ((target (gptel-runner-canvas--step-target)))
+    (unless (and (require 'gptel-canvas nil t) (gptel-canvas-available-p))
+      (user-error "Install and enable gptel-canvas to view the graph"))
+    (let ((app (gptel-canvas-create
+                :id (concat "runner-step-" (gptel-runner-jobs--id))
+                :title (truncate-string-to-width
+                        (format "Runner · %s · %s" (alist-get 'runId target)
+                                (alist-get 'nodeId target)) 150)
+                :html (gptel-runner-canvas--document)
+                :state (list (cons 'focus target))
+                :actions (gptel-runner-canvas--step-actions (alist-get 'runId target)))))
+      (gptel-runner--open-canvas app display))))
 
 (provide 'gptel-runner-canvas)
 ;;; gptel-runner-canvas.el ends here

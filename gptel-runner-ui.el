@@ -14,6 +14,9 @@
 (require 'button)
 (require 'gptel-runner-core)
 (require 'gptel-runner-attention)
+(require 'gptel-runner-artifacts)
+
+(autoload 'gptel-runner-show-step-in-graph "gptel-runner-canvas" nil t)
 
 (declare-function gptel-runner-save-run "gptel-runner-store")
 (declare-function gptel-runner-load-run "gptel-runner-store")
@@ -1509,6 +1512,14 @@ With prefix argument DELETE-SNAPSHOTS, also delete their durable snapshots."
 (transient-define-prefix gptel-runner-dashboard-menu ()
   "Show actions for the selected dashboard row."
   [["Inspect"
+    ("G" "Show this step in graph" gptel-runner-show-step-in-graph
+     :inapt-if-not gptel-runner-ui--call-at-point)
+    ("A" "Open artifact" gptel-runner-open-artifact
+     :inapt-if-not gptel-runner-ui--run-at-point-p)
+    ("D" "Compare artifacts" gptel-runner-compare-artifacts
+     :inapt-if-not gptel-runner-ui--run-at-point-p)
+    ("B" "Preview artifact" gptel-runner-preview-artifact
+     :inapt-if-not gptel-runner-ui--run-at-point-p)
     ("j" "Child transcripts" gptel-runner-dashboard-child-transcripts
      :inapt-if-not gptel-runner-ui--run-at-point-p)
     ("m" "Node messages" gptel-runner-dashboard-messages

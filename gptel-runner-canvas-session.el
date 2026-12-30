@@ -33,6 +33,12 @@
   "Determine whether CALL on RUN can take instructions or feedback."
   (let ((live (plist-get call :local)))
     (when (and (eq (plist-get run :state) 'running)
+               ;; Historical calls are inspectable even when a newer
+               ;; execution of the same step is currently taking input.
+               (or (not (plist-get call :node))
+                   (eq call (cl-find (plist-get call :node) (plist-get run :calls)
+                                     :key (lambda (item) (plist-get item :node))
+                                     :test #'equal :from-end t)))
                (or live (and (equal (plist-get run :epoch) (plist-get call :epoch))
                              (natnump (plist-get call :generation))
                              (eq (plist-get call :kind) 'agent))))

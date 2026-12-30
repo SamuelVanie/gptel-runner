@@ -237,6 +237,10 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   button,select {min-height:44px}
   select {font-size:16px}
 }
+#app.focused {display:block}
+#app.focused aside {height:auto;position:static;padding:10px var(--pad);border:0}
+#app.focused .brand {padding:0;font-size:16px}
+#app.focused :is(#wide,#narrow,#follow-label) {display:none}
 </style>
 </head>
 <body>
@@ -341,7 +345,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   const compact = matchMedia("(max-width:850px),(max-height:600px)");
   const toggle = document.getElementById("pipeline-toggle");
   const pan = document.getElementById("pan");
-  let expanded = false;
+  let expanded = Boolean(window.gptel?.state.value?.focus);
   function layout() {
     const focused = document.activeElement;
     toggle.hidden = !compact.matches;
@@ -454,6 +458,8 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   let currentRun=null,refreshVersion=0,refreshing=false,acting=false,viewUpdate;
   const rememberedNodes=new Map();
   const follow=byId("follow");
+  const initialFocus=bridge.state.value?.focus;
+  if(initialFocus) byId("app").classList.add("focused");
   let tabView={};
   const state=()=>tabView;
   const showingJobs=()=>state().view==="jobs";
@@ -549,7 +555,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     for (const action of target.actions || []) {
       const args=job ? {job:target.id,revision:target.revision}
         : {id:run?.id ?? target.id, revision:run?.revision ?? target.revision};
-      if(run) args.node=target.id;
+      if(run) args.node=target.execution || target.id;
       const title=captions[action] || readable(action);
       const control=button(["resume","retry","run"].includes(action)?"solid":"",
         ()=>perform({...args,action}),title);
@@ -582,6 +588,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   const workspace=byId("workspace");
   let allowed=[],launchTarget=null;
   async function loadWorkflows() {
+    if(initialFocus) return;
     try {
       const {workflows,defaultTarget}=await bridge.call("runner.workflows",{});
       if(launcher.open) return;
@@ -656,6 +663,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   launcher.oncancel=event=>{if(acting) event.preventDefault();};
 
   function navigation() {
+    if(initialFocus) return;
     const id=activeRun()?.id, isJobs=showingJobs();
     const key=JSON.stringify([id,isJobs,runs,jobs.length]);
     if(previousNavigation===key) return;
@@ -696,6 +704,31 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   const nameOf=n=>n.label || n.id;
   const serial=n=>["sequence","observed","try","finalize"].includes(n.kind);
   const leaves=n=>children(n).length ? children(n).flatMap(leaves) : [n];
+  // Keep the live topology and its pending decisions visible even when
+  // the inspector is pinned to a different iteration of a repeated step.
+  function resolveStep(run,key,steps=leaves(run.root)) {
+    const leaf=steps.find(n=>n.id===key);
+    if(leaf) return leaf;
+    const call=run.executions?.find(c=>c.id===key);
+    const parent=call && steps.find(n=>n.id===call.node);
+    if(parent) return {...parent,...call,agent:call.agent || parent.agent,role:parent.role};
+  }
+  function executionPicker(run,step) {
+    const node=step.node || step.id;
+    const calls=(run.executions || []).filter(c=>c.node===node);
+    // A skipped or pending step can still have a single older execution.
+    if(!calls.length || (calls.length===1 && step.execution)) return;
+    const picker=el("select");
+    picker.setAttribute("aria-label","Step execution");
+    picker.add(new Option("Follow current step",node,false,node===step.id));
+    calls.forEach((c,i)=>{
+      const label=["Call "+(i+1),c.epoch!=null?"Epoch "+c.epoch:null,
+        c.iteration!=null?"Iteration "+c.iteration:null,status(c)].filter(Boolean).join(" · ");
+      picker.add(new Option(label,c.id,false,c.id===step.id));
+    });
+    picker.onchange=()=>selectNode({id:run.id,node:picker.value}).catch(report);
+    return picker;
+  }
   function groupLabel(n) {
     const kind=n.kind==="try"?"Recovery":readable(n.kind);
     return [n.role,kind,n.iteration?"×"+n.iteration:null].filter(Boolean).join(" · ");
@@ -709,7 +742,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       node.title=[nameOf(n),n.role,n.agent,status(n)].filter(Boolean).join(" · ");
       node.dataset.node=n.id;
       node.dataset.tone=state;
-      node.setAttribute("aria-pressed",String(n.id===selected?.id));
+      node.setAttribute("aria-pressed",String(n.id===(selected?.node || selected?.id)));
       return node;
     }
     const group=div(serial(n)?"series":"fan",...children(n).map(child=>subtree(child)));
@@ -795,9 +828,24 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     const attention=steps.filter(n=>n.attention);
     const chosen=state().runId===run.id ? state().nodeId : rememberedNodes.get(run.id);
     const previous=selected;
-    selected=steps.find(n=>n.id===chosen) || attention[0] || steps.find(n=>tone(n)==="fail")
+    const requested=resolveStep(run,chosen,steps);
+    if(!requested && chosen?.startsWith("call:")) {
+      ++inspecting;
+      ++sessionSequence;
+      selected=step=null;
+      previousGraph=inspected="";
+      displayPage("empty");
+      byId("empty").replaceChildren(el("h1","","This call is no longer available"),
+        button("",()=>selectNode({id:run.id,node:steps[0].id}),"Show current graph"));
+      return;
+    }
+    selected=requested || attention[0] || steps.find(n=>tone(n)==="fail")
       || steps.find(n=>tone(n)==="busy")
       || steps.filter(n=>n.state==="succeeded").pop() || steps[0];
+    if(!selected.node && selected.actions?.length) {
+      const latest=run.executions?.findLast(c=>c.node===selected.id);
+      if(latest) selected={...selected,execution:latest.id};
+    }
     const serialRoot=serial(run.root) && children(run.root).length;
     const stages=serialRoot ? children(run.root) : [run.root];
     const pane=currentPanel();
@@ -821,7 +869,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       (skipped?" · "+skipped+" skipped":"");
     const summary=div("row",el("h2","",observed?"Observed calls":"Pipeline"),span("small",count));
     if(attention.length) {
-      const next=attention[(attention.indexOf(selected)+1)%attention.length];
+      const next=attention[(attention.findIndex(n=>n.id===selected.id)+1)%attention.length];
       byId("summary").replaceChildren(summary,button("notice-link",()=>selectNode({id:run.id,node:next.id}),
         status(run)+" →"));
     } else byId("summary").replaceChildren(summary);
@@ -850,7 +898,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     } else {
       const meta=div("meta",selected.agent,selected.role,timeText(selected),
         selected.attempts ? "Attempts "+selected.attempts:null,
-        selected.iteration ? "Iteration "+selected.iteration:null);
+        selected.iteration ? "Iteration "+selected.iteration:null,executionPicker(run,selected));
       byId("node-info").replaceChildren(div("spread",
         div("",div("row",el("h2","",nameOf(selected)),badge(selected)),meta),
         actions(selected,run)));
@@ -858,14 +906,16 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     }
   }
   const currentPanel=()=>detail && state().runId===detail.id ? state().panel || "step" : "step";
-  const currentFile=(files=[])=>files.find(f=>f.id===state().artifact) || files[0];
+  const currentFile=(files=[])=>state().artifact
+    ? files.find(f=>f.id===state().artifact) : files.at(-1);
   function renderFiles(run,files) {
     const file=currentFile(files);
     if(!file) {
       ++inspecting;
       inspected="";
       byId("files").replaceChildren();
-      byId("node-info").replaceChildren(el("p","empty","No published artifacts for this run."));
+      byId("node-info").replaceChildren(el("p","empty",state().artifact
+        ? "This publication is no longer available." : "No published artifacts for this run."));
       byId("text").replaceChildren();
       return;
     }
@@ -885,13 +935,17 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
         notify(reply.message);
       } finally { open.disabled=acting=false; }
     },"Open in Emacs ↗");
+    const producer=file.producer && resolveStep(run,file.producer);
+    const back=producer && button("",()=>selectNode({id:run.id,node:producer.id}),
+      "Show producing step · "+nameOf(producer));
     byId("node-info").replaceChildren(div("spread",div("",el("h2","",file.name),
-      div("meta",file.mediaType,file.epoch!=null?"Epoch "+file.epoch:null,stamp(file.published))),open));
+      div("meta",file.mediaType,file.epoch!=null?"Epoch "+file.epoch:null,stamp(file.published))),
+      div("row",back,open)));
     inspect(run,null,false,file);
   }
   async function inspect(run,node,force=false,file=null) {
     const item=node || run;
-    const key=JSON.stringify([run.id,item.id,item.state,item.finished,item.attempts,item.iteration,item.attention,
+    const key=JSON.stringify([run.id,item.id,item.execution,item.state,item.finished,item.attempts,item.iteration,item.attention,
       file?.id,file?.published,node || file ? null : leaves(run.root).map(n=>n.state)]);
     if(!force && key===inspected) return;
     inspected=key;
@@ -904,7 +958,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     box.replaceChildren(el("p","small","Loading…"));
     try {
       const data=file ? await bridge.call("runner.readArtifact",{id:run.id,artifact:file.id})
-        : await bridge.call("runner.inspect",node?{id:run.id,node:node.id}:{id:run.id});
+        : await bridge.call("runner.inspect",node?{id:run.id,node:node.execution || node.id}:{id:run.id});
       if(request!==inspecting) return;
       const parts=[];
       if(file) {
@@ -1025,7 +1079,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
         currentRun=row.id;
         detail=result;
         renderRun(detail);
-        renderSession(detail,selected,currentPanel());
+        if(selected) renderSession(detail,selected,currentPanel());
         await refreshReceipts(row.id);
         if(version!==refreshVersion) return;
       }
@@ -1212,7 +1266,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   };
   async function renderSession(run,selected,pane) {
     const sequence=++sessionSequence;
-    const key=JSON.stringify([run.id,selected?.id,selected?.iteration,selected?.started]);
+    const key=JSON.stringify([run.id,selected?.execution || selected?.id,selected?.iteration,selected?.started]);
     if(step?.key!==key || pane!=="step" || !selected?.actions?.length) {
       step=null;
       sessionBox.hidden=changes.hidden=true;
@@ -1223,7 +1277,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
       queueKey="";
     }
     if(pane!=="step" || !selected?.actions?.length) return;
-    const args={id:run.id,node:selected.id,revision:run.revision};
+    const args={id:run.id,node:selected.execution || selected.id,revision:run.revision};
     try {
       const data=await bridge.call("runner.session",args);
       if(sequence!==sessionSequence) return;
@@ -1271,7 +1325,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   }
   async function selectNode({id,node},agent=false) {
     const target=id===detail?.id ? detail : await bridge.call("runner.detail",{id});
-    if(!leaves(target.root).some(n=>n.id===node)) throw new Error("Unknown step.");
+    if(!resolveStep(target,node)) throw new Error("Unknown step.");
     rememberedNodes.set(id,node);
     await navigate({view:"runs",runId:id,nodeId:node,panel:"step",artifact:null},agent);
     return {id,node};
@@ -1281,7 +1335,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     const target=id===detail?.id ? detail : await bridge.call("runner.detail",{id});
     if(artifact && (panel!=="artifacts" || !target.artifacts?.some(f=>f.id===artifact)))
       throw new Error("Unknown artifact.");
-    if(panel==="artifacts" && !artifact) artifact=target.artifacts?.[0]?.id || null;
+    if(panel==="artifacts" && !artifact) artifact=target.artifacts?.at(-1)?.id || null;
     await navigate({view:"runs",runId:id,panel,artifact,
       nodeId:id===detail?.id ? selected?.id : rememberedNodes.get(id) || null},agent);
     return {id,panel,artifact};
@@ -1296,7 +1350,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     return {view:"jobs"};
   }
   bridge.action("view.selectRun","Show one run using {id} from runner.snapshot.",args=>selectRun(args,true));
-  bridge.action("view.selectNode","Show a step using {id, node} with run ID and leaf ID.",args=>selectNode(args,true));
+  bridge.action("view.selectNode","Show a step using {id, node} with a run ID and leaf or execution ID.",args=>selectNode(args,true));
   bridge.action("view.selectPanel","Show {id, panel, artifact?} for a run. Panel is step, result or artifacts. Optional artifact ID selects a preview.",args=>selectPanel(args,true));
   bridge.action("view.selectJob","Show the schedule and history for a job using {id}.",args=>selectJob(args,true));
   bridge.action("view.showJobs","Open the list of registered jobs.",()=>showJobs(true));
@@ -1306,6 +1360,8 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     await viewUpdate;
     if(showingJobs()) return {view:"jobs",job:activeJob()?.id};
     return {view:"runs",id:detail?.id,node:selected?.id,panel:currentPanel(),
+      call:selected?.execution || (selected?.id.startsWith("call:") ? selected.id : null),
+      iteration:selected?.iteration ?? null,
       artifact:currentPanel()==="artifacts" ? currentFile(detail?.artifacts)?.id : null};
   });
   bridge.action("view.refresh","Refresh Runner state in this window.",async()=>{
@@ -1320,7 +1376,9 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     const shared=bridge.state.value;
     if(follow.checked && shared?.view) displayView(shared);
   };
-  displayView({});
+  // A native jump belongs to this newly registered view alone. Never
+  // publish it through the agent's shared state or dispatch to another tab.
+  displayView(initialFocus || {});
   loadWorkflows();
   document.addEventListener("visibilitychange",()=>{if(!document.hidden) {refresh(); loadWorkflows();}});
   setInterval(()=>{
