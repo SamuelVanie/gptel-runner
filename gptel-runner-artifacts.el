@@ -64,11 +64,11 @@ Recheck the original registry before following a reference."
 
 (defun gptel-runner-artifacts--choices (artifacts)
   "Return a completion alist with distinct labels for ARTIFACTS.
-Keep unique names unchanged.  Qualify repeated names with the epoch, when
-available, and retained filename.  Resolve remaining label collisions in
-publication order, reserving literal names even when they resemble labels."
+Keep unique names unchanged.  Number each version of a repeated name
+in publication order and show the worker epoch and retained filename.
+Reserve literal names even when they resemble generated labels."
   (let ((names (make-hash-table :test #'equal))
-        (used (make-hash-table :test #'equal))
+        (versions (make-hash-table :test #'equal))
         (choices (mapcar (lambda (item) (cons (gptel-runner-artifacts--name item) item))
                          artifacts)))
     (dolist (choice choices)
@@ -77,47 +77,42 @@ publication order, reserving literal names even when they resemble labels."
       (when (> (gethash (car choice) names) 1)
         (let* ((item (cdr choice))
                (epoch (plist-get item :epoch))
-               (base (format "%s [%s%s]" (car choice)
-                             (if epoch (format "epoch %s; " epoch) "")
+               (version (cl-incf (gethash (car choice) versions 0)))
+               (base (format "%s · v%d%s [%s%s]" (car choice) version
+                             (if (= version (gethash (car choice) names)) " (latest)" "")
+                             (if epoch (format "epoch %s · " epoch) "")
                              (plist-get item :file)))
                (label base)
                (number 1))
-          ;; Filenames distinguish normal publications, including repeated
-          ;; names in one epoch.  Also handle duplicate imported descriptors
-          ;; and literal names that happen to match a generated label.
-          (while (or (gethash label names) (gethash label used))
+          (while (gethash label names)
             (setq label (format "%s #%d" base (cl-incf number))))
-          (setcar choice label)))
-      (puthash (car choice) t used))
+          (setcar choice label)
+          (puthash label 1 names))))
     choices))
 
 (defun gptel-runner-artifacts--versions (source &optional comparing)
   "Choose a name and return its publication choices from SOURCE.
 When COMPARING, offer only names with at least two publications."
-  (let* ((artifacts (gptel-runner-artifacts source))
-         (names (delete-dups (mapcar #'gptel-runner-artifacts--name artifacts)))
-         (choices (gptel-runner-artifacts--choices artifacts)))
+  (let ((groups (make-hash-table :test #'equal))
+        names)
+    (dolist (entry (gptel-runner-artifacts--choices (gptel-runner-artifacts source)))
+      (let ((name (gptel-runner-artifacts--name (cdr entry))))
+        (unless (gethash name groups) (push name names))
+        (push entry (gethash name groups))))
     (unless names (user-error "This run has no artifacts"))
+    (setq names (nreverse names))
     (when comparing
-      (setq names (cl-remove-if-not
-                   (lambda (name)
-                     (> (cl-count name artifacts :key #'gptel-runner-artifacts--name
-                                  :test #'equal) 1))
-                   names)))
+      (setq names (cl-remove-if-not (lambda (name) (cdr (gethash name groups))) names)))
     (unless names (user-error "No artifact has two publications"))
-    (let ((name (if (cdr names)
-                    (completing-read "Artifact: " names nil t)
-                  (car names))))
-      (cl-remove-if-not
-       (lambda (choice) (equal (gptel-runner-artifacts--name (cdr choice)) name))
-       choices))))
+    (gethash (if (cdr names) (completing-read "Artifact: " names nil t) (car names))
+             groups)))
 
 (defun gptel-runner-artifacts--pick (choices &optional prompt)
-  "Read a publication from CHOICES with PROMPT, defaulting to the latest."
+  "Read from newest-first CHOICES with PROMPT, defaulting to the latest."
   (unless choices (user-error "No matching publication"))
   (if (null (cdr choices)) (cdar choices)
     (let ((label (completing-read (or prompt "Publication: ") choices nil t
-                                  nil nil (caar (last choices)))))
+                                  nil nil (caar choices))))
       (or (cdr (assoc label choices))
           (user-error "Unknown publication")))))
 
