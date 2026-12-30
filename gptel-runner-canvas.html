@@ -408,7 +408,8 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     return "busy";
   }
   const readable = s => String(s || "unknown").replace(/[-_]/g," ").replace(/^./, c=>c.toUpperCase());
-  const status = row => row.attention ? "Needs input" : readable(row.state);
+  const status = row => row.attention
+    ? row.attention+" decision"+(row.attention===1?"":"s")+" pending" : readable(row.state);
   const badge = row => span("state "+tone(row),status(row));
   const shortId = id => "#"+id.split("-").pop().slice(-9);
   const runName = r => r.goal || readable(r.workflow);
@@ -791,10 +792,11 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
   new ResizeObserver(drawConnections).observe(byId("track"));
   function renderRun(run) {
     const steps=leaves(run.root);
-    const attention=steps.filter(n=>n.attention || tone(n)==="block" || tone(n)==="fail");
+    const attention=steps.filter(n=>n.attention);
     const chosen=state().runId===run.id ? state().nodeId : rememberedNodes.get(run.id);
     const previous=selected;
-    selected=steps.find(n=>n.id===chosen) || attention[0] || steps.find(n=>tone(n)==="busy")
+    selected=steps.find(n=>n.id===chosen) || attention[0] || steps.find(n=>tone(n)==="fail")
+      || steps.find(n=>tone(n)==="busy")
       || steps.filter(n=>n.state==="succeeded").pop() || steps[0];
     const serialRoot=serial(run.root) && children(run.root).length;
     const stages=serialRoot ? children(run.root) : [run.root];
@@ -821,7 +823,7 @@ details summary {cursor:pointer;font-size:13px;color:var(--muted);margin-bottom:
     if(attention.length) {
       const next=attention[(attention.indexOf(selected)+1)%attention.length];
       byId("summary").replaceChildren(summary,button("notice-link",()=>selectNode({id:run.id,node:next.id}),
-        attention.length+" need"+(attention.length===1?"s":"")+" attention →"));
+        status(run)+" →"));
     } else byId("summary").replaceChildren(summary);
     drawGraph(run,stages);
     if(!previous || previous.id!==selected.id) {

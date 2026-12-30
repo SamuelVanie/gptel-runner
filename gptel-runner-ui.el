@@ -13,6 +13,7 @@
 (require 'transient)
 (require 'button)
 (require 'gptel-runner-core)
+(require 'gptel-runner-attention)
 
 (declare-function gptel-runner-save-run "gptel-runner-store")
 (declare-function gptel-runner-load-run "gptel-runner-store")
@@ -232,12 +233,16 @@ An elided value retains its complete unpropertized text as hover help."
                  (concat " · " summary) ""))
      'face 'warning)))
 
-(defun gptel-runner-ui--call-state (call)
-  "Return CALL's dashboard state, including an active tool name."
-  (let ((state (gptel-runner-call-state call))
-        (pending (gptel-runner-ui--pending-approvals call)))
+(cl-defun gptel-runner-ui--call-state
+    (call &optional (decisions (gptel-runner-attention-decisions
+                                (gptel-runner-call-run call) call)))
+  "Return CALL's dashboard state, including DECISIONS and active tools."
+  (let ((state (gptel-runner-call-state call)))
     (cond
-     (pending (gptel-runner-ui--approval-count (length pending)))
+     (decisions (gptel-runner-attention-summary decisions))
+     ((and (eq state 'waiting-feedback)
+           (plist-get (gptel-runner-call-driver-data call) :feedback-active))
+      (gptel-runner-ui--state 'revising))
      ((eq state 'retry-wait)
       (or (gptel-runner-ui--retry-state call) (gptel-runner-ui--state state)))
      ((eq state 'failed)
@@ -333,8 +338,9 @@ An elided value retains its complete unpropertized text as hover help."
        ((and (listp failure) (eq (plist-get failure :type) 'request-error))
         (propertize "failed · retry with ? t" 'face 'error))))))
 
-(defun gptel-runner-ui--run-entry (run)
-  "Return the dashboard summary entry for RUN."
+(cl-defun gptel-runner-ui--run-entry
+    (run &optional (decisions (gptel-runner-attention-decisions run)))
+  "Return the dashboard summary entry for RUN and its DECISIONS."
   (list
    (list 'run (gptel-runner-run-id run))
    (gptel-runner-ui--row-vector
@@ -344,20 +350,19 @@ An elided value retains its complete unpropertized text as hover help."
       (run . ,(gptel-runner-run-id run))
       ,@(gptel-runner-ui--context-cells (gptel-runner-run-workspace run)
                                        (gptel-runner-run-goal run))
-      (state . ,(let ((count (cl-loop for call in (gptel-runner-run-active-calls run)
-                                      sum (length (gptel-runner-ui--pending-approvals call)))))
-                  (if (> count 0) (gptel-runner-ui--approval-count count)
-                    (or (gptel-runner-ui--request-recovery run)
-                        (gptel-runner-ui--run-state
-                         (gptel-runner-run-state run) (gptel-runner-auto-approve-tools-p run))))))
+      (state . ,(or (gptel-runner-attention-summary decisions)
+                    (gptel-runner-ui--request-recovery run)
+                    (gptel-runner-ui--run-state
+                     (gptel-runner-run-state run) (gptel-runner-auto-approve-tools-p run))))
       (elapsed . ,(gptel-runner-ui--elapsed (gptel-runner-run-started-at run)
                                             (gptel-runner-run-finished-at run)))
       (attempts . "-")
       (iteration . "-")
       ,@(gptel-runner-ui--budget-cells run)))))
 
-(defun gptel-runner-ui--call-entry (run call)
-  "Return the dashboard detail entry for CALL belonging to RUN."
+(cl-defun gptel-runner-ui--call-entry
+    (run call &optional (decisions (gptel-runner-attention-decisions run call)))
+  "Return the dashboard detail entry for CALL and DECISIONS in RUN."
   (let ((node (gptel-runner-call-node call)))
     (list
      (list 'call (gptel-runner-call-id call))
@@ -368,7 +373,7 @@ An elided value retains its complete unpropertized text as hover help."
                     (when-let* ((agent (gptel-runner-call-agent call)))
                       (format "%s" (gptel-runner-agent-name agent)))))
         (call . ,(gptel-runner-call-id call))
-        (state . ,(gptel-runner-ui--call-state call))
+        (state . ,(gptel-runner-ui--call-state call decisions))
         (elapsed . ,(gptel-runner-ui--elapsed (gptel-runner-call-started-at call)
                                               (gptel-runner-call-finished-at call)))
         (attempts . ,(number-to-string
@@ -395,9 +400,13 @@ An elided value retains its complete unpropertized text as hover help."
         (when headers
           (push (gptel-runner-ui--workflow-entry name (length runs)) entries))
         (dolist (run runs)
-          (push (gptel-runner-ui--run-entry run) entries)
-          (dolist (call (gptel-runner-run-calls run))
-            (push (gptel-runner-ui--call-entry run call) entries)))))
+          (let ((decisions (gptel-runner-attention-decisions run)))
+            (push (gptel-runner-ui--run-entry run decisions) entries)
+            (dolist (call (gptel-runner-run-calls run))
+              (push (gptel-runner-ui--call-entry
+                     run call (cl-remove-if-not
+                               (lambda (item) (eq call (plist-get item :call))) decisions))
+                    entries))))))
     (nreverse entries)))
 
 (defun gptel-runner-ui--entries ()
@@ -906,7 +915,7 @@ When NODE is nil, include every participant.  VISIT opens a node chat."
   (insert (propertize
            (format "  %s%s\n" (or (plist-get interaction :source-buffer) "Agent")
                    (if (plist-get interaction :outside-access) " · outside directory" ""))
-           'face 'bold))
+           'face 'bold 'runner-section (plist-get interaction :id)))
   (dolist (tool (plist-get interaction :tools))
     (insert (propertize (format "  %s\n" (plist-get tool :name))
                         'face 'font-lock-function-name-face))
@@ -1093,13 +1102,13 @@ Use the dashboard menu to open the full chat or event journal directly."
            'open (tabulated-list-get-id))
     (let* ((call (gptel-runner-ui--call-at-point))
            (run (if call (gptel-runner-call-run call) (gptel-runner-ui--run-at-point)))
+           (decision (car (gptel-runner-attention-decisions run call)))
            (final (gptel-runner-ui--final-text-call run call)))
       (cond
        ((gptel-runner-ui--pending-approvals call) (gptel-runner-review-tools call))
-       ((and run (null call)
-             (setq call (cl-find-if #'gptel-runner-ui--pending-approvals
-                                    (gptel-runner-run-calls run))))
-        (gptel-runner-review-tools call))
+       ((eq (plist-get decision :kind) 'approval)
+        (gptel-runner-review-tools (plist-get decision :call)))
+       (decision (gptel-runner-attention-visit run decision))
        (final
         (gptel-runner-ui--show-result
          (format "*gptel-runner result:%s*" (gptel-runner-run-id run))
@@ -1356,6 +1365,16 @@ With ALLOW-EMPTY, an iteration increase alone is sufficient."
 (defun gptel-runner-ui--select-new-run (row)
   "Refresh the current dashboard and select the new run ROW."
   (when (derived-mode-p 'gptel-runner-dashboard-mode)
+    (pcase row
+      (`(call ,id)
+       (when-let* ((parent (cl-find-if
+                            (lambda (run)
+                              (cl-find id (gptel-runner-run-calls run)
+                                       :key #'gptel-runner-call-id :test #'equal))
+                            (gptel-runner-list-runs))))
+         (setq gptel-runner-dashboard--collapsed
+               (remove (list 'run (gptel-runner-run-id parent))
+                       gptel-runner-dashboard--collapsed)))))
     (gptel-runner-dashboard-refresh)
     (goto-char (gptel-runner-dashboard--position-from-state
                 (list :id row :line 1 :column 2)))))

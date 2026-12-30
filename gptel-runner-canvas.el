@@ -73,9 +73,8 @@ apps use the directory in effect when the actions were attached."
         :goal (gptel-runner-run-goal run)
         :started-at (gptel-runner-run-started-at run)
         :finished-at (gptel-runner-run-finished-at run)
-        :calls (mapcar #'gptel-runner-canvas--local-call
-                       (if detail (gptel-runner-run-calls run)
-                         (gptel-runner-run-active-calls run)))
+        :calls (when detail (mapcar #'gptel-runner-canvas--local-call
+                                    (gptel-runner-run-calls run)))
         :tree (and detail (gptel-runner-jobs--node-tree
                            run (gptel-runner--source-root run)))))
 
@@ -104,18 +103,16 @@ apps use the directory in effect when the actions were attached."
   (format "%s/%s/%s" (plist-get run :epoch) (plist-get run :generation)
           (plist-get run :state)))
 
+(defun gptel-runner-canvas--decisions (run)
+  "Return pending decisions for RUN, sharing one snapshot across a tree."
+  (if (plist-member run :decisions) (plist-get run :decisions)
+    (gptel-runner-attention-decisions (or (plist-get run :local) run))))
+
 (defun gptel-runner-canvas--attention (run call)
-  "Count pending interactions on CALL belonging to RUN."
-  (if (and call (eq (plist-get run :state) 'running)
-           (equal (plist-get run :epoch) (plist-get call :epoch))
-           (not (gptel-runner--terminal-p (plist-get call :state))))
-      (max (if (or (eq (plist-get call :state) 'waiting-confirmation)
-                   (and (eq (plist-get call :state) 'waiting-feedback)
-                        (not (plist-get call :feedback-active))))
-               1 0)
-           (length (if-let* ((local (plist-get call :local)))
-                       (gptel-runner-gptel-pending-interactions local)
-                     (gptel-runner-jobs-ui--call-interactions run call))))
+  "Count pending decisions on CALL belonging to RUN."
+  (if call
+      (cl-count (or (plist-get call :local) call) (gptel-runner-canvas--decisions run)
+                :key (lambda (item) (plist-get item :call)) :test #'eq)
     0))
 
 (defun gptel-runner-canvas--controls (run)
@@ -139,8 +136,7 @@ apps use the directory in effect when the actions were attached."
       (closed . ,(if (eq (plist-get run :phase) 'closed) t :false))
       (started . ,(or (plist-get run :started-at) (plist-get run :created-at) :null))
       (finished . ,(or (plist-get run :finished-at) :null))
-      (attention . ,(cl-loop for call in (plist-get run :calls)
-                             sum (gptel-runner-canvas--attention run call)))
+      (attention . ,(length (gptel-runner-canvas--decisions run)))
       (revision . ,(gptel-runner-canvas--revision run))
       (actions . ,(gptel-runner-canvas--controls run)))))
 
@@ -263,6 +259,7 @@ apps use the directory in effect when the actions were attached."
 (defun gptel-runner-canvas--detail (_app args)
   "Describe a single workflow tree selected by ARGS."
   (let* ((run (gptel-runner-canvas--resolve args))
+         (run (cons :decisions (cons (gptel-runner-canvas--decisions run) run)))
          (tree (gptel-runner-canvas--tree run))
          (calls (gptel-runner-canvas--calls run)))
     `((root . ,(gptel-runner-canvas--node run calls tree))
@@ -293,12 +290,12 @@ apps use the directory in effect when the actions were attached."
 (defun gptel-runner-canvas--open (run call chat)
   "Visit RUN or CALL in Emacs, preferring CHAT when requested."
   (if-let* ((live (plist-get run :local)))
-      (let ((selected (or (plist-get call :local)
-                          (cl-find-if #'gptel-runner-ui--pending-approvals
-                                      (gptel-runner-run-active-calls live)))))
+      (let* ((decision (car (gptel-runner-attention-decisions live (plist-get call :local))))
+             (selected (or (plist-get call :local) (plist-get decision :call))))
         (cond
          ((and (not chat) (gptel-runner-ui--pending-approvals selected))
           (gptel-runner-review-tools selected))
+         ((and (not chat) decision) (gptel-runner-attention-visit live decision))
          ((or chat (and selected (gptel-runner-ui--chat-available-p selected)))
           (pop-to-buffer (or (and selected (gptel-runner-call-chat-buffer selected))
                              (user-error "No chat for this node"))))
