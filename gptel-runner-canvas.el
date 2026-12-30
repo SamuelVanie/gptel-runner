@@ -270,16 +270,17 @@ Legacy manifests already have an observed leaf per execution."
 (defun gptel-runner-canvas--artifacts (run)
   "Describe the distinct published artifact versions for RUN."
   (vconcat
-   (cl-loop for item in (gptel-runner-artifacts (or (plist-get run :local) run))
+   (cl-loop with source = (or (plist-get run :local) run)
+            for item in (gptel-runner-artifacts source)
             collect `((id . ,(gptel-runner-canvas--artifact-id item))
                       (name . ,(or (plist-get item :name)
                                    (file-name-nondirectory (plist-get item :file))))
                       (mediaType . ,(or (plist-get item :media-type) :null))
                       (epoch . ,(or (plist-get item :epoch) :null))
-                      (producer . ,(if-let* ((id (plist-get item :call-id)))
+                      (producer . ,(if (gptel-runner-artifacts--target source item)
                                        (gptel-runner-canvas--call-key
-                                        id (and (not (plist-get run :local))
-                                                (plist-get item :epoch)))
+                                        (plist-get item :call-id)
+                                        (unless (plist-get run :local) (plist-get item :epoch)))
                                      :null))
                       (published . ,(or (plist-get item :published-at) :null))))))
 

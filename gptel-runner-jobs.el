@@ -1768,6 +1768,29 @@ include executable properties, prompts or output values in the tree."
                                     '(:then :else :body :catch :finally))))
            (gptel-runner-node-children node)))))
 
+(defun gptel-runner-jobs--retain-producers (run previous)
+  "Keep producer rows in RUN under their original epoch in PREVIOUS.
+A checkpoint can reach disk before the corresponding manifest.  Fill in
+only missing rows, leaving existing inspection records untouched."
+  (let ((seen (make-hash-table :test #'equal)) missing)
+    (dolist (entry previous)
+      (puthash (cons (plist-get entry :epoch) (plist-get entry :id)) t seen))
+    (dolist (call (gptel-runner-run-calls run))
+      (when-let* ((epoch (plist-get (gptel-runner-call-driver-data call) :producer-epoch))
+                  (id (gptel-runner-call-id call))
+                  ((not (gethash (cons epoch id) seen))))
+        (push (list :id id :epoch epoch :kind 'elisp
+                    :node (gptel-runner-node-id (gptel-runner-call-node call))
+                    :iteration (gptel-runner-call-iteration call)
+                    :state (gptel-runner-call-state call)
+                    :started-at (gptel-runner-call-started-at call)
+                    :finished-at (gptel-runner-call-finished-at call))
+              missing)))
+    (if missing
+        (cl-stable-sort (append previous (nreverse missing)) #'<
+                        :key (lambda (item) (plist-get item :epoch)))
+      previous)))
+
 (defun gptel-runner-jobs--publish ()
   "Publish current worker inspection data and its compact manifest."
   (when gptel-runner-jobs--run
@@ -1777,6 +1800,7 @@ include executable properties, prompts or output values in the tree."
            (previous (cl-remove-if
                       (lambda (call) (= (plist-get call :epoch) epoch))
                       (plist-get gptel-runner-jobs--invocation :calls)))
+           (previous (gptel-runner-jobs--retain-producers run previous))
            (children-by-call (make-hash-table :test #'equal))
            calls outputs)
       (maphash (lambda (_id child)
@@ -1786,9 +1810,10 @@ include executable properties, prompts or output values in the tree."
       ;; also have checkpointed a chat just before its first publication.
       (dolist (call (cl-remove-if
                      (lambda (c)
-                       (and (plist-get (gptel-runner-call-driver-data c) :restored)
-                            (cl-find (gptel-runner-call-id c) previous
-                                     :key (lambda (row) (plist-get row :id)) :test #'equal)))
+                       (or (plist-get (gptel-runner-call-driver-data c) :historical)
+                           (and (plist-get (gptel-runner-call-driver-data c) :restored)
+                                (cl-find (gptel-runner-call-id c) previous
+                                         :key (lambda (row) (plist-get row :id)) :test #'equal))))
                      (gptel-runner-run-calls run)))
         (let* ((base (format "calls/%d-%s" epoch (gptel-runner-call-id call)))
                (steering (and (fboundp 'gptel-runner-steering-pending)

@@ -19,6 +19,35 @@
                 gptel-runner-store--coordinators)
        (delete-directory gptel-runner-snapshot-directory t))))
 
+(ert-deftest gptel-runner-session-interleaves-producers-with-restored-chats ()
+  (gptel-runner-session-test--with-run
+    (let ((gptel-runner-output-directory gptel-runner-snapshot-directory))
+      (gptel-runner-defworkflow session-publications (:persist t)
+        (gptel-runner-repeat-until
+         :id 'loop :max 2 :until (lambda (run) (= 2 (gptel-runner-iteration run 'loop)))
+         :body (gptel-runner-sequence
+                (gptel-runner-agent-step :id 'check :agent 'reader :prompt "Check")
+                (gptel-runner-elisp-step :id 'unpublished :function #'ignore)
+                (gptel-runner-elisp-step
+                 :id 'publish :function (lambda (run _node)
+                                          (gptel-runner-write-artifact run "note" "Saved"))))))
+      (let* ((run (gptel-runner-start 'session-publications))
+             (file (gptel-runner-run-snapshot-file run)))
+        (gptel-runner-gptel-test--handoff (pop requests) "One")
+        (gptel-runner-gptel-test--handoff (pop requests) "Two")
+        (let ((ids (mapcar #'gptel-runner-call-id (gptel-runner-run-calls run))))
+          (should (length= ids 6))
+          (gptel-runner-store-flush-pending)
+          (gptel-runner-forget-run run)
+          (setq run (gptel-runner-load-run file))
+          (let ((calls (gptel-runner-run-calls run)))
+            (should (equal (mapcar #'gptel-runner-call-id calls)
+                           (mapcar (lambda (n) (nth n ids)) '(0 2 3 5))))
+            (should (equal (mapcar #'gptel-runner-call-iteration calls) '(1 1 2 2))))
+          (should-not requests)
+          (should (buffer-live-p (gptel-runner-node-buffer run 'check)))
+          (should-not (gptel-runner-node-buffer run 'publish)))))))
+
 (ert-deftest gptel-runner-session-repeat-keeps-node-chat-and-unsent-draft ()
   (gptel-runner-session-test--with-run
     (let* ((run (gptel-runner-start

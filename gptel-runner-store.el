@@ -617,6 +617,18 @@ and for nodes that execute without a gptel conversation."
         :generation (gptel-runner-call-generation call)
         :repair (gptel-runner-call-repair-p call)))
 
+(defun gptel-runner-store--producer-record (call ordinal)
+  "Record historical Elisp CALL at ORDINAL among all retained calls.
+Only include display metadata.  In particular, do not capture executable
+code, arbitrary Elisp return values, timers or pending continuations."
+  (list :ordinal ordinal :id (gptel-runner-call-id call)
+        :node (gptel-runner-node-id (gptel-runner-call-node call))
+        :iteration (gptel-runner-call-iteration call)
+        :state (if (gptel-runner--call-terminal-p call)
+                   (gptel-runner-call-state call) 'skipped)
+        :started-at (gptel-runner-call-started-at call)
+        :finished-at (gptel-runner-call-finished-at call)))
+
 (defconst gptel-runner-store--title-prefix ";;; gptel-runner session · "
   "Prefix of the single-line session picker label in saved checkpoints.")
 
@@ -716,14 +728,26 @@ and for nodes that execute without a gptel conversation."
            (value (cons id copy) (format "child transcript %s" id))))
        (gptel-runner-run-child-chats run))
       (literal ")\n  :chat-calls (")
-      (dolist (call (gptel-runner-run-calls run))
-        (when (and (or (gptel-runner-call-buffer call)
-                       (plist-get (gptel-runner-call-driver-data call) :restored))
-                   (gethash (gptel-runner-node-id (gptel-runner-call-node call))
-                            (gptel-runner-run-chats run)))
-          (literal "\n   ")
-          (value (gptel-runner-store--call-record call) "chat call")))
-      (literal ")")
+      (let ((producers (make-hash-table :test #'equal)) (ordinal 0) records)
+        (dolist (item (gptel-runner-run-artifacts run))
+          (puthash (plist-get item :call-id) t producers))
+        (dolist (call (gptel-runner-run-calls run))
+          (cond
+           ((and (eq (gptel-runner-node-kind (gptel-runner-call-node call)) 'elisp)
+                 (gethash (gptel-runner-call-id call) producers))
+            (push (gptel-runner-store--producer-record call ordinal) records)
+            (cl-incf ordinal))
+           ((and (or (gptel-runner-call-buffer call)
+                     (plist-get (gptel-runner-call-driver-data call) :restored))
+                 (gethash (gptel-runner-node-id (gptel-runner-call-node call))
+                          (gptel-runner-run-chats run)))
+            (literal "\n   ")
+            (value (gptel-runner-store--call-record call) "chat call")
+            (cl-incf ordinal))))
+        (literal ")")
+        (when records
+          (literal "\n  :producer-calls ")
+          (value (nreverse records) "publication producers")))
       (table "iterations" (gptel-runner-run-iterations run) nil)
       (table "repeat-limits" (gptel-runner-run-repeat-limits run) nil)
       (literal "\n  :budget ")
@@ -1228,6 +1252,44 @@ Noninteractive shutdown relies on the best-effort `kill-emacs-hook' flush."
                         :feedback-interrupted interrupted
                         :discussion-wait (plist-get record :discussion-wait)))))
 
+(defun gptel-runner-store--restore-producer (run record artifact)
+  "Restore RECORD as a terminal inspection row for RUN's ARTIFACT."
+  (let* ((node (gptel-runner--resolve-node run (plist-get record :node)))
+         (id (plist-get record :id))
+         (epoch (plist-get artifact :epoch))
+         (state (plist-get record :state)))
+    (unless (and artifact (stringp id) (string-match-p "\\`[[:alnum:]_-]+\\'" id)
+                 (or (null epoch) (natnump epoch))
+                 (eq (gptel-runner-node-kind node) 'elisp)
+                 (gptel-runner--terminal-p state))
+      (user-error "Invalid saved publication producer %S" id))
+    (gptel-runner-store--notice-id id)
+    (gptel-runner-call-create
+     :id id :run run :node node :state state
+     :workspace (gptel-runner--node-workspace node (gptel-runner-run-workspace run) t)
+     :iteration (plist-get record :iteration)
+     :started-at (plist-get record :started-at) :finished-at (plist-get record :finished-at)
+     :driver-data (list :historical t :producer-epoch epoch))))
+
+(defun gptel-runner-store--restore-calls (run data)
+  "Interleave saved chats and publication rows of RUN in DATA's dispatch order."
+  (let ((chats (plist-get data :chat-calls))
+        (records (plist-get data :producer-calls))
+        (artifacts (make-hash-table :test #'equal))
+        (ordinal 0) calls)
+    (dolist (item (gptel-runner-run-artifacts run))
+      (puthash (plist-get item :call-id) item artifacts))
+    (while (or chats records)
+      (cond
+       ((and records (eql ordinal (plist-get (car records) :ordinal)))
+        (let* ((record (pop records)) (id (plist-get record :id)))
+          (push (gptel-runner-store--restore-producer run record (gethash id artifacts)) calls)
+          (remhash id artifacts)))
+       (chats (push (gptel-runner-store--restore-call run (pop chats)) calls))
+       (t (user-error "Invalid publication producer order in snapshot")))
+      (cl-incf ordinal))
+    (nreverse calls)))
+
 (defun gptel-runner-store--prior-iteration-values (history prior)
   "Return the latest recorded values through iteration PRIOR in HISTORY."
   (let (values)
@@ -1467,9 +1529,7 @@ A version 2 checkpoint restores execution state only."
                      (> (cdr entry) 0))
           (user-error "Snapshot repeat limit %S is invalid for workflow %S"
                       entry workflow-name))))
-    (setf (gptel-runner-run-calls run)
-          (mapcar (lambda (record) (gptel-runner-store--restore-call run record))
-                  (plist-get data :chat-calls)))
+    (setf (gptel-runner-run-calls run) (gptel-runner-store--restore-calls run data))
     (maphash
      (lambda (id record)
        (unless (and (stringp id) (equal id (plist-get record :id))

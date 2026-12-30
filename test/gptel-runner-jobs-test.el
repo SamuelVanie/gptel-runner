@@ -350,6 +350,13 @@
      (gptel-runner-jobs-test--command first 'continue
                                       '(:observation "New goal" :context ("A" "B")))
      (setq first (gptel-runner-jobs-test--finished first))
+     (let ((calls (plist-get first :calls)) (items (gptel-runner-artifacts first)))
+       (should (length= calls 6))
+       (should (equal (mapcar (lambda (item) (plist-get item :epoch)) items) '(1 2)))
+       (dolist (item items)
+         (let ((id (plist-get item :call-id)))
+           (should (= 1 (cl-count id calls :key (lambda (call) (plist-get call :id)) :test #'equal)))
+           (should (gptel-runner-artifacts--target first item)))))
      (let* ((new (gptel-runner-background-command 'rerun))
             (second (gptel-runner-jobs-test--finished new)))
        (should-not (equal id (plist-get second :id)))
