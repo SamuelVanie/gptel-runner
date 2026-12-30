@@ -319,6 +319,23 @@
             (plist-get run :auto-approve-tools) t)
       (should (equal (cadar (gptel-runner-jobs-ui--entries)) ["running · auto-approve"])))))
 
+(ert-deftest gptel-runner-jobs-ui-ret-opens-paused-review-in-current-epoch ()
+  (let* ((gptel-runner-dashboard-columns '(state))
+         (run '(:id "job" :state running :epoch 2 :workflow review
+                :calls ((:id "past" :epoch 1 :state waiting-feedback)
+                        (:id "live" :epoch 2 :state waiting-feedback)
+                        (:id "busy" :epoch 2 :state waiting-feedback :feedback-active t))))
+         opened)
+    (cl-letf (((symbol-function 'gptel-runner-jobs-ui--visible-invocations) (lambda () (list run)))
+              ((symbol-function 'gptel-runner-invocation-get) (lambda (_) run))
+              ((symbol-function 'gptel-runner-background-open)
+               (lambda (target) (setq opened target))))
+      (should (equal (mapcar #'cadr (gptel-runner-jobs-ui--entries))
+                     '(["1 awaiting feedback"] ["waiting-feedback"]
+                       ["1 awaiting feedback"] ["revising"])))
+      (gptel-runner-jobs-ui--row-action 'open '(background-run "job"))
+      (should (equal opened '(background-call "job" 2 "live"))))))
+
 (ert-deftest gptel-runner-dashboard-reviews-only-displayed-tool-requests ()
   (let* ((node (gptel-runner-node-create :id 'inspect :kind 'agent))
          (call (gptel-runner-call-create :id "ui-test" :node node :state 'waiting-confirmation))

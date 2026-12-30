@@ -16,6 +16,7 @@
 (require 'package)
 (require 'subr-x)
 (require 'gptel-runner-core)
+(require 'gptel-runner-attention)
 (require 'gptel-runner-flow)
 (require 'gptel-runner-store)
 
@@ -1800,6 +1801,7 @@ include executable properties, prompts or output values in the tree."
                              :state (gptel-runner-call-state call)
                              :generation (gptel-runner-call-generation call)
                              :steering-pending (and steering t)
+                             :feedback-since (gptel-runner-attention-feedback-since call)
                              :feedback-active (and (plist-get (gptel-runner-call-driver-data call)
                                                               :feedback-active) t)
                              :outside-access

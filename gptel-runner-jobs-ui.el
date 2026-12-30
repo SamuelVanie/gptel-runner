@@ -55,12 +55,6 @@
           (equal (plist-get item :epoch) (plist-get call :epoch))))
    (plist-get run :interactions)))
 
-(defun gptel-runner-jobs-ui--run-interactions (run)
-  "Return the current worker's pending requests across all nodes of RUN."
-  (when (eq (plist-get run :state) 'running)
-    (cl-remove-if-not (lambda (item) (equal (plist-get item :epoch) (plist-get run :epoch)))
-                      (plist-get run :interactions))))
-
 (defun gptel-runner-jobs-ui--interaction-summary (pending)
   "Describe the questions and approval requests in PENDING."
   (let ((questions 0) (approvals 0))
@@ -80,6 +74,7 @@
   (let (entries)
     (dolist (run (gptel-runner-jobs-ui--visible-invocations))
       (let ((id (plist-get run :id))
+            (decisions (gptel-runner-attention-decisions run))
             (arguments (plist-get (plist-get run :job) :arguments))
             (job (or (plist-get (plist-get run :job) :name)
                      (plist-get run :job-id) "")))
@@ -99,10 +94,9 @@
                      (or (plist-get run :workspace) (plist-get arguments :workspace)
                          (plist-get (plist-get run :job) :base-directory))
                      (or (plist-get run :goal) (plist-get arguments :goal)))
-                  (state . ,(if-let* ((pending (gptel-runner-jobs-ui--run-interactions run)))
-                                (gptel-runner-jobs-ui--interaction-summary pending)
-                              (gptel-runner-ui--run-state
-                               (plist-get run :state) (plist-get run :auto-approve-tools))))
+                  (state . ,(or (gptel-runner-attention-summary decisions)
+                                (gptel-runner-ui--run-state
+                                 (plist-get run :state) (plist-get run :auto-approve-tools))))
                   (elapsed . ,(gptel-runner-jobs-ui--elapsed run)))))
          entries)
         (dolist (call (plist-get run :calls))
@@ -118,10 +112,12 @@
                                     (format "%s" (plist-get call :agent)))
                                    (t "")))
                     (call . ,(plist-get call :id))
-                    (state . ,(let ((pending (gptel-runner-jobs-ui--call-interactions run call)))
-                                (if pending
-                                    (gptel-runner-jobs-ui--interaction-summary pending)
-                                  (gptel-runner-ui--state (plist-get call :state)))))
+                    (state . ,(or (gptel-runner-attention-summary
+                                   (cl-remove-if-not
+                                    (lambda (item) (eq call (plist-get item :call))) decisions))
+                                  (gptel-runner-ui--state
+                                   (if (plist-get call :feedback-active) 'revising
+                                     (plist-get call :state)))))
                     (elapsed . ,(gptel-runner-jobs-ui--elapsed call))
                     (attempts . ,(format "%s" (or (plist-get call :attempts) 0)))
                     (iteration . ,(or (plist-get call :iteration) "-")))))
@@ -309,12 +305,13 @@ as on the dashboard, prefer the completed run's last text result to its chat."
   (let* ((selection (gptel-runner-jobs-ui--selection target))
          (run (car selection))
          (call (nth 1 selection))
-         (pending (and (null call) (car (gptel-runner-jobs-ui--run-interactions run)))))
+         (pending (and (null call)
+                       (plist-get (car (gptel-runner-attention-decisions run)) :call))))
     (cond
      (pending
       (gptel-runner-background-open
        (list 'background-call (plist-get run :id)
-             (plist-get pending :epoch) (plist-get pending :call-id))))
+             (plist-get pending :epoch) (plist-get pending :id))))
      ((and call (or (gptel-runner-jobs-ui--call-interactions run call)
                     (and (eq (plist-get run :state) 'running)
                          (equal (plist-get run :epoch) (plist-get call :epoch))
