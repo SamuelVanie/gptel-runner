@@ -11,6 +11,7 @@
 ;;; Code:
 
 (require 'gptel-runner-core)
+(require 'text-property-search)
 
 (declare-function gptel-runner-gptel-manual-feedback-p "gptel-runner-gptel" (call))
 (declare-function gptel-runner-gptel-pending-interactions "gptel-runner-gptel" (call))
@@ -18,11 +19,17 @@
 (declare-function gptel-runner-invocation-list "gptel-runner-jobs" (&optional cache))
 (declare-function gptel-runner-invocation-get "gptel-runner-jobs" (id))
 (declare-function gptel-runner-jobs--observed "gptel-runner-jobs" (record))
+(declare-function gptel-runner-jobs--root "gptel-runner-jobs" ())
 (declare-function gptel-runner-background-open "gptel-runner-jobs-panel" (&optional target))
 (declare-function gptel-runner-call-chat-buffer "gptel-runner-store" (call))
 (declare-function gptel-runner-review-tools "gptel-runner-ui" (call))
 (declare-function gptel-runner-show-dashboard "gptel-runner-ui")
 (declare-function gptel-runner-ui--select-new-run "gptel-runner-ui" (target))
+
+(defvar gptel-runner-attention--history-cache (make-hash-table :test #'equal)
+  "Compact worker manifests, keyed by absolute path.
+`gptel-runner-invocation-list' evicts all paths outside the active store
+on each refresh and checks worker liveness even on cache hits.")
 
 (defun gptel-runner-attention-feedback-since (call)
   "Return the time CALL began waiting for this round of feedback."
@@ -66,6 +73,8 @@
                       (not (plist-get call :feedback-active))))))
          (run-id (if (gptel-runner-run-p run) (gptel-runner-run-id run) (plist-get run :id)))
          (scope (if live 'local (plist-get run :epoch)))
+         (print-length nil)
+         (print-level nil)
          seen)
     ;; Each batch needs one answer, regardless of the number of questions.
     ;; Legacy workers did not always provide request IDs.
@@ -143,9 +152,11 @@ original :request, if any.  Earlier attempts cannot own a decision."
     (when-let* ((match (text-property-search-forward 'runner-section id t)))
       (goto-char (prop-match-beginning match)))))
 
-(defun gptel-runner-attention--visit (local run-id id)
-  "Revalidate and visit decision ID in RUN-ID, in this Emacs if LOCAL."
-  (let* ((run (if local (gptel-runner-find-run run-id)
+(defun gptel-runner-attention--visit (store run-id id)
+  "Revalidate decision ID in RUN-ID under STORE, or locally if nil."
+  (when (and store (not (equal store (gptel-runner-jobs--root))))
+    (user-error "The active Runner job directory has changed"))
+  (let* ((run (if (not store) (gptel-runner-find-run run-id)
                 (when-let* ((record (ignore-error file-missing
                                        (gptel-runner-invocation-get run-id))))
                   (gptel-runner-jobs--observed record))))
@@ -156,12 +167,14 @@ original :request, if any.  Earlier attempts cannot own a decision."
          (request-id (plist-get (plist-get decision :request) :id))
          (target (gptel-runner-attention--target decision)))
     (cond
-     ((not local)
+     (store
       (gptel-runner-background-open
        (list 'background-call run-id (plist-get call :epoch) (plist-get call :id)))
       (gptel-runner-attention--section request-id))
      ((overlayp target)
       (pop-to-buffer (overlay-buffer target))
+      (unless (<= (point-min) (overlay-start target) (overlay-end target) (point-max))
+        (widen))
       (goto-char (overlay-start target)))
      ((buffer-live-p target) (pop-to-buffer target))
      ((eq (plist-get decision :kind) 'approval)
@@ -169,18 +182,19 @@ original :request, if any.  Earlier attempts cannot own a decision."
       (gptel-runner-attention--section request-id))
      ((eq (plist-get decision :kind) 'question)
       (user-error "This Runner question form is unavailable"))
-     ((gptel-runner-call-chat-buffer call)
-      (pop-to-buffer (gptel-runner-call-buffer call)))
      (t
-      ;; Scripted drivers can suspend a call without creating a chat.
-      (gptel-runner-show-dashboard)
-      (gptel-runner-ui--select-new-run (list 'call (gptel-runner-call-id call)))))))
+      (if-let* ((chat (gptel-runner-call-chat-buffer call)))
+          (pop-to-buffer chat)
+        ;; Scripted drivers can suspend a call without creating a chat.
+        (gptel-runner-show-dashboard)
+        (gptel-runner-ui--select-new-run (list 'call (gptel-runner-call-id call))))))))
 
 (defun gptel-runner-attention-visit (run decision)
   "Open the still-pending DECISION on RUN without answering it."
   (let ((local (gptel-runner-run-p run)))
     (gptel-runner-attention--visit
-     local (if local (gptel-runner-run-id run) (plist-get run :id)) (plist-get decision :id))))
+     (unless local (gptel-runner-jobs--root))
+     (if local (gptel-runner-run-id run) (plist-get run :id)) (plist-get decision :id))))
 
 (defun gptel-runner-attention--item (run decision)
   "Describe DECISION on RUN for cross-project navigation."
@@ -214,7 +228,8 @@ original :request, if any.  Earlier attempts cannot own a decision."
                       (local (gptel-runner-attention-feedback-since call))
                       (t (plist-get call :feedback-since)))
           :buffer (and (buffer-live-p buffer) buffer)
-          :visit (apply-partially #'gptel-runner-attention--visit local run-id id))))
+          :visit (apply-partially #'gptel-runner-attention--visit
+                                  (unless local (gptel-runner-jobs--root)) run-id id))))
 
 (defun gptel-runner-attention-items ()
   "List pending feedback, tool approvals and question batches across runs.
@@ -222,7 +237,8 @@ Each item has :id, :kind, :label, :project, :time, :buffer and a no-argument
 :visit function.  Reading the list never opens a chat or restores a worker."
   (cl-loop for run in (append (gptel-runner-list-runs)
                               (when (fboundp 'gptel-runner-invocation-list)
-                                (gptel-runner-invocation-list)))
+                                (gptel-runner-invocation-list
+                                 gptel-runner-attention--history-cache)))
            append (mapcar (lambda (decision)
                             (gptel-runner-attention--item run decision))
                           (gptel-runner-attention-decisions run))))
