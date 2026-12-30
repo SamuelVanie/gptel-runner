@@ -943,6 +943,19 @@ give it another turn before the workflow accepts the result. Normal request
 and duration limits apply. Pausing or cancelling the request discards any
 undelivered steering messages.
 
+To change an instruction before delivery, press `? E` on the local node
+row or use `M-x gptel-runner-dashboard-edit-steering` in its chat. Select
+the instruction if several are queued. Edit the text and press `RET`, or
+clear it and confirm removal. `C-g` leaves the queue unchanged. Edits keep
+the original position. If the instruction was sent or changed while you
+were typing, reopen the queue. Tool approvals and internal prompts stay
+separate. The event journal retains the original submission.
+
+From Lisp, `(gptel-runner-steering-pending call)` returns `(ID . TEXT)`
+pairs in delivery order. Use `(gptel-runner-steering-edit call id text)`
+to replace an instruction, or pass `nil` for the text to remove it. Each
+successful edit retires that ID.
+
 Use `M-x gptel-runner-pause-call` in an active worker buffer, or select its
 dashboard row and choose `p` from the `?` action menu.  The provider request is
 stopped and the node waits for your input in its chat.  Add your correction, use the normal gptel commands to

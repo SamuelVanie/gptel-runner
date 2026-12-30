@@ -39,6 +39,8 @@
 (declare-function gptel-runner-gptel-feedback "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-steerable-p "gptel-runner-gptel")
 (declare-function gptel-runner-steer "gptel-runner-gptel")
+(declare-function gptel-runner-steering-pending "gptel-runner-gptel")
+(declare-function gptel-runner-steering-edit "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-pending-interactions "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-approve-interactions "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-answer-interaction "gptel-runner-gptel")
@@ -1194,12 +1196,41 @@ from the local session.  NODE may be a node object or its ID."
     (unless (gptel-runner-gptel-steerable-p call)
       (user-error "Select a running gptel agent to steer"))
     (let ((fsm (gptel-runner-call-fsm call))
+          (generation (gptel-runner-call-generation call))
           (text (read-string (format "Steer %s: "
                                      (gptel-runner-node-id (gptel-runner-call-node call))))))
-      (unless (eq fsm (gptel-runner-call-fsm call))
+      (unless (and (eq fsm (gptel-runner-call-fsm call))
+                   (= generation (gptel-runner-call-generation call)))
         (user-error "The selected turn ended while you were typing"))
       (gptel-runner-steer call text)
       (message "Instructions queued for the next model request"))))
+
+(defun gptel-runner-ui--read-steering-edit (pending)
+  "Read an edit for PENDING (ID . TEXT) pairs, returning (ID . TEXT).
+Return nil as the new text only after confirming removal."
+  (unless pending (user-error "No queued instructions on this call"))
+  (let* ((choices (cl-loop for entry in pending for index from 1
+                           collect (cons (format "%d  %s" index
+                                                 (string-clean-whitespace (cdr entry)))
+                                         entry)))
+         (entry (if (cdr choices)
+                    (cdr (assoc (completing-read "Queued instruction: " choices nil t)
+                                choices))
+                  (car pending)))
+         (_ (unless entry (user-error "Choose a queued instruction")))
+         (text (read-string "Edit instruction (clear to remove): " (cdr entry))))
+    (cond
+     ((not (string-blank-p text)) (cons (car entry) text))
+     ((y-or-n-p "Remove this queued instruction? ") (cons (car entry) nil))
+     (t (user-error "Kept queued instruction")))))
+
+(defun gptel-runner-dashboard-edit-steering ()
+  "Edit or remove a queued instruction in the selected agent's live chat."
+  (interactive)
+  (let* ((call (or (gptel-runner--buffer-call) (gptel-runner-ui--call-at-point)))
+         (edit (gptel-runner-ui--read-steering-edit (gptel-runner-steering-pending call))))
+    (gptel-runner-steering-edit call (car edit) (cdr edit))
+    (message "Queued instruction %s" (if (cdr edit) "updated" "removed"))))
 
 (defun gptel-runner-dashboard-send-feedback ()
   "Send another message in the selected waiting node's conversation."
@@ -1456,6 +1487,8 @@ With prefix argument DELETE-SNAPSHOTS, also delete their durable snapshots."
      :inapt-if-not gptel-runner-ui--pausable-call-at-point-p)
     ("S" "Steer running agent" gptel-runner-dashboard-steer
      :inapt-if-not gptel-runner-ui--steerable-at-point-p)
+    ("E" "Edit or remove queued instruction" gptel-runner-dashboard-edit-steering
+     :inapt-if-not (lambda () (gptel-runner-steering-pending (gptel-runner-ui--call-at-point))))
     ("f" "Send feedback" gptel-runner-dashboard-send-feedback
      :inapt-if-not gptel-runner-ui--completable-call-at-point-p)
     ("a" "Accept response" gptel-runner-dashboard-complete-call

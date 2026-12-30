@@ -2018,9 +2018,27 @@ Both transports still own their response buffers when entering ERRS."
        (buffer-live-p (gptel-runner-call-buffer call))
        (let ((fsm (gptel-runner-call-fsm call)))
          (and fsm (eq call (plist-get (gptel-fsm-info fsm) :context))
+              (not (plist-get (gptel-fsm-info fsm) :runner-retired))
+              (not (plist-get (gptel-fsm-info fsm) :runner-finishing))
               (not (memq (gptel-fsm-state fsm) '(DONE ABRT)))
               (or (not (eq (gptel-fsm-state fsm) 'ERRS))
                   (eq (gptel-runner-call-state call) 'retry-wait))))))
+
+(defun gptel-runner-gptel--steering-entry (call text)
+  "Make an editable instruction for the current generation of CALL from TEXT."
+  (unless (and (stringp text) (not (string-blank-p text)))
+    (user-error "Steering message cannot be empty"))
+  (list :id (gptel-runner--id "steer")
+        :generation (gptel-runner-call-generation call)
+        :run-generation (gptel-runner-run-generation (gptel-runner-call-run call))
+        :text (substring-no-properties text)))
+
+(defun gptel-runner-gptel--current-steering-p (call entry)
+  "Whether ENTRY is a user instruction for CALL's current generation."
+  (and (consp entry)
+       (equal (plist-get entry :generation) (gptel-runner-call-generation call))
+       (equal (plist-get entry :run-generation)
+              (gptel-runner-run-generation (gptel-runner-call-run call)))))
 
 (defun gptel-runner-steer (call text)
   "Queue TEXT for active agent CALL's next model request.
@@ -2029,20 +2047,51 @@ arrives while TEXT is pending stays provisional until the agent responds
 to the new instructions.  This does not start a parallel request."
   (unless (gptel-runner-gptel-steerable-p call)
     (user-error "Select a running gptel agent to steer"))
-  (unless (and (stringp text) (not (string-blank-p text)))
-    (user-error "Steering message cannot be empty"))
   (let* ((info (gptel-fsm-info (gptel-runner-call-fsm call)))
-         (message (substring-no-properties text)))
+         (entry (gptel-runner-gptel--steering-entry call text)))
     ;; Tool rejection and in-buffer steering own :steering-message.
     (plist-put info :runner-steering
-               (append (plist-get info :runner-steering) (list message)))
+               (append (plist-get info :runner-steering) (list entry)))
     (gptel-runner--emit (gptel-runner-call-run call) 'steering-queued
-                        (gptel-runner-call-node call) call message)
+                        (gptel-runner-call-node call) call (plist-get entry :text))
+    call))
+
+(defun gptel-runner-steering-pending (call)
+  "Return CALL's queued user instructions as (ID . TEXT) pairs in order.
+IDs expire on edit, cancellation, delivery or retirement of the request."
+  (when (gptel-runner-gptel-steerable-p call)
+    (cl-loop for entry in (plist-get (gptel-fsm-info (gptel-runner-call-fsm call))
+                                     :runner-steering)
+             when (gptel-runner-gptel--current-steering-p call entry)
+             collect (cons (copy-sequence (plist-get entry :id))
+                           (copy-sequence (plist-get entry :text))))))
+
+(defun gptel-runner-steering-edit (call id text)
+  "Replace CALL's pending instruction ID with TEXT, or cancel it for nil.
+Return CALL.  Reject stale edits, including edits to an earlier replacement."
+  (unless (assoc id (gptel-runner-steering-pending call))
+    (user-error "Instruction already sent, changed or no longer pending"))
+  (let* ((info (gptel-fsm-info (gptel-runner-call-fsm call)))
+         (queue (plist-get info :runner-steering))
+         (replacement (and text (gptel-runner-gptel--steering-entry call text))))
+    (plist-put info :runner-steering
+               (cl-loop for entry in queue
+                        if (and (consp entry) (equal (plist-get entry :id) id))
+                        append (and replacement (list replacement))
+                        else collect entry))
+    (gptel-runner--emit (gptel-runner-call-run call)
+                        (if text 'steering-edited 'steering-cancelled)
+                        (gptel-runner-call-node call) call
+                        (list :id id :text (plist-get replacement :text)))
     call))
 
 (defun gptel-runner-gptel--steering-p (info)
   "Return pending runner steering in request INFO."
-  (plist-get info :runner-steering))
+  ;; Internal synthesis prompts are plain strings and are never editable.
+  (cl-loop for entry in (plist-get info :runner-steering)
+           if (stringp entry) collect entry
+           else if (gptel-runner-gptel--current-steering-p (plist-get info :context) entry)
+           collect (plist-get entry :text)))
 
 (defun gptel-runner-gptel--deliver-steering (call info)
   "Deliver CALL's queued instructions to request INFO at the send boundary."
