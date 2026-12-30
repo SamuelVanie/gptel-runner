@@ -102,9 +102,37 @@ ANSWERS accompany `answer'."
          (receipt (gptel-runner-background-command operation arguments)))
     (if (eq operation 'rerun)
         (gptel-runner-background-open (gptel-runner-panel--target receipt nil))
-      (push (list :node (plist-get call :node) :operation operation :receipt receipt)
+      (push (list :node (plist-get call :node) :operation operation :receipt receipt
+                  :ids (when-let* ((id (plist-get arguments :steering-id)))
+                         (list (list gptel-runner-background--target id))))
             gptel-runner-panel--receipts)
       (gptel-runner-panel-refresh))))
+
+(defun gptel-runner-panel--steering (run call queue)
+  "Offer edits to each displayed instruction in QUEUE for RUN and CALL."
+  (when (and queue (gptel-runner-jobs-ui--can-act-p 'steer-edit run call))
+    (insert (propertize "Queued instructions\n" 'face 'bold))
+    (dolist (entry queue)
+      (let* ((id (car entry)) (text (cdr entry)) (start (point))
+             (key (list (gptel-runner-panel--target run call) id))
+             (args (list :steering-id id :generation (plist-get call :generation))))
+        (insert text "\n")
+        (if (gptel-runner-panel--submitted-p key)
+            (insert (propertize "Submitted — awaiting worker update" 'face 'shadow))
+          (gptel-runner-panel--button
+           "Edit instruction" (list key 'edit)
+           (lambda ()
+             (let ((new (read-string "Edit instruction: " text)))
+               (when (string-blank-p new) (user-error "Instruction cannot be blank"))
+               (gptel-runner-panel--command run call 'steer-edit
+                                             (append args (list :text new))))))
+          (gptel-runner-panel--button
+           "Remove instruction" (list key 'remove)
+           (lambda ()
+             (when (y-or-n-p "Remove this queued instruction? ")
+               (gptel-runner-panel--command run call 'steer-edit args)))))
+        (insert "\n\n")
+        (put-text-property start (point) 'runner-section key)))))
 
 (defun gptel-runner-panel--auto-approve-button (run call)
   "Offer a run-wide approval change for the displayed RUN and CALL."
@@ -145,6 +173,9 @@ ANSWERS accompany `answer'."
     (dolist (spec
              (if call
                  (cond
+                  ((plist-get call :feedback-active)
+                   (insert (propertize "Agent revising response…" 'face 'shadow))
+                   nil)
                   ((memq state '(paused waiting-feedback))
                    '(("Send feedback" . feedback) ("Accept response" . accept)))
                   ((not (memq state gptel-runner-terminal-states))
@@ -358,9 +389,15 @@ ANSWERS accompany `answer'."
           (gptel-runner-panel--call run call)
           ;; Do not parse a large task and result again on every timer tick.
           (if (gptel-runner-jobs-ui--large-record run (plist-get call :record))
-              (gptel-runner-panel--button
-               "Open saved call details" 'details #'gptel-runner-background-inspect)
+              (progn
+                (when (gptel-runner-jobs-ui--can-act-p 'steer-edit run call)
+                  (gptel-runner-panel--button
+                   "Edit queued instructions" 'steer-edit
+                   (lambda () (gptel-runner-panel--command run call 'steer-edit))))
+                (gptel-runner-panel--button
+                 "Open saved call details" 'details #'gptel-runner-background-inspect))
             (when-let* ((record (gptel-runner-invocation-call run call)))
+              (gptel-runner-panel--steering run call (plist-get record :steering))
               (dolist (spec '((:workspace . "Workspace") (:prompt . "Task")
                               (:result . "Result") (:error . "Error")))
                 (when-let* ((value (plist-get record (car spec))))

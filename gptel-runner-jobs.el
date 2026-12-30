@@ -28,6 +28,8 @@
 (declare-function gptel-runner-gptel-interaction-pending-p "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-feedback "gptel-runner-gptel")
 (declare-function gptel-runner-steer "gptel-runner-gptel")
+(declare-function gptel-runner-steering-pending "gptel-runner-gptel" (call))
+(declare-function gptel-runner-steering-edit "gptel-runner-gptel" (call id text))
 (declare-function gptel-runner-complete-call-from-buffer "gptel-runner-gptel")
 (declare-function gptel-agent-update "gptel-agent")
 
@@ -131,9 +133,10 @@ On Windows the default is `gptel-runner-windows-scheduler-arguments'."
                    (:additional-requests :additional-calls :additional-duration))
     (decision (:text) (:reason))
     (steer (:call-id :call-epoch :generation :text))
+    (steer-edit (:call-id :call-epoch :generation :steering-id) (:text))
     (pause-call (:call-id :call-epoch))
     (cancel-call (:call-id :call-epoch))
-    (feedback (:call-id :call-epoch :feedback))
+    (feedback (:call-id :call-epoch :feedback) (:generation))
     (accept (:call-id :call-epoch) (:result))
     (approve (:call-id :call-epoch :interaction-id) (:generation :allow-outside :allow-folder))
     (approve-all (:call-id :call-epoch :generation :interaction-ids) (:allow-outside))
@@ -1287,6 +1290,7 @@ The caller must hold the control lock and have verified current ownership."
                            reason (string-join errors ", ")))))
   (setq invocation (plist-put invocation :state state)
         invocation (plist-put invocation :error reason)
+        invocation (plist-put invocation :finished-at (float-time))
         invocation (plist-put invocation :phase 'closed)
         invocation (plist-put invocation :worker-state 'exited))
   (gptel-runner-jobs--write (gptel-runner-jobs--manifest-file invocation) invocation))
@@ -1477,7 +1481,7 @@ the original checkpoint and the scheduled job definition untouched."
              (unless
                  (pcase key
                    ((or :feedback :result :reason) (or (null value) (stringp value)))
-                   ((or :text :observation)
+                   ((or :text :observation :steering-id)
                     (and (stringp value) (not (string-blank-p value))))
                    ((or :call-id :interaction-id :allow-folder)
                     (and (stringp value) (not (string-empty-p value))))
@@ -1543,6 +1547,7 @@ Return the published manifest before any command can target this epoch."
           invocation (plist-put invocation :launcher (gptel-runner-jobs--launcher))
           invocation (plist-put invocation :restore t))
     (cl-remf invocation :error)
+    (cl-remf invocation :finished-at)
     ;; Acquisition itself may quit just after publishing the lock.  Only
     ;; our token may be released, even if a different invocation owns it.
     (unwind-protect
@@ -1785,6 +1790,8 @@ include executable properties, prompts or output values in the tree."
                                      :key (lambda (row) (plist-get row :id)) :test #'equal)))
                      (gptel-runner-run-calls run)))
         (let* ((base (format "calls/%d-%s" epoch (gptel-runner-call-id call)))
+               (steering (and (fboundp 'gptel-runner-steering-pending)
+                              (gptel-runner-steering-pending call)))
                (record (list :id (gptel-runner-call-id call) :epoch epoch
                              :node (gptel-runner-node-id (gptel-runner-call-node call))
                              :kind (gptel-runner-node-kind (gptel-runner-call-node call))
@@ -1792,6 +1799,9 @@ include executable properties, prompts or output values in the tree."
                                       (gptel-runner-agent-name agent))
                              :state (gptel-runner-call-state call)
                              :generation (gptel-runner-call-generation call)
+                             :steering-pending (and steering t)
+                             :feedback-active (and (plist-get (gptel-runner-call-driver-data call)
+                                                              :feedback-active) t)
                              :outside-access
                              (and (plist-get (gptel-runner-call-driver-data call)
                                              :outside-access-buffers) t)
@@ -1813,6 +1823,7 @@ include executable properties, prompts or output values in the tree."
           (gptel-runner-jobs--export-file
            (concat base ".el")
            (append record (list :prompt (gptel-runner-call-prompt call)
+                                :steering steering
                                 :workspace (gptel-runner-call-workspace call)
                                 :result (gptel-runner-jobs--safe-value (gptel-runner-call-result call))
                                 :error (gptel-runner-jobs--safe-value (gptel-runner-call-error call)))))
@@ -1930,9 +1941,18 @@ include executable properties, prompts or output values in the tree."
       (error "Cannot %s a %s run" operation (gptel-runner-run-state run)))
     (when (pcase operation
             ('pause-call (not (gptel-runner--pausable-call-p call)))
+            ((or 'feedback 'accept)
+             (or (not (memq (gptel-runner-call-state call) '(paused waiting-feedback)))
+                 (plist-get (gptel-runner-call-driver-data call) :feedback-active)))
             ('cancel-call (gptel-runner--call-terminal-p call)))
       (user-error "Cannot %s call %s from state %s" operation
                   (gptel-runner-call-id call) (gptel-runner-call-state call)))
+    ;; A delivered or replaced message must get a rejected receipt, even
+    ;; if its call is still running in the same generation.
+    (when (and (eq operation 'steer-edit)
+               (not (assoc (plist-get args :steering-id)
+                           (gptel-runner-steering-pending call))))
+      (user-error "Instruction already sent, changed or no longer pending"))
     ;; A stale selection can be rejected cleanly before the first decision.
     ;; After a tool callback runs, a failure may indicate partial application.
     (dolist (id (or (plist-get args :interaction-ids)
@@ -1961,6 +1981,8 @@ include executable properties, prompts or output values in the tree."
       ('cancel-call (gptel-runner-abort-call call 'background-command))
       ('feedback (gptel-runner-gptel-feedback call (plist-get args :feedback)))
       ('steer (gptel-runner-steer call (plist-get args :text)))
+      ('steer-edit (gptel-runner-steering-edit
+                    call (plist-get args :steering-id) (plist-get args :text)))
       ('accept (gptel-runner-complete-call-from-buffer (plist-get args :result) call))
       ((or 'answer 'cancel-questions)
        (gptel-runner-gptel-answer-questions call (plist-get args :interaction-id)

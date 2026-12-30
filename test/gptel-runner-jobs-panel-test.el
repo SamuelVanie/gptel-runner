@@ -58,6 +58,52 @@
     (gptel-runner-panel-refresh)
     (should-not (string-search "Pause for feedback" (buffer-string)))))
 
+(ert-deftest gptel-runner-panel-edits-only-the-displayed-queued-instruction ()
+  (gptel-runner-panel-test--with-panel
+    (setf (plist-get call :kind) 'agent
+          (plist-get call :steering-pending) t
+          (plist-get run :calls) (list call))
+    (cl-letf (((symbol-function 'gptel-runner-invocation-call)
+               (lambda (&rest _) '(:steering (("first" . "Same") ("second" . "Same")))))
+              ((symbol-function 'read-string) (lambda (_ text &rest _) (concat text " revised")))
+              ((symbol-function 'y-or-n-p) (lambda (_) t)))
+      (gptel-runner-panel-refresh)
+      (search-forward "Edit instruction")
+      (button-activate (button-at (1- (point))))
+      (should (equal (car sent) '(steer-edit :steering-id "first" :generation 3
+                                  :text "Same revised" :call-id "c1" :call-epoch 2)))
+      (goto-char (point-min))
+      (search-forward "Submitted — awaiting worker update")
+      (search-forward "Remove instruction")
+      (button-activate (button-at (1- (point))))
+      (should (equal (car sent) '(steer-edit :steering-id "second" :generation 3
+                                  :call-id "c1" :call-epoch 2)))
+      (setf (plist-get run :epoch) 3)
+      (gptel-runner-panel-refresh)
+      (should-not (string-search "Queued instructions" (buffer-string)))
+      (should-error (gptel-runner-background-edit-steering) :type 'user-error)
+      (should (length= sent 2)))))
+
+(ert-deftest gptel-runner-panel-pending-feedback-blocks-another-revision ()
+  (gptel-runner-panel-test--with-panel
+    (setf (plist-get call :kind) 'agent
+          (plist-get call :state) 'waiting-feedback
+          (plist-get call :feedback-active) t
+          (plist-get run :calls) (list call))
+    (gptel-runner-panel-refresh)
+    (should (string-search "Agent revising" (buffer-string)))
+    (should-not (string-search "Send feedback" (buffer-string)))
+    (should-not (string-search "Accept response" (buffer-string)))
+    (should-error (gptel-runner-background-feedback) :type 'user-error)
+    (should-error (gptel-runner-background-accept) :type 'user-error)
+    (should-not sent)
+    (setf (plist-get call :feedback-active) nil)
+    (gptel-runner-panel-refresh)
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "Again")))
+      (gptel-runner-background-feedback)
+      (should (equal sent '((feedback :feedback "Again" :call-id "c1" :call-epoch 2
+                                      :generation 3)))))))
+
 (ert-deftest gptel-runner-panel-approves-displayed-snapshot-once ()
   (gptel-runner-panel-test--with-panel
     (should (string-match-p "Needs your approval · 2 requests" (buffer-string)))

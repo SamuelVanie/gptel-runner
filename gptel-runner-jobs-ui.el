@@ -310,7 +310,10 @@ as on the dashboard, prefer the completed run's last text result to its chat."
       (gptel-runner-background-open
        (list 'background-call (plist-get run :id)
              (plist-get pending :epoch) (plist-get pending :call-id))))
-     ((and call (gptel-runner-jobs-ui--call-interactions run call))
+     ((and call (or (gptel-runner-jobs-ui--call-interactions run call)
+                    (and (eq (plist-get run :state) 'running)
+                         (equal (plist-get run :epoch) (plist-get call :epoch))
+                         (eq (plist-get call :state) 'waiting-feedback))))
       (gptel-runner-background-open (nth 2 selection)))
      ((and prefer-result (gptel-runner-jobs-ui--final-result run call (nth 2 selection))))
      ((and call (or (plist-get call :chat) (plist-get call :transcript)))
@@ -441,6 +444,11 @@ publication order, reserving literal names even when they resemble labels."
      (and (eq (plist-get run :state) 'running)
           (natnump (plist-get run :generation))
           (or (null call) (equal (plist-get call :epoch) (plist-get run :epoch)))))
+    ('steer-edit
+     (and (plist-get call :steering-pending)
+          (eq (plist-get run :state) 'running)
+          (gptel-runner-jobs-ui--can-act-p 'steer run call)))
+    ((or 'feedback 'accept) (and call (not (plist-get call :feedback-active))))
     ((or 'steer 'pause-call)
      (and (eq (plist-get call :kind) 'agent)
           (equal (plist-get call :epoch) (plist-get run :epoch))
@@ -454,7 +462,9 @@ publication order, reserving literal names even when they resemble labels."
   "Check OPERATION against the current background dashboard selection."
   (ignore-errors
     (pcase-let ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection)))
-      (gptel-runner-jobs-ui--can-act-p operation run call))))
+      (and (or (not (memq operation '(feedback accept)))
+               (memq (plist-get call :state) '(paused waiting-feedback)))
+           (gptel-runner-jobs-ui--can-act-p operation run call)))))
 
 (defun gptel-runner-jobs-ui--auto-approve-arguments (run)
   "Describe the requested change to the displayed RUN's tool approvals."
@@ -484,7 +494,8 @@ automatic approval across the whole run."
 (defun gptel-runner-jobs-ui--submit (operation arguments)
   "Submit worker OPERATION, prompting for any omitted ARGUMENTS."
   (pcase-let* ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection))
-               (target-call (memq operation '(pause-call cancel-call feedback steer accept revoke-outside)))
+               (target-call (memq operation '(pause-call cancel-call feedback steer steer-edit
+                                              accept revoke-outside)))
                (arguments (copy-sequence arguments)))
     (when target-call
       (unless call (user-error "Select a background call for this action")))
@@ -497,6 +508,11 @@ automatic approval across the whole run."
 	      ('resume (list :feedback (read-string "Resume feedback: ")))
 	      ('feedback (list :feedback (read-string "Feedback for the agent: ")))
               ('steer (list :text (read-string "Steer the running agent: ")))
+              ('steer-edit
+               (pcase-let* ((record (gptel-runner-invocation-call run call))
+                            (`(,id . ,text)
+                             (gptel-runner-ui--read-steering-edit (plist-get record :steering))))
+                 (append (list :steering-id id) (and text (list :text text)))))
 	      ('accept (let ((text (read-string
                                     "Accepted result (empty uses latest response): ")))
                          (unless (string-empty-p text) (list :result text))))
@@ -518,7 +534,11 @@ automatic approval across the whole run."
     (when target-call
       (setq arguments (plist-put arguments :call-id (plist-get call :id))
             arguments (plist-put arguments :call-epoch (plist-get call :epoch))))
-    (when (memq operation '(steer revoke-outside))
+    (when (or (memq operation '(steer steer-edit revoke-outside))
+              (and (eq operation 'feedback) (plist-get call :generation)))
+      (when (and (plist-member arguments :generation)
+                 (not (equal (plist-get arguments :generation) (plist-get call :generation))))
+        (user-error "Call changed, refresh before submitting"))
       (setq arguments (plist-put arguments :generation (plist-get call :generation))))
     (when (and (eq operation 'auto-approve-tools)
                (plist-get arguments :enabled)
@@ -565,6 +585,10 @@ automatic approval across the whole run."
 (defun gptel-runner-background-steer ()
   "Queue instructions for the selected running agent in its worker."
   (interactive) (gptel-runner-background-command 'steer))
+
+(defun gptel-runner-background-edit-steering ()
+  "Edit or remove a pending instruction for the selected worker call."
+  (interactive) (gptel-runner-background-command 'steer-edit))
 
 (defun gptel-runner-background-feedback ()
   "Ask the selected agent to revise its response."
@@ -685,8 +709,12 @@ With prefix argument DELETE-CHECKPOINTS, also delete recovery checkpoints."
    ["Interaction"
     ("S" "Steer running agent" gptel-runner-background-steer
      :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'steer)))
-    ("f" "Agent feedback" gptel-runner-background-feedback)
-    ("a" "Accept response" gptel-runner-background-accept)
+    ("E" "Edit queued instructions" gptel-runner-background-edit-steering
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'steer-edit)))
+    ("f" "Agent feedback" gptel-runner-background-feedback
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'feedback)))
+    ("a" "Accept response" gptel-runner-background-accept
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'accept)))
     ("y" "Review pending tools" gptel-runner-background-approve)
     ("u" "Toggle run-wide auto-approval" gptel-runner-background-toggle-auto-approve-tools
      :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'auto-approve-tools)))

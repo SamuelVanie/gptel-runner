@@ -1637,6 +1637,10 @@ Use `? w` for the worker controls on any background run. The panel links to the 
 shows pending tool requests, and sends actions to the owning worker.
 Use `? m` on the run or node row to read its published handoffs, questions,
 and replies. From a running node, `? S` sends steering to the live worker.
+Use `? E` or the worker panel's **Edit instruction** and **Remove instruction**
+buttons to change pending instructions. Each edit applies to the displayed
+instruction only. If another tab edits it, or if the worker has already
+sent it to the model, refresh the queue before making another change.
 From a waiting node, `? f` sends feedback to its worker.
 Use `n` and `p` to move between nodes, `TAB` to move between buttons, and
 `q` to return to the dashboard.
@@ -1705,6 +1709,12 @@ error. On startup and before exit, the worker also rejects queued receipts
 left without a command file.
 A receipt marked `indeterminate` means processing began and the command
 may already have taken effect. Check the run before retrying it.
+For a call with `:steering-pending`, read `:steering` from
+`gptel-runner-invocation-call` to get its queued `(ID . TEXT)` pairs.
+Send `steer-edit` with `:call-id`, `:call-epoch`, `:generation`,
+`:steering-id` and replacement `:text`. Omit `:text` to remove that
+instruction. The worker rejects expired IDs. Feedback commands also
+accept `:generation` to reject replies to a superseded turn.
 One-time approvals authorize only the exact request IDs displayed in the
 panel, even when submitted as a group; stale approvals cannot authorize a later
 tool call.  The separate outside-path option explicitly grants future file
