@@ -22,15 +22,22 @@ Return its resolved path and the offered labels, using the real path resolver."
   (let* ((run (list :format 'runner-invocation :id "picker-test"
                     :directory directory :artifacts artifacts))
          (target '(background-run "picker-test"))
-         labels opened)
+         (labels (mapcar #'car (gptel-runner-artifacts--choices artifacts)))
+         (name (gptel-runner-artifacts--name (nth index artifacts)))
+         opened)
     (with-temp-buffer
       (cl-letf (((symbol-function 'gptel-runner-jobs-ui--selection)
                  (lambda () (list run nil target)))
                 ((symbol-function 'completing-read)
                  (lambda (_prompt collection _predicate require-match &rest _)
                    (should require-match)
-                   (setq labels (mapcar #'car collection))
-                   (nth index labels)))
+                   ;; Name and version are separate prompts.  Preserve
+                   ;; coverage of collisions across all original labels.
+                   (if (stringp (car collection))
+                       (progn (should (member name collection)) name)
+                     (let ((label (nth index labels)))
+                       (should (assoc label collection))
+                       label))))
                 ((symbol-function 'find-file-noselect)
                  (lambda (path &rest _)
                    (should-not enable-local-variables)

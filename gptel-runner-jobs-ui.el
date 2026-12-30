@@ -13,6 +13,7 @@
 (require 'pp)
 (require 'gptel-runner-ui)
 (require 'gptel-runner-jobs)
+(require 'gptel-runner-artifacts)
 
 (autoload 'gptel-runner-background-open "gptel-runner-jobs-panel" nil t)
 
@@ -393,51 +394,10 @@ as on the dashboard, prefer the completed run's last text result to its chat."
        (gptel-runner-jobs-ui--insert-messages (gptel-runner-invocation-get id) node)))
     (setq-local gptel-runner-background--target target)))
 
-(defun gptel-runner-jobs-ui--artifact-choices (artifacts)
-  "Return a completion alist with distinct labels for ARTIFACTS.
-Keep unique names unchanged.  Qualify repeated names with the epoch, when
-available, and retained filename.  Resolve remaining label collisions in
-publication order, reserving literal names even when they resemble labels."
-  (let ((names (make-hash-table :test #'equal))
-        (used (make-hash-table :test #'equal))
-        (choices (mapcar (lambda (item)
-                           (cons (or (plist-get item :name)
-                                     (plist-get item :file)) item))
-                         artifacts)))
-    (dolist (choice choices)
-      (puthash (car choice) (1+ (gethash (car choice) names 0)) names))
-    (dolist (choice choices)
-      (when (> (gethash (car choice) names) 1)
-        (let* ((item (cdr choice))
-               (epoch (plist-get item :epoch))
-               (base (format "%s [%s%s]" (car choice)
-                             (if epoch (format "epoch %s; " epoch) "")
-                             (plist-get item :file)))
-               (label base)
-               (number 1))
-          ;; Filenames distinguish normal publications, including repeated
-          ;; names in one epoch.  Also handle duplicate imported descriptors
-          ;; and literal names that happen to match a generated label.
-          (while (or (gethash label names) (gethash label used))
-            (setq label (format "%s #%d" base (cl-incf number))))
-          (setcar choice label)))
-      (puthash (car choice) t used))
-    choices))
-
 (defun gptel-runner-background-artifact ()
   "Open a selected artifact belonging to the background invocation."
   (interactive)
-  (pcase-let* ((`(,run ,_call ,target) (gptel-runner-jobs-ui--selection))
-               (choices (gptel-runner-jobs-ui--artifact-choices
-                         (gptel-runner-artifacts run))))
-    (unless choices (user-error "This invocation has no artifacts"))
-    (let* ((choice (completing-read "Artifact: " choices nil t))
-           (path (gptel-runner-artifact-file
-                  run (cdr (assoc choice choices)))))
-      (let ((enable-local-variables nil) (enable-local-eval nil))
-        (pop-to-buffer (find-file-noselect path)))
-      (read-only-mode 1)
-      (setq-local gptel-runner-background--target target))))
+  (gptel-runner-open-artifact (car (gptel-runner-jobs-ui--selection))))
 
 (defun gptel-runner-jobs-ui--can-act-p (operation run call)
   "Whether OPERATION fits the published state of RUN and selected CALL."
@@ -696,7 +656,8 @@ With prefix argument DELETE-CHECKPOINTS, also delete recovery checkpoints."
     ("v" "Open node chat" gptel-runner-background-transcript)
     ("o" "Saved outputs" gptel-runner-background-outputs)
     ("h" "Command receipts" gptel-runner-background-commands)
-    ("A" "Artifact" gptel-runner-background-artifact)]
+    ("G" "Show this step in graph" gptel-runner-show-step-in-graph
+     :inapt-if-not (lambda () (eq (car (gptel-runner-jobs-ui--target)) 'background-call)))]
    ["Run"
     ("P" "Pause" gptel-runner-background-pause)
     ("r" "Resume" gptel-runner-background-resume)
@@ -721,7 +682,11 @@ With prefix argument DELETE-CHECKPOINTS, also delete recovery checkpoints."
     ("u" "Toggle run-wide auto-approval" gptel-runner-background-toggle-auto-approve-tools
      :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'auto-approve-tools)))
     (":" "All actions" gptel-runner-background-command)]]
-  [["Manage"
+  [["Publications"
+    ("A" "Open artifact" gptel-runner-background-artifact)
+    ("D" "Compare in Ediff" gptel-runner-compare-artifacts)
+    ("B" "Visual preview" gptel-runner-preview-artifact)]
+   ["Manage"
     ("x" "Forget run" gptel-runner-background-forget-run
      :inapt-if-not gptel-runner-jobs-ui--forgettable-at-point-p)
     ("X" "Forget workflow runs" gptel-runner-background-forget-workflow

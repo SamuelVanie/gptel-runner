@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+body {
+  margin: 0; display: grid; grid-template-rows: auto 1fr; height: 100vh;
+  font: 14px system-ui; color: #17283d; background: #eef2f6;
+}
+header {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 16px;
+}
+input, button { font: inherit; vertical-align: middle; }
+button {
+  color: inherit; background: white; border: 1px solid #b8c5d3;
+  border-radius: 6px; padding: 5px 10px;
+}
+main { overflow: auto; min-height: 0; min-width: 0; }
+#view { height: 100%; transform-origin: top left; }
+iframe { width: 100%; height: 100%; border: 0; background: white; }
+img { max-width: 100%; }
+#view > :not([hidden]) { display: block; margin: auto; }
+</style>
+<header>
+  <label>Zoom <input id="zoom" type="range" min="25" max="300" step="25" value="100"></label>
+  <button id="reset" title="Reset zoom">100%</button>
+  <span id="notice" hidden>Static HTML · scripts disabled</span>
+  <button id="step" hidden>Show step in Emacs</button>
+  <output></output>
+</header>
+<main>
+  <div id="view">
+    <iframe hidden sandbox="" referrerpolicy="no-referrer" title="Publication"></iframe>
+    <img hidden alt="Publication">
+  </div>
+</main>
+<script>
+"use strict";
+// Emacs substitutes a bounded Base64 payload and an allowlisted media type.
+const publication = /*PUBLICATION*/ null;
+const get = id => document.getElementById(id);
+const view = get("view"), zoom = get("zoom"), reset = get("reset");
+const scale = () => {
+  view.style.transform = "scale(" + zoom.value / 100 + ")";
+  reset.textContent = zoom.value + "%";
+};
+zoom.oninput = scale;
+reset.onclick = () => { zoom.value = 100; scale(); };
+if (publication.type === "text/html") {
+  const frame = document.querySelector("iframe");
+  const bytes = Uint8Array.from(atob(publication.data), c => c.charCodeAt(0));
+  frame.srcdoc = new TextDecoder().decode(bytes);
+  frame.hidden = get("notice").hidden = false;
+} else {
+  const image = document.querySelector("img");
+  image.src = "data:" + publication.type + ";base64," + publication.data;
+  image.hidden = false;
+}
+if (publication.producer) {
+  const step = get("step"), status = document.querySelector("output");
+  step.hidden = false;
+  step.onclick = async event => {
+    if (!event.isTrusted) return;
+    try {
+      await gptel.call("artifact.visit");
+      status.textContent = "Selected in Emacs";
+    } catch { status.textContent = "Step unavailable"; }
+  };
+}
+</script>
