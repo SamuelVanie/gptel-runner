@@ -135,6 +135,7 @@
 (declare-function gptel-agent-supervision-retry "gptel-agent-tools")
 (declare-function gptel-agent-supervision-request-live-p "gptel-agent-tools")
 (declare-function gptel-agent-supervision-question-live-p "gptel-agent-tools" (scope batch))
+(declare-function gptel-agent-waiting-question-buffers "gptel-agent-tools" ())
 (declare-function gptel-agent-supervision-answer-questions "gptel-agent-tools" (scope batch answers))
 (declare-function gptel-agent-allow-outside-access "gptel-agent-access")
 (declare-function gptel-agent-outside-folders "gptel-agent-access" (calls info))
@@ -289,6 +290,20 @@ must route replies back to that owning process.")
   "Whether interaction ID is still pending on CALL."
   (and (gptel-runner-gptel--live-interaction call id) t))
 
+(defun gptel-runner-gptel-interaction-target (call id)
+  "Return the native approval overlay or question buffer for CALL and ID.
+Return nil when this interaction has no live native surface.  A buffer
+name in the serializable description is never used for navigation."
+  (when-let* ((entry (gptel-runner-gptel--live-interaction call id)))
+    (or (gptel-runner-gptel--interaction-overlay entry)
+        (when-let* ((batch (plist-get entry :question-batch))
+                    ((fboundp 'gptel-agent-waiting-question-buffers))
+                    ((boundp 'gptel-agent--question-queue)))
+          (cl-find batch (gptel-agent-waiting-question-buffers)
+                   :key (lambda (buffer)
+                          (buffer-local-value 'gptel-agent--question-queue buffer))
+                   :test #'eq)))))
+
 (defun gptel-runner-gptel-check-interaction (call id kind &optional answers folder)
   "Check that ID on CALL is live and accepts KIND and optional ANSWERS.
 Return the private pending entry.  For a question batch, ANSWERS must
@@ -344,6 +359,7 @@ FOLDER must be one of the directories offered by this exact tool request."
          (interaction (append (list :id (gptel-runner--id "interaction")
                                     :call-id (gptel-runner-call-id call)
                                     :generation (gptel-runner-call-generation call)
+                                    :requested-at (float-time)
                                     :source-buffer (buffer-name buffer))
                               description)))
     (when-let* ((overlay (plist-get private :overlay)))
@@ -778,8 +794,10 @@ Accept a live gptel tool, a (CATEGORY NAME) reference or a legacy NAME."
     (unless (plist-get (gptel-runner-call-driver-data call) :agent-supervision)
       (let* ((generation (gptel-runner-call-generation call))
              (questions
-              (when (and gptel-runner-headless
-                         (fboundp 'gptel-agent-supervision-answer-questions)
+              ;; Native question forms remain usable under supervision.
+              ;; Publish the batch in both modes so a hidden child also
+              ;; appears in its owning run's decision count.
+              (when (and (fboundp 'gptel-agent-supervision-answer-questions)
                          (fboundp 'gptel-agent-supervision-question-live-p))
                 (lambda (scope fsm items batch)
                   (when (and (= generation (gptel-runner-call-generation call))
