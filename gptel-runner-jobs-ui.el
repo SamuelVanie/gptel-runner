@@ -48,13 +48,12 @@
   (cl-remove-if #'gptel-runner-invocation-forgotten-p
                 (gptel-runner-invocation-list gptel-runner-jobs-ui--history-cache)))
 
-(defun gptel-runner-jobs-ui--call-interactions (run call)
-  "Return only the current, distinct requests for CALL in RUN."
-  (cl-loop for decision in (if (plist-member run :state)
-                               (gptel-runner-attention-decisions run call)
-                             (gptel-runner-attention--call-decisions run call))
+(cl-defun gptel-runner-jobs-ui--call-interactions
+    (run call &optional (decisions (gptel-runner-attention-decisions run call)))
+  "Return distinct requests for CALL in RUN from current DECISIONS."
+  (cl-loop for decision in decisions
            for request = (plist-get decision :request)
-           when request collect request))
+           when (and request (eq call (plist-get decision :call))) collect request))
 
 (defun gptel-runner-jobs-ui--interaction-summary (pending)
   "Describe the questions and approval requests in PENDING."
@@ -143,8 +142,9 @@
   "Return fresh (INVOCATION CALL TARGET) data for TARGET or the selected row."
   (let* ((target (or target (gptel-runner-jobs-ui--target)
                      (user-error "Select a background run or call")))
-         (run (or (gptel-runner-invocation-get (nth 1 target))
-                  (user-error "Background invocation no longer exists")))
+         (run (gptel-runner-jobs--observed
+               (or (gptel-runner-invocation-get (nth 1 target))
+                   (user-error "Background invocation no longer exists"))))
          (call (when (eq (car target) 'background-call)
                  (cl-find-if
                   (lambda (item)
@@ -310,18 +310,11 @@ as on the dashboard, prefer the completed run's last text result to its chat."
   (let* ((selection (gptel-runner-jobs-ui--selection target))
          (run (car selection))
          (call (nth 1 selection))
-         (pending (and (null call)
-                       (plist-get (car (gptel-runner-attention-decisions run)) :call))))
+         (pending (plist-get (car (gptel-runner-attention-decisions run call)) :call)))
     (cond
      (pending
       (gptel-runner-background-open
-       (list 'background-call (plist-get run :id)
-             (plist-get pending :epoch) (plist-get pending :id))))
-     ((and call (or (gptel-runner-jobs-ui--call-interactions run call)
-                    (and (eq (plist-get run :state) 'running)
-                         (equal (plist-get run :epoch) (plist-get call :epoch))
-                         (eq (plist-get call :state) 'waiting-feedback))))
-      (gptel-runner-background-open (nth 2 selection)))
+       (gptel-runner-jobs-ui--row-id run pending)))
      ((and prefer-result (gptel-runner-jobs-ui--final-result run call (nth 2 selection))))
      ((and call (or (plist-get call :chat) (plist-get call :transcript)))
       (gptel-runner-background-transcript selection))
@@ -398,34 +391,42 @@ as on the dashboard, prefer the completed run's last text result to its chat."
   (interactive)
   (gptel-runner-open-artifact (car (gptel-runner-jobs-ui--selection))))
 
+(defun gptel-runner-jobs-ui--call-command-p (operation)
+  "Whether OPERATION requires the identity of a particular call."
+  (memq :call-id (cadr (assq operation gptel-runner-jobs--command-schemas))))
+
 (defun gptel-runner-jobs-ui--can-act-p (operation run call)
   "Whether OPERATION fits the published state of RUN and selected CALL."
   (pcase operation
+    ((guard (and (gptel-runner-jobs-ui--call-command-p operation)
+                 (not (and call (gptel-runner-attention--current-calls run call)))))
+     nil)
     ('auto-approve-tools
      (and (eq (plist-get run :state) 'running)
           (natnump (plist-get run :generation))
           (or (null call) (equal (plist-get call :epoch) (plist-get run :epoch)))))
-    ('steer-edit
-     (and (plist-get call :steering-pending)
-          (eq (plist-get run :state) 'running)
-          (gptel-runner-jobs-ui--can-act-p 'steer run call)))
-    ((or 'feedback 'accept) (and call (not (plist-get call :feedback-active))))
-    ((or 'steer 'pause-call)
-     (and (eq (plist-get call :kind) 'agent)
-          (equal (plist-get call :epoch) (plist-get run :epoch))
+    ((or 'feedback 'accept)
+     (and (memq (plist-get call :state) '(paused waiting-feedback))
+          (not (plist-get call :feedback-active))))
+    ((or 'steer 'steer-edit 'pause-call)
+     (and (eq (plist-get run :state) 'running)
+          (eq (plist-get call :kind) 'agent)
+          (or (eq operation 'pause-call) (natnump (plist-get call :generation)))
+          (or (not (eq operation 'steer-edit)) (plist-get call :steering-pending))
           (memq (plist-get call :state) gptel-runner--interruptible-agent-states)))
-    ('retry (memq (plist-get run :state) '(failed blocked stalled cancelled)))
-    ((or 'rerun 'continue)
-     (memq (plist-get run :state) '(succeeded failed blocked stalled cancelled)))
+    ('pause (eq (plist-get run :state) 'running))
+    ('resume (eq (plist-get run :state) 'paused))
+    ('retry (memq (plist-get run :state) gptel-runner--unsuccessful-states))
+    ('continue (memq (plist-get run :state) gptel-runner--outcome-states))
+    ('rerun (and (eq (plist-get run :phase) 'closed)
+                 (memq (plist-get run :state) gptel-runner--outcome-states)))
     (_ t)))
 
 (defun gptel-runner-jobs-ui--available-p (operation)
   "Check OPERATION against the current background dashboard selection."
   (ignore-errors
     (pcase-let ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection)))
-      (and (or (not (memq operation '(feedback accept)))
-               (memq (plist-get call :state) '(paused waiting-feedback)))
-           (gptel-runner-jobs-ui--can-act-p operation run call)))))
+      (gptel-runner-jobs-ui--can-act-p operation run call))))
 
 (defun gptel-runner-jobs-ui--auto-approve-arguments (run)
   "Describe the requested change to the displayed RUN's tool approvals."
@@ -452,14 +453,18 @@ automatic approval across the whole run."
      (gptel-runner-background-open))
     (_ (gptel-runner-jobs-ui--submit operation arguments))))
 
-(defun gptel-runner-jobs-ui--submit (operation arguments)
-  "Submit worker OPERATION, prompting for any omitted ARGUMENTS."
+(defun gptel-runner-jobs-ui--submit (operation arguments &optional displayed-call)
+  "Submit worker OPERATION, prompting for any omitted ARGUMENTS.
+Reject a stale panel button if DISPLAYED-CALL has since changed generation."
   (pcase-let* ((`(,run ,call ,_) (gptel-runner-jobs-ui--selection))
-               (target-call (memq operation '(pause-call cancel-call feedback steer steer-edit
-                                              accept revoke-outside)))
+               (target-call (gptel-runner-jobs-ui--call-command-p operation))
                (arguments (copy-sequence arguments)))
     (when target-call
-      (unless call (user-error "Select a background call for this action")))
+      (unless call (user-error "Select a background call for this action"))
+      (when (and displayed-call
+                 (not (equal (plist-get displayed-call :generation)
+                             (plist-get call :generation))))
+        (user-error "Call changed, refresh before submitting")))
     (unless (gptel-runner-jobs-ui--can-act-p operation run call)
       (user-error "Cannot %s the selected background work in its current state" operation))
     (unless arguments
@@ -495,8 +500,7 @@ automatic approval across the whole run."
     (when target-call
       (setq arguments (plist-put arguments :call-id (plist-get call :id))
             arguments (plist-put arguments :call-epoch (plist-get call :epoch))))
-    (when (or (memq operation '(steer steer-edit revoke-outside))
-              (and (eq operation 'feedback) (plist-get call :generation)))
+    (when (and target-call (plist-get call :generation))
       (when (and (plist-member arguments :generation)
                  (not (equal (plist-get arguments :generation) (plist-get call :generation))))
         (user-error "Call changed, refresh before submitting"))
@@ -658,8 +662,10 @@ With prefix argument DELETE-CHECKPOINTS, also delete recovery checkpoints."
     ("G" "Show this step in graph" gptel-runner-show-step-in-graph
      :inapt-if-not (lambda () (eq (car (gptel-runner-jobs-ui--target)) 'background-call)))]
    ["Run"
-    ("P" "Pause" gptel-runner-background-pause)
-    ("r" "Resume" gptel-runner-background-resume)
+    ("P" "Pause" gptel-runner-background-pause
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'pause)))
+    ("r" "Resume" gptel-runner-background-resume
+     :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'resume)))
     ("t" "Retry checkpoint / node" gptel-runner-background-retry
      :inapt-if-not (lambda () (gptel-runner-jobs-ui--available-p 'retry)))
     ("R" "New run from start" gptel-runner-background-rerun

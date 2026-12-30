@@ -708,6 +708,7 @@ CALL may supply explicit provenance when this function is called from Lisp."
   (let ((call (gptel-runner-ui--call-at-point)))
     (and call
          (memq (gptel-runner-call-state call) '(paused waiting-feedback))
+         (not (gptel-runner-attention-revising-p call))
          (gptel-runner-ui--chat-available-p call))))
 
 (defun gptel-runner-ui--abortable-call-at-point-p ()

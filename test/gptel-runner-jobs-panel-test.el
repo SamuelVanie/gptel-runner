@@ -58,6 +58,16 @@
     (gptel-runner-panel-refresh)
     (should-not (string-search "Pause for feedback" (buffer-string)))))
 
+(ert-deftest gptel-runner-panel-rejects-a-new-generation-behind-a-button ()
+  (gptel-runner-panel-test--with-panel
+    (setf (plist-get call :state) 'waiting-feedback)
+    (gptel-runner-panel-refresh)
+    (search-forward "Accept response")
+    (setf (plist-get run :calls) (list (plist-put (copy-sequence call) :generation 4)))
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) (ert-fail "Stale prompt"))))
+      (should-error (button-activate (button-at (1- (point)))) :type 'user-error))
+    (should-not sent)))
+
 (ert-deftest gptel-runner-panel-edits-only-the-displayed-queued-instruction ()
   (gptel-runner-panel-test--with-panel
     (setf (plist-get call :kind) 'agent
@@ -356,9 +366,45 @@
 (ert-deftest gptel-runner-background-command-keeps-current-buffer ()
   (gptel-runner-panel-test--with-panel
     (let ((buffer (current-buffer)))
+      (should-error (gptel-runner-background-command 'accept '(:result "Reviewed"))
+                    :type 'user-error)
+      (should-not sent)
+      (setf (plist-get call :state) 'waiting-feedback)
       (gptel-runner-background-command 'accept '(:result "Reviewed"))
       (should (eq buffer (current-buffer)))
       (should (eq (caar sent) 'accept)))))
+
+(ert-deftest gptel-runner-panel-offers-rerun-only-after-the-worker-closes ()
+  (gptel-runner-panel-test--with-panel
+    (setq-local gptel-runner-background--target '(background-run "run1"))
+    (setf (plist-get run :state) 'failed
+          (plist-get run :phase) 'closing)
+    (gptel-runner-panel-refresh)
+    (should (string-search "interrupted" (buffer-string)))
+    (should-not (string-search "New run from start" (buffer-string)))
+    (cl-letf (((symbol-function 'gptel-runner-invocation-live-p) (lambda (_) t)))
+      (gptel-runner-panel-refresh)
+      (should (string-search "Retry checkpoint" (buffer-string)))
+      (should-not (string-search "New run from start" (buffer-string)))
+      (should-not (gptel-runner-jobs-ui--available-p 'rerun)))
+    (setf (plist-get run :phase) 'closed)
+    (gptel-runner-panel-refresh)
+    (should (string-search "New run from start" (buffer-string)))
+    (should (gptel-runner-jobs-ui--available-p 'rerun))))
+
+(ert-deftest gptel-runner-panel-historical-attempts-are-inspection-only ()
+  (gptel-runner-panel-test--with-panel
+    (setf (plist-get call :state) 'waiting-feedback
+          (plist-get call :outside-access) t
+          (plist-get run :calls)
+          (list call '(:id "c2" :epoch 2 :node inspect :state succeeded)))
+    (gptel-runner-panel-refresh)
+    (dolist (label '("Send feedback" "Accept response" "Cancel node" "Revoke outside access"))
+      (should-not (string-search label (buffer-string))))
+    (dolist (op '(feedback accept cancel-call revoke-outside))
+      (should-not (gptel-runner-jobs-ui--available-p op))
+      (should-error (gptel-runner-background-command op) :type 'user-error))
+    (should-not sent)))
 
 (ert-deftest gptel-runner-panel-approve-one-displayed-folder ()
   (gptel-runner-panel-test--with-panel

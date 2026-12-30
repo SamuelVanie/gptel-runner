@@ -18,6 +18,7 @@
 (declare-function gptel-runner-gptel-interaction-target "gptel-runner-gptel" (call id))
 (declare-function gptel-runner-invocation-list "gptel-runner-jobs" (&optional cache))
 (declare-function gptel-runner-invocation-get "gptel-runner-jobs" (id))
+(autoload 'gptel-runner-invocation-forgotten-p "gptel-runner-jobs")
 (declare-function gptel-runner-jobs--observed "gptel-runner-jobs" (record))
 (declare-function gptel-runner-jobs--root "gptel-runner-jobs" ())
 (declare-function gptel-runner-background-open "gptel-runner-jobs-panel" (&optional target))
@@ -94,11 +95,9 @@ on each refresh and checks worker liveness even on cache hits.")
                            :kind kind :call call :request request)
              and do (push key seen))))
 
-(defun gptel-runner-attention-decisions (run &optional call)
-  "List decisions on RUN, optionally limited to a particular CALL.
-Accept live objects or compact worker records.  Each result has a stable
-:id, a :kind (approval, question or feedback), the owning :call and the
-original :request, if any.  Earlier attempts cannot own a decision."
+(defun gptel-runner-attention--current-calls (run &optional call)
+  "List active calls on RUN, optionally limited to a particular CALL.
+Used by both decision lists and controls that act on a single attempt."
   (let* ((live (gptel-runner-run-p run))
          (calls (cond (live (gptel-runner-run-calls run))
                       (run (plist-get run :calls))
@@ -108,9 +107,7 @@ original :request, if any.  Earlier attempts cannot own a decision."
     (when (cond (live (memq (gptel-runner-run-state run) '(running paused)))
                 (run (and (memq (plist-get run :state) '(running paused))
                           (not (memq (plist-get run :phase) '(starting closing closed)))
-                          (not (and (plist-member run :forgotten-epoch)
-                                    (equal (plist-get run :forgotten-epoch)
-                                           (plist-get run :epoch))))))
+                          (not (gptel-runner-invocation-forgotten-p run))))
                 (t (gptel-runner-call-p call)))
       ;; Calls are appended in dispatch order.  A newer attempt wins even
       ;; when it is already terminal.  Some old records omit the node ID.
@@ -126,8 +123,15 @@ original :request, if any.  Earlier attempts cannot own a decision."
                        (not (if local (gptel-runner--call-terminal-p item)
                               (gptel-runner--terminal-p (plist-get item :state)))))
               (push item current)))))
-      (cl-loop for item in current
-               append (gptel-runner-attention--call-decisions run item)))))
+      current)))
+
+(defun gptel-runner-attention-decisions (run &optional call)
+  "List decisions on RUN, optionally limited to a particular CALL.
+Accept live objects or compact worker records.  Each result has a stable
+:id, a :kind (approval, question or feedback), the owning :call and the
+original :request, if any.  Earlier attempts cannot own a decision."
+  (cl-loop for item in (gptel-runner-attention--current-calls run call)
+           append (gptel-runner-attention--call-decisions run item)))
 
 (defun gptel-runner-attention-summary (decisions)
   "Return a compact dashboard label for DECISIONS, or nil."

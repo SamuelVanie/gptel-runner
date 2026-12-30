@@ -31,27 +31,18 @@
 
 (defun gptel-runner-canvas-session--mode (run call)
   "Determine whether CALL on RUN can take instructions or feedback."
-  (let ((live (plist-get call :local)))
-    (when (and (eq (plist-get run :state) 'running)
-               ;; Historical calls are inspectable even when a newer
-               ;; execution of the same step is currently taking input.
-               (or (not (plist-get call :node))
-                   (eq call (cl-find (plist-get call :node) (plist-get run :calls)
-                                     :key (lambda (item) (plist-get item :node))
-                                     :test #'equal :from-end t)))
-               (or live (and (equal (plist-get run :epoch) (plist-get call :epoch))
-                             (natnump (plist-get call :generation))
-                             (eq (plist-get call :kind) 'agent))))
-      (cond
-       ((and (memq (plist-get call :state) '(paused waiting-feedback))
-             (if live
-                 (and (buffer-live-p (gptel-runner-call-buffer live))
-                      (not (gptel-runner-attention-revising-p live)))
-               (not (plist-get call :feedback-active))))
-        "feedback")
-       ((if live (gptel-runner-gptel-steerable-p live)
-          (gptel-runner-jobs-ui--can-act-p 'steer run call))
-        "steer")))))
+  (when (eq (plist-get run :state) 'running)
+    (if-let* ((live (plist-get call :local)))
+        (when (gptel-runner-attention--current-calls (plist-get run :local) live)
+          (cond
+           ((and (memq (gptel-runner-call-state live) '(paused waiting-feedback))
+                 (buffer-live-p (gptel-runner-call-buffer live))
+                 (not (gptel-runner-attention-revising-p live))) "feedback")
+           ((gptel-runner-gptel-steerable-p live) "steer")))
+      (when (and (natnump (plist-get call :generation)) (eq (plist-get call :kind) 'agent))
+        (cond
+         ((gptel-runner-jobs-ui--can-act-p 'feedback run call) "feedback")
+         ((gptel-runner-jobs-ui--can-act-p 'steer run call) "steer"))))))
 
 (defun gptel-runner-canvas-session--pending (run call)
   "Read the outstanding user instructions for CALL on RUN."

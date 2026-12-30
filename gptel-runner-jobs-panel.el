@@ -50,13 +50,6 @@
                       'action (lambda (_) (funcall function)))
   (insert "   "))
 
-(defun gptel-runner-panel--target (run call)
-  "Return the durable row identity for CALL in RUN."
-  (if call
-      (list 'background-call (plist-get run :id)
-            (plist-get call :epoch) (plist-get call :id))
-    (list 'background-run (plist-get run :id))))
-
 (defun gptel-runner-panel--submitted-p (id)
   "Whether displayed interaction ID already has a submitted decision."
   (cl-some (lambda (entry)
@@ -98,11 +91,12 @@ ANSWERS accompany `answer'."
 
 (defun gptel-runner-panel--command (run call operation &optional arguments)
   "Send OPERATION with ARGUMENTS for CALL in RUN and keep its receipt inline."
-  (let* ((gptel-runner-background--target (gptel-runner-panel--target run call))
-         (receipt (gptel-runner-background-command operation arguments)))
+  (let ((gptel-runner-background--target (gptel-runner-jobs-ui--row-id run call)))
     (if (eq operation 'rerun)
-        (gptel-runner-background-open (gptel-runner-panel--target receipt nil))
-      (push (list :node (plist-get call :node) :operation operation :receipt receipt
+        (gptel-runner-background-open
+         (gptel-runner-jobs-ui--row-id (gptel-runner-background-rerun) nil))
+      (push (list :node (plist-get call :node) :operation operation
+                  :receipt (gptel-runner-jobs-ui--submit operation arguments call)
                   :ids (when-let* ((id (plist-get arguments :steering-id)))
                          (list (list gptel-runner-background--target id))))
             gptel-runner-panel--receipts)
@@ -114,7 +108,7 @@ ANSWERS accompany `answer'."
     (insert (propertize "Queued instructions\n" 'face 'bold))
     (dolist (entry queue)
       (let* ((id (car entry)) (text (cdr entry)) (start (point))
-             (key (list (gptel-runner-panel--target run call) id))
+             (key (list (gptel-runner-jobs-ui--row-id run call) id))
              (args (list :steering-id id :generation (plist-get call :generation))))
         (insert text "\n")
         (if (gptel-runner-panel--submitted-p key)
@@ -150,7 +144,7 @@ ANSWERS accompany `answer'."
 
 (defun gptel-runner-panel--links (run call)
   "Insert inspection links and available controls for CALL in RUN."
-  (let ((target (gptel-runner-panel--target run call)))
+  (let ((target (gptel-runner-jobs-ui--row-id run call)))
     (dolist (spec (append
                   (cond ((plist-get call :chat)
                          '(("Open node chat" . gptel-runner-background-transcript)))
@@ -173,12 +167,13 @@ ANSWERS accompany `answer'."
     (dolist (spec
              (if call
                  (cond
+                  ((not (gptel-runner-attention--current-calls run call)) nil)
                   ((plist-get call :feedback-active)
                    (insert (propertize "Agent revising response…" 'face 'shadow))
                    nil)
-                  ((memq state '(paused waiting-feedback))
+                  ((gptel-runner-jobs-ui--can-act-p 'feedback run call)
                    '(("Send feedback" . feedback) ("Accept response" . accept)))
-                  ((not (memq state gptel-runner-terminal-states))
+                  (t
                    (append
                     (when (gptel-runner-jobs-ui--can-act-p 'steer run call)
                       '(("Steer agent" . steer)))
@@ -187,12 +182,13 @@ ANSWERS accompany `answer'."
                     '(("Cancel node" . cancel-call)))))
                (cond
                 ((eq state 'paused) '(("Resume run" . resume)))
-                ((memq state '(failed blocked stalled cancelled))
-                 '(("Retry checkpoint" . retry) ("Continue with goal/context" . continue)
-                   ("New run from start" . rerun)))
-                ((eq state 'succeeded)
-                 '(("Continue with goal/context" . continue) ("New run from start" . rerun)))
-                ((memq state '(running ready waiting-confirmation waiting-tool waiting-feedback))
+                ((gptel-runner-jobs-ui--can-act-p 'continue run nil)
+                 (append (when (gptel-runner-jobs-ui--can-act-p 'retry run nil)
+                           '(("Retry checkpoint" . retry)))
+                         '(("Continue with goal/context" . continue))
+                         (when (gptel-runner-jobs-ui--can-act-p 'rerun run nil)
+                           '(("New run from start" . rerun)))))
+                ((gptel-runner-jobs-ui--can-act-p 'pause run nil)
                  '(("Pause run" . pause) ("Cancel run" . cancel))))))
       (let ((operation (cdr spec)))
         (gptel-runner-panel--button
@@ -216,7 +212,7 @@ ANSWERS accompany `answer'."
         (gptel-runner-panel--button
          (format "Deny all %d pending" (length pending))
          (list (plist-get call :id) 'deny-all) deny)
-        (when (equal gptel-runner-background--target (gptel-runner-panel--target run call))
+        (when (equal gptel-runner-background--target (gptel-runner-jobs-ui--row-id run call))
           (push (cons 'approve approve) gptel-runner-panel--actions)
           (push (cons 'deny deny) gptel-runner-panel--actions)
           (push (cons 'decide (lambda (requests operation)
@@ -226,7 +222,7 @@ ANSWERS accompany `answer'."
           (insert "\n")
           (gptel-runner-panel--button
            "Approve all + allow all outside paths" (list (plist-get call :id) 'outside) allow)
-          (when (equal gptel-runner-background--target (gptel-runner-panel--target run call))
+          (when (equal gptel-runner-background--target (gptel-runner-jobs-ui--row-id run call))
             (push (cons 'outside allow) gptel-runner-panel--actions))
           (insert "\nAllow future outside file operations in the requesting conversations.\n"
                   "Ends on pause, completion, restart, directory change, or revocation.\n"
@@ -313,7 +309,8 @@ ANSWERS accompany `answer'."
             (format "  ·  %s  ·  " (or (plist-get call :agent) "Elisp"))
             (gptel-runner-ui--state (plist-get call :state))
             (format "  ·  %s\n" (gptel-runner-jobs-ui--elapsed call)))
-    (when (plist-get call :outside-access)
+    (when (and (plist-get call :outside-access)
+               (gptel-runner-jobs-ui--can-act-p 'revoke-outside run call))
       (insert (propertize "Outside access granted through this node.  " 'face 'warning))
       (gptel-runner-panel--button
        "Revoke outside access" (list (plist-get call :id) 'revoke)
@@ -384,7 +381,7 @@ ANSWERS accompany `answer'."
         (progn
           (gptel-runner-panel--button
            "All nodes" 'all-nodes
-           (lambda () (gptel-runner-background-open (gptel-runner-panel--target run nil))))
+           (lambda () (gptel-runner-background-open (gptel-runner-jobs-ui--row-id run nil))))
           (insert "\n\n")
           (gptel-runner-panel--call run call)
           ;; Do not parse a large task and result again on every timer tick.
@@ -406,16 +403,17 @@ ANSWERS accompany `answer'."
                             (let ((print-circle t)) (pp-to-string value)))
                           "\n\n"))))))
       (gptel-runner-panel--links run nil)
-      (dolist (item (plist-get run :calls))
-        (let ((target (gptel-runner-panel--target run item)))
-          (gptel-runner-panel--button
-           (format "Open %s" (plist-get item :node)) target
-           (lambda () (gptel-runner-background-visit target t)))
-          (insert (format " · %s · " (or (plist-get item :agent) "Elisp")))
-          (insert (gptel-runner-ui--state (plist-get item :state)))
-          (when-let* ((pending (gptel-runner-jobs-ui--call-interactions run item)))
-            (insert " · " (gptel-runner-jobs-ui--interaction-summary pending)))
-          (insert "\n\n"))))
+      (let ((decisions (gptel-runner-attention-decisions run)))
+        (dolist (item (plist-get run :calls))
+          (let ((target (gptel-runner-jobs-ui--row-id run item)))
+            (gptel-runner-panel--button
+             (format "Open %s" (plist-get item :node)) target
+             (lambda () (gptel-runner-background-visit target t)))
+            (insert (format " · %s · " (or (plist-get item :agent) "Elisp")))
+            (insert (gptel-runner-ui--state (plist-get item :state)))
+            (when-let* ((pending (gptel-runner-jobs-ui--call-interactions run item decisions)))
+              (insert " · " (gptel-runner-jobs-ui--interaction-summary pending)))
+            (insert "\n\n")))))
     (goto-char (gptel-runner-panel--position location))
     (when key
       (let ((candidate (point-min)) found)
@@ -490,7 +488,7 @@ ANSWERS accompany `answer'."
                (next (and calls (nth (mod (+ (or index (if previous 0 -1))
                                              (if previous -1 1)) (length calls)) calls))))
     (unless next (user-error "This invocation has no nodes yet"))
-    (gptel-runner-background-open (gptel-runner-panel--target run next))))
+    (gptel-runner-background-open (gptel-runner-jobs-ui--row-id run next))))
 
 (defun gptel-runner-panel-previous-node ()
   "Visit the previous node in this invocation."

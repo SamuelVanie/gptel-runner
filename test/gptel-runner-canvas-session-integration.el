@@ -79,7 +79,7 @@
 
 (ert-deftest gptel-runner-canvas-session-worker-feedback-has-receipt ()
   (let* ((call '(:id "reader" :epoch 7 :state waiting-feedback :generation 3 :kind agent))
-         (run '(:id "job1" :state running :epoch 7 :generation 2))
+         (run (list :id "job1" :state 'running :epoch 7 :generation 2 :calls (list call)))
          command)
     (cl-letf (((symbol-function 'gptel-runner-canvas--resolve) (lambda (_) run))
               ((symbol-function 'gptel-runner-canvas--call) (lambda (_ _) call))
@@ -95,6 +95,7 @@
         (should (equal command (list run 'feedback '(:call-id "reader" :call-epoch 7
                                                      :generation 3 :feedback "Revise") t)))
         (setq call (cons :feedback-active (cons t call)))
+        (setf (plist-get run :calls) (list call))
         (should-error (gptel-runner-canvas-session--message nil args) :type 'user-error)))))
 
 (provide 'gptel-runner-canvas-session-integration)

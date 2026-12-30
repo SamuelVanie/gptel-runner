@@ -201,8 +201,8 @@
       (should (equal (aref (cadr (cadr rows)) 2) "installed")))))
 
 (ert-deftest gptel-runner-jobs-ui-commands-address-the-observed-call-epoch ()
-  (let ((run '(:id "invocation-1" :epoch 3 :state running
-               :calls ((:id "call-2" :epoch 2 :state waiting-feedback))))
+  (let ((run (list :id "invocation-1" :epoch 3 :state 'running
+                   :calls '((:id "call-2" :epoch 2 :generation 7 :state waiting-feedback))))
         sent)
     (with-temp-buffer
       (setq-local gptel-runner-background--target
@@ -214,10 +214,15 @@
                    (setq sent (list invocation operation arguments))
                    '(:id "command-1" :state queued)))
                 ((symbol-function 'gptel-runner-jobs-ui--display) #'ignore))
+        (should-error (gptel-runner-background-command 'accept '(:result "accepted"))
+                      :type 'user-error)
+        (should-not sent)
+        (setf (plist-get run :epoch) 2)
         (gptel-runner-background-command 'accept '(:result "accepted"))
         (should (eq (nth 1 sent) 'accept))
         (should (equal (plist-get (nth 2 sent) :call-id) "call-2"))
         (should (= (plist-get (nth 2 sent) :call-epoch) 2))
+        (should (= (plist-get (nth 2 sent) :generation) 7))
         (should (equal (plist-get (nth 2 sent) :result) "accepted"))))))
 
 (ert-deftest gptel-runner-jobs-ui-rejects-a-vanished-call ()
@@ -284,7 +289,7 @@
 (ert-deftest gptel-runner-jobs-ui-ret-prioritizes-approvals-for-selected-epoch ()
   (let* ((target '(background-call "job" 2 "node"))
          (call '(:id "node" :epoch 2 :chat "node.chat"))
-         (run (list :calls (list call)
+         (run (list :id "job" :state 'running :epoch 2 :calls (list call)
                     :interactions (list '(:call-id "node" :epoch 1))))
          opened)
     (cl-letf (((symbol-function 'gptel-runner-invocation-get) (lambda (_) run))
@@ -746,6 +751,9 @@
               ((symbol-function 'revert-buffer) #'ignore))
       (gptel-runner-dashboard-send-feedback)
       (should (equal sent (list call "Check the tests.")))
+      (setf (gptel-runner-call-driver-data call) '(:feedback-active t))
+      (should-error (gptel-runner-dashboard-send-feedback) :type 'user-error)
+      (setf (gptel-runner-call-driver-data call) nil)
       (setf (gptel-runner-call-state call) 'succeeded)
       (should-error (gptel-runner-dashboard-send-feedback) :type 'user-error))))
 
