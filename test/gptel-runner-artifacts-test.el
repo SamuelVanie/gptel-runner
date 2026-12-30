@@ -27,6 +27,9 @@
     (dolist (item items) (setf (plist-get item :epoch) 2))
     (list :format 'runner-invocation :id "worker" :epoch 3
           :directory (gptel-runner-run-output-directory run)
+          :calls (mapcar (lambda (call)
+                           (list :id (gptel-runner-call-id call) :epoch 2))
+                         (gptel-runner-run-calls run))
           :artifacts items)))
 
 (ert-deftest gptel-runner-artifacts-latest-per-name-in-both-sources ()
@@ -103,6 +106,38 @@
         (should-error (gptel-runner-visit-artifact-step) :type 'user-error)
         (gptel-runner-forget-run run)
         (should-error (gptel-runner-artifact-context) :type 'user-error)))))
+
+(ert-deftest gptel-runner-artifacts-hide-missing-and-wrong-epoch-producers ()
+  (gptel-runner-canvas-test--isolated
+    (let* ((run (gptel-runner-artifacts-test--run))
+           (worker (gptel-runner-artifacts-test--worker run)))
+      (dolist (source (list run worker))
+        (let ((item (car (gptel-runner-artifacts source))) preview)
+          (with-temp-buffer
+            (gptel-runner-artifacts--remember source item)
+            (should (eq (key-binding (kbd "C-c C-j")) 'gptel-runner-visit-artifact-step))
+            ;; The same node, or even the same call ID in a later worker
+            ;; epoch, must not become the destination of this publication.
+            (if (eq source run)
+                (setf (gptel-runner-run-calls run) (cdr (gptel-runner-run-calls run)))
+              (setf (plist-get (car (plist-get worker :calls)) :epoch) 3))
+            (should (plist-get item :call-id))
+            (should-not (gptel-runner-artifacts--target source item))
+            (cl-letf (((symbol-function 'gptel-runner-invocation-get) (lambda (_) worker)))
+              (should-error (gptel-runner-visit-artifact-step) :type 'user-error))
+            (gptel-runner-artifacts--remember source item)
+            (should-not (eq (key-binding (kbd "C-c C-j")) 'gptel-runner-visit-artifact-step))
+            (should-not (eq (key-binding (kbd "C-c C-v")) 'gptel-runner-show-step-in-graph))
+            (when (eq source worker)
+              (should (equal gptel-runner-background--target '(background-run "worker")))))
+          (cl-letf (((symbol-value 'features) (cons 'gptel-canvas features))
+                    ((symbol-function 'gptel-canvas-create)
+                     (lambda (&rest args) (setq preview (plist-get args :html)) 'viewer))
+                    ((symbol-function 'gptel-canvas-add-actions)
+                     (lambda (&rest _) (ert-fail "Unexpected navigation action")))
+                    ((symbol-function 'gptel-canvas-open) #'identity))
+            (should (eq (gptel-runner-preview-artifact source item) 'viewer))
+            (should (string-search "\"producer\":false" preview))))))))
 
 (ert-deftest gptel-runner-artifacts-compare-snapshots-preserves-identity ()
   (gptel-runner-canvas-test--isolated

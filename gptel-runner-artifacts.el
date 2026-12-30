@@ -117,17 +117,30 @@ When COMPARING, offer only names with at least two publications."
           (user-error "Unknown publication")))))
 
 (defun gptel-runner-artifacts--target (source item)
-  "Return the producing row of ITEM from SOURCE if known."
+  "Return ITEM's exact producing row in SOURCE, or nil if unavailable.
+Older snapshots may have a publication descriptor but no saved call.
+Worker call IDs can recur, so match the publication epoch as well."
   (when-let* ((id (plist-get item :call-id)))
-    (if (gptel-runner-run-p source) (list 'call id)
-      (list 'background-call (plist-get source :id) (plist-get item :epoch) id))))
+    (if (gptel-runner-run-p source)
+        (when (and (eq source (gptel-runner-find-run (gptel-runner-run-id source)))
+                   (cl-find id (gptel-runner-run-calls source)
+                            :key #'gptel-runner-call-id :test #'equal))
+          (list 'call id))
+      (let ((epoch (plist-get item :epoch)))
+        (when (and (natnump epoch)
+                   (not (gptel-runner-invocation-forgotten-p source))
+                   (cl-some (lambda (call)
+                              (and (equal id (plist-get call :id))
+                                   (equal epoch (plist-get call :epoch))))
+                            (plist-get source :calls)))
+          (list 'background-call (plist-get source :id) epoch id))))))
 
 (defun gptel-runner-visit-artifact-step ()
   "Select this publication's exact producing step on the native dashboard."
   (interactive)
   (pcase-let* ((`(,source . ,item) (gptel-runner-artifact-context))
                (row (or (gptel-runner-artifacts--target source item)
-                        (user-error "No producing call recorded for this publication")))
+                        (user-error "No producing call available for this publication")))
                (parent (if (gptel-runner-run-p source)
                            (list 'run (gptel-runner-run-id source))
                          (list 'background-run (plist-get source :id)))))
@@ -137,16 +150,22 @@ When COMPARING, offer only names with at least two publications."
     (unless (equal (tabulated-list-get-id) row)
       (user-error "The producing call is no longer available"))))
 
+(define-minor-mode gptel-runner-artifacts--navigation-mode
+  "Expose producer shortcuts while the current publication has a call."
+  :interactive nil
+  :keymap (define-keymap
+            "C-c C-j" #'gptel-runner-visit-artifact-step
+            "C-c C-v" #'gptel-runner-show-step-in-graph))
+
 (defun gptel-runner-artifacts--remember (source item)
   "Remember publication ITEM in SOURCE in the current inspection buffer."
   (setq-local gptel-runner-artifacts--context (cons source item))
-  (when (listp source)
+  (let ((target (gptel-runner-artifacts--target source item)))
     (setq-local gptel-runner-background--target
-                (or (gptel-runner-artifacts--target source item)
-                    (list 'background-run (plist-get source :id)))))
-  (use-local-map (copy-keymap (or (current-local-map) (make-sparse-keymap))))
-  (local-set-key (kbd "C-c C-j") #'gptel-runner-visit-artifact-step)
-  (local-set-key (kbd "C-c C-v") #'gptel-runner-show-step-in-graph)
+                (when (listp source)
+                  (or target (list 'background-run (plist-get source :id)))))
+    ;; Reopening the same file can reuse its visiting buffer after restore.
+    (gptel-runner-artifacts--navigation-mode (if target 1 -1)))
   (read-only-mode 1))
 
 (defun gptel-runner-artifacts--media (item)
@@ -234,10 +253,11 @@ and its predecessor.  Use independent read-only buffers for the snapshots."
                     (file-name-directory (or load-file-name buffer-file-name)))
   "Trusted viewer template shipped alongside this library.")
 
-(defun gptel-runner-artifacts--preview-html (source item)
+(cl-defun gptel-runner-artifacts--preview-html
+    (source item &optional (producer (gptel-runner-artifacts--target source item)))
   "Build a self-contained, read-only viewer for publication ITEM in SOURCE.
 Use a sandboxed subdocument without permissions for published HTML.  Only
-the trusted wrapper can call back into Emacs, to visit its fixed producer."
+the trusted wrapper can call back into Emacs, to visit its fixed PRODUCER."
   (let* ((file (gptel-runner-artifact-file source item))
          (directory (expand-file-name "artifacts/" (gptel-runner--artifact-root source)))
          (type (gptel-runner-artifacts--media item)))
@@ -263,7 +283,7 @@ the trusted wrapper can call back into Emacs, to visit its fixed producer."
         (search-forward "/*PUBLICATION*/ null")
         (replace-match
          (json-serialize (list (cons 'data data) (cons 'type type)
-                               (cons 'producer (if (plist-get item :call-id) t :false))))
+                               (cons 'producer (if producer t :false))))
          t t)
         (buffer-string)))))
 
@@ -293,13 +313,14 @@ A prefix argument requests WebKit beside the current Emacs window."
     (user-error "Install gptel-agent with Canvas to use visual preview"))
   (let* ((item (or item (gptel-runner-artifacts--pick
                          (gptel-runner-artifacts--versions source))))
-         (html (gptel-runner-artifacts--preview-html source item))
+         (producer (gptel-runner-artifacts--target source item))
+         (html (gptel-runner-artifacts--preview-html source item producer))
          (title (concat "Publication · "
                         (truncate-string-to-width (gptel-runner-artifacts--name item) 120)))
          ;; A host ID keeps the copy out of Canvas save and source editing.
          (app (gptel-canvas-create :id (gptel-runner--id "artifact-preview")
                                    :title title :html html)))
-    (when (plist-get item :call-id)
+    (when producer
       ;; Extra actions disappear if the viewer source is edited.
       (condition-case err
           (gptel-canvas-add-actions
