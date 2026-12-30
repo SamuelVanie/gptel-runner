@@ -80,6 +80,7 @@
   (let (entries)
     (dolist (run (gptel-runner-jobs-ui--visible-invocations))
       (let ((id (plist-get run :id))
+            (arguments (plist-get (plist-get run :job) :arguments))
             (job (or (plist-get (plist-get run :job) :name)
                      (plist-get run :job-id) "")))
         (push
@@ -94,6 +95,10 @@
                   (workflow . ,(format "%s" (plist-get run :workflow)))
                   (run . ,id)
                   (job . ,job)
+                  ,@(gptel-runner-ui--context-cells
+                     (or (plist-get run :workspace) (plist-get arguments :workspace)
+                         (plist-get (plist-get run :job) :base-directory))
+                     (or (plist-get run :goal) (plist-get arguments :goal)))
                   (state . ,(if-let* ((pending (gptel-runner-jobs-ui--run-interactions run)))
                                 (gptel-runner-jobs-ui--interaction-summary pending)
                               (gptel-runner-ui--run-state

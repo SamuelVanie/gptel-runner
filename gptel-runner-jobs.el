@@ -1852,6 +1852,7 @@ include executable properties, prompts or output values in the tree."
                           (cons :generation (gptel-runner-run-generation run))
                           (cons :auto-approve-tools (gptel-runner-auto-approve-tools-p run))
                           (cons :goal (gptel-runner-run-goal run))
+                          (cons :workspace (gptel-runner-run-workspace run))
                           (cons :context (plist-get (gptel-runner-run-options run) :context))
                           (cons :max-requests (plist-get (gptel-runner-run-options run) :max-requests))
                           (cons :max-calls (plist-get (gptel-runner-run-options run) :max-calls))

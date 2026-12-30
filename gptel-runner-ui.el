@@ -55,6 +55,8 @@
     (agent "Agent" 18)
     (call "Call" 16)
     (state "State" 28)
+    (project "Project" 20)
+    (goal "Goal" 40)
     (elapsed "Elapsed" 9)
     (attempts "Attempts" 9)
     (iteration "Iteration" 9)
@@ -67,7 +69,7 @@
   "Alias for `gptel-runner-dashboard-columns'.")
 
 (defcustom gptel-runner-dashboard-columns
-  '(item agent state elapsed)
+  '(item agent state project goal elapsed)
   "Columns visible in the runner dashboard.
 List order is ignored; columns always use the canonical dashboard order."
   :type '(set
@@ -79,6 +81,8 @@ List order is ignored; columns always use the canonical dashboard order."
           (const :tag "Agent" agent)
           (const :tag "Call" call)
           (const :tag "State" state)
+          (const :tag "Project" project)
+          (const :tag "Goal" goal)
           (const :tag "Elapsed time" elapsed)
           (const :tag "Request attempts" attempts)
           (const :tag "Workflow iteration" iteration)
@@ -152,7 +156,8 @@ An elided value retains its complete unpropertized text as hover help."
       (let ((short (truncate-string-to-width text width 0 nil "…")))
         (add-text-properties
          0 (length short)
-         (list 'help-echo (substring-no-properties text)) short)
+         (list 'help-echo (or (get-text-property 0 'help-echo text)
+                              (substring-no-properties text))) short)
         short))))
 
 (defun gptel-runner-ui--row-vector (values)
@@ -162,6 +167,17 @@ An elided value retains its complete unpropertized text as hover help."
              (gptel-runner-ui--truncate-cell
               (or (alist-get (car spec) values) "") (nth 2 spec)))
            (gptel-runner-ui--selected-column-specs))))
+
+(defun gptel-runner-ui--context-cells (workspace goal)
+  "Describe WORKSPACE and GOAL in one dashboard line without visiting files."
+  (cl-flet ((line (text)
+              (replace-regexp-in-string "[[:cntrl:]]+" " "
+                                        (substring-no-properties text))))
+    `((project . ,(when (and (stringp workspace) (not (string-empty-p workspace)))
+                    (let ((name (file-name-nondirectory (directory-file-name workspace))))
+                      (propertize (line (if (string-empty-p name) workspace name))
+                                  'help-echo (substring-no-properties workspace)))))
+      (goal . ,(when (stringp goal) (line goal))))))
 
 (defun gptel-runner-ui--state (state)
   "Return STATE as a dashboard string with an appropriate face."
@@ -326,6 +342,8 @@ An elided value retains its complete unpropertized text as hover help."
                 (list 'run (gptel-runner-run-id run))
                 (gptel-runner-run-id run)))
       (run . ,(gptel-runner-run-id run))
+      ,@(gptel-runner-ui--context-cells (gptel-runner-run-workspace run)
+                                       (gptel-runner-run-goal run))
       (state . ,(let ((count (cl-loop for call in (gptel-runner-run-active-calls run)
                                       sum (length (gptel-runner-ui--pending-approvals call)))))
                   (if (> count 0) (gptel-runner-ui--approval-count count)

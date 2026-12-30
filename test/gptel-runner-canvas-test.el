@@ -354,6 +354,8 @@
                   :workflow 'tickets :phase 'closed :epoch 1 :created-at 1))
            (args '((id . "background:worker"))))
       (gptel-runner-jobs--publish)
+      (should (equal (plist-get gptel-runner-jobs--invocation :workspace)
+                     (gptel-runner-run-workspace run)))
       (let* ((detail (gptel-runner-canvas-test--invoke "runner.detail" args))
              (local (gptel-runner-canvas-test--invoke
                      "runner.detail" (list (cons 'id (concat "local:" (gptel-runner-run-id run)))))))

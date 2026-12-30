@@ -80,6 +80,23 @@
         (should (equal (cadr (cadr rows)) ["Nightly checks" "security-reviewer"])))
       (should (equal gptel-runner-dashboard-columns '(agent job))))))
 
+(ert-deftest gptel-runner-jobs-ui-local-and-background-project-and-goal ()
+  (let* ((gptel-runner-dashboard-columns '(goal project))
+         (run (gptel-runner-run-create
+               :id "one" :workspace "/src/alpha/" :goal "Review\n\tREADME"
+               :state 'succeeded :budget (gptel-runner-budget-create)))
+         (job '(:base-directory "/src/job/" :arguments (:goal "Original goal")))
+         (current (list :id "two" :job job :state 'succeeded
+                        :workspace "/src/bravo/" :goal "Updated goal"))
+         (legacy (list :id "three" :job job :state 'succeeded)))
+    (cl-letf (((symbol-function 'gptel-runner-jobs-ui--visible-invocations)
+               (lambda () (list current legacy))))
+      (let ((local (cadr (gptel-runner-ui--run-entry run))))
+        (should (equal local ["alpha" "Review README"]))
+        (should (equal (get-text-property 0 'help-echo (aref local 0)) "/src/alpha/")))
+      (should (equal (mapcar #'cadr (gptel-runner-jobs-ui--entries))
+                     '(["bravo" "Updated goal"] ["job" "Original goal"]))))))
+
 (ert-deftest gptel-runner-jobs-ui-local-calls-populate-agent-column ()
   (let* ((gptel-runner-dashboard-columns '(job agent))
          (run (gptel-runner-run-create
