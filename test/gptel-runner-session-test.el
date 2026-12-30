@@ -1072,7 +1072,7 @@
               (save-window-excursion
                 (let* ((call (car (plist-get gptel-runner-jobs--invocation :calls)))
                        (target (list 'background-call "copy-session" 1 (plist-get call :id)))
-                       (file (gptel-runner-jobs-ui--artifact-path
+                       (file (gptel-runner-jobs--artifact-path
                               gptel-runner-jobs--invocation (plist-get call :chat)))
                        (archive (with-temp-buffer
                                   (insert-file-contents file) (buffer-string))))

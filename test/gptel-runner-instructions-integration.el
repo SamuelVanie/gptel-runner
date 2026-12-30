@@ -152,7 +152,7 @@
                           (gptel-runner-jobs--manifest-file gptel-runner-jobs--invocation)))
                (call (car (plist-get manifest :calls)))
                (target (list 'background-call "scope-copy" 1 (plist-get call :id)))
-               (file (gptel-runner-jobs-ui--artifact-path manifest (plist-get call :chat))))
+               (file (gptel-runner-jobs--artifact-path manifest (plist-get call :chat))))
           (should (eq format (plist-get call :chat-format)))
           (with-temp-buffer
             (insert-file-contents file)

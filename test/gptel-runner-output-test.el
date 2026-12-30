@@ -100,6 +100,23 @@
           (should-error (gptel-runner-start node) :type 'user-error)))
       (should (= (hash-table-count gptel-runner--runs) 1)))))
 
+(ert-deftest gptel-runner-output-validates-inferred-producers-before-writing ()
+  (gptel-runner-output-test--isolated
+    (let* ((run (gptel-runner-start (gptel-runner-sequence)))
+           (call (gptel-runner-call-create :run run :id "producer" :buffer (current-buffer))))
+      (dolist (historical '(nil t))
+        ;; A call can belong to a different checkpoint of the same run,
+        ;; or appear in this one only as read-only history.
+        (when historical
+          (setf (gptel-runner-call-driver-data call) '(:historical t)
+                (gptel-runner-run-calls run) (list call)))
+        (let ((gptel-runner-current-elisp-call call))
+          (should-error (gptel-runner-write-artifact run "report" "new") :type 'user-error))
+        (let ((gptel-runner--call call))
+          (should-error (gptel-runner-write-artifact run "report" "new") :type 'user-error)))
+      (should-not (gptel-runner-run-output-directory run))
+      (should-not (gptel-runner-artifacts run)))))
+
 (ert-deftest gptel-runner-output-failed-write-does-not-register-or-leak ()
   (gptel-runner-output-test--isolated
     (let ((run (gptel-runner-start (gptel-runner-sequence))))

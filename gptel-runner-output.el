@@ -83,6 +83,22 @@ For binary files, use `gptel-runner-artifact-file' instead."
               (file-name-as-directory
                (make-temp-file (expand-file-name "run-" root) t))))))
 
+(defun gptel-runner-output--producer (run call)
+  "Resolve and validate CALL or the current step publishing in RUN."
+  ;; A nested run may publish without a call of its own.  Do not credit
+  ;; the parent run's dynamically bound step or chat in that case.
+  (unless call
+    (when-let* ((current (or gptel-runner-current-elisp-call (gptel-runner--buffer-call)))
+                ((eq (gptel-runner-call-run current) run)))
+      (setq call current)))
+  (when call
+    (unless (and (memq call (gptel-runner-run-calls run))
+                 (eq (gptel-runner-call-run call) run))
+      (user-error "Artifact source call does not belong to this run"))
+    (when (plist-get (gptel-runner-call-driver-data call) :historical)
+      (user-error "A historical call cannot publish new artifacts")))
+  call)
+
 (defun gptel-runner-output--publish (run name filename media-type writer call)
   "Retain RUN's named output using FILENAME, MEDIA-TYPE, WRITER and CALL.
 WRITER receives a private temporary path.  Register NAME only after its
@@ -91,12 +107,7 @@ completed file has been atomically moved into place."
                (stringp name) (not (string-empty-p name))
                (or (null media-type) (stringp media-type)))
     (user-error "Publication needs a run, non-empty name, and optional media type"))
-  (when (and call (not (memq call (gptel-runner-run-calls run))))
-    (user-error "Artifact source call does not belong to this run"))
-  (when (and call (plist-get (gptel-runner-call-driver-data call) :historical))
-    (user-error "A historical call cannot publish new artifacts"))
-  (let* ((producer (or call gptel-runner-current-elisp-call (gptel-runner--buffer-call)))
-         (producer (and producer (eq run (gptel-runner-call-run producer)) producer))
+  (let* ((producer (gptel-runner-output--producer run call))
          (root (gptel-runner-output--directory run))
          (directory (expand-file-name "artifacts/" root))
          (basename (replace-regexp-in-string

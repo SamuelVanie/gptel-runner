@@ -463,9 +463,9 @@
     (unwind-protect
         (let ((run (list :directory directory)))
           (make-symbolic-link outside (expand-file-name "escape" directory))
-          (should-error (gptel-runner-jobs-ui--artifact-path run outside)
+          (should-error (gptel-runner-jobs--artifact-path run outside)
                         :type 'user-error)
-          (should-error (gptel-runner-jobs-ui--artifact-path run "escape")
+          (should-error (gptel-runner-jobs--artifact-path run "escape")
                         :type 'user-error))
       (delete-directory directory t)
       (delete-file outside))))

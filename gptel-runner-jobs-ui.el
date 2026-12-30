@@ -170,12 +170,10 @@ activating its major mode or file-local settings."
        (let ((print-circle t)) (insert (pp-to-string data))))
      (when target (gptel-runner-jobs-ui--set-target target)))))
 
-(defalias 'gptel-runner-jobs-ui--artifact-path #'gptel-runner-jobs--artifact-path)
-
 (defun gptel-runner-jobs-ui--large-record (run relative)
   "Return the path to RUN's RELATIVE record if too large for pretty printing."
   (when-let* ((relative)
-              (path (gptel-runner-jobs-ui--artifact-path run relative)))
+              (path (gptel-runner-jobs--artifact-path run relative)))
     (when (> (file-attribute-size (file-attributes path)) (* 256 1024))
       path)))
 
@@ -246,7 +244,7 @@ at point."
   (pcase-let ((`(,run ,call ,target) (or selection (gptel-runner-jobs-ui--selection))))
     (unless call (user-error "Select a background call"))
     (if-let* ((chat (plist-get call :chat)))
-        (let* ((path (gptel-runner-jobs-ui--artifact-path run chat))
+        (let* ((path (gptel-runner-jobs--artifact-path run chat))
                (revision (list target path
                                (file-attribute-modification-time (file-attributes path))))
                (existing (cl-find revision (buffer-list) :test #'equal
@@ -266,7 +264,7 @@ at point."
                            #'gptel-runner-jobs-ui--chat-header nil t)
                  (gptel-runner-jobs-ui--chat-header)
                  (current-buffer)))))
-      (let ((path (gptel-runner-jobs-ui--artifact-path
+      (let ((path (gptel-runner-jobs--artifact-path
                    run (or (plist-get call :transcript)
                            (user-error "This call has no saved chat"))))
             (enable-local-variables nil) (enable-local-eval nil))
@@ -347,7 +345,7 @@ as on the dashboard, prefer the completed run's last text result to its chat."
   (pcase-let ((`(,run ,_call ,target) (gptel-runner-jobs-ui--selection)))
     (gptel-runner-jobs-ui--display
      (format "*gptel-runner background events:%s*" (plist-get run :id))
-     nil target (gptel-runner-jobs-ui--artifact-path run "events.el"))))
+     nil target (gptel-runner-jobs--artifact-path run "events.el"))))
 
 (defun gptel-runner-jobs-ui--visit-message-node (run epoch node)
   "Open the published conversation for NODE in RUN at or before EPOCH."
@@ -367,7 +365,7 @@ as on the dashboard, prefer the completed run's last text result to its chat."
   (when (file-exists-p (expand-file-name "events.el" (plist-get run :directory)))
     (let ((display (current-buffer)))
       (with-temp-buffer
-        (insert-file-contents (gptel-runner-jobs-ui--artifact-path run "events.el"))
+        (insert-file-contents (gptel-runner-jobs--artifact-path run "events.el"))
         (goto-char (point-min))
         ;; A worker may still be appending the last record.
         (condition-case nil
