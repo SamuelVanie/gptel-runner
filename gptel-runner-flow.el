@@ -2120,7 +2120,7 @@ use it for the retried run's next terminal transition."
     (setq feedback (string-trim feedback))
     (when (string-empty-p feedback) (setq feedback nil)))
   (let ((state (gptel-runner-run-state run)))
-    (unless (memq state '(failed blocked stalled cancelled))
+    (unless (memq state gptel-runner--unsuccessful-states)
       (user-error "Run %s is not retryable from state %s"
                   (gptel-runner-run-id run) state))
     (let* ((path (and from-node (gptel-runner--retry-node-path run from-node)))

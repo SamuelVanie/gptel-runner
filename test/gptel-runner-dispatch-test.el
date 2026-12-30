@@ -168,6 +168,31 @@
           (should (= callbacks 1))
           (should (zerop (gptel-runner-run-active-count run))))))))
 
+(ert-deftest gptel-runner-dispatch-completed-attempt-cannot-interrupt-retry ()
+  (gptel-runner-dispatch-test--isolated
+    (gptel-runner-register-agent 'worker)
+    (let ((driver (gptel-runner-fake-driver-create))
+          (start (symbol-function 'gptel-runner-driver-start))
+          first-observer)
+      (gptel-runner-fake-queue driver 'worker '(:status transient) '(:manual t))
+      (cl-letf (((symbol-function 'gptel-runner-driver-start)
+                 (lambda (d call complete observe)
+                   (unless first-observer (setq first-observer observe))
+                   (funcall start d call complete observe))))
+        (let* ((run (gptel-runner-start
+                     (gptel-runner-agent-step :agent 'worker :prompt "work")
+                     :driver driver))
+               (call (car (gptel-runner-run-calls run)))
+               (timer (gptel-runner-call-retry-timer call)))
+          (funcall first-observer 'waiting-tool '("stale"))
+          (should (eq (gptel-runner-call-state call) 'retry-wait))
+          (cancel-timer timer)
+          (apply (timer--function timer) (timer--args timer))
+          (funcall first-observer 'waiting-confirmation)
+          (should (eq (gptel-runner-call-state call) 'running))
+          (gptel-runner-fake-release driver call '(:value "done"))
+          (should (eq (gptel-runner-run-state run) 'succeeded)))))))
+
 (ert-deftest gptel-runner-dispatch-terminal-callback-error-remains-visible ()
   (gptel-runner-dispatch-test--isolated
     (let ((callbacks 0))

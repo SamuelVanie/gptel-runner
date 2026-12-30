@@ -737,8 +737,7 @@ CALL may supply explicit provenance when this function is called from Lisp."
 (defun gptel-runner-ui--retryable-run-at-point-p ()
   "Return non-nil when the run at point is in a retryable state."
   (let ((run (gptel-runner-ui--run-at-point)))
-    (and run (memq (gptel-runner-run-state run)
-                   '(failed blocked stalled cancelled)))))
+    (and run (memq (gptel-runner-run-state run) gptel-runner--unsuccessful-states))))
 
 (defun gptel-runner-ui--retryable-node-at-point-p ()
   "Return non-nil when an unsuccessful run has a call selected at point."

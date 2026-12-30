@@ -2029,8 +2029,7 @@ Both transports still own their response buffers when entering ERRS."
 (defun gptel-runner-gptel-steerable-p (call)
   "Whether CALL is currently able to receive a steering message."
   (and (gptel-runner-call-p call)
-       (memq (gptel-runner-call-state call)
-             '(running waiting-tool waiting-confirmation retry-wait))
+       (memq (gptel-runner-call-state call) gptel-runner--interruptible-agent-states)
        (gptel-runner-gptel-driver-p
         (gptel-runner-run-driver (gptel-runner-call-run call)))
        (buffer-live-p (gptel-runner-call-buffer call))
@@ -2856,8 +2855,7 @@ already run.  Never replay such a turn as a transient provider failure."
               (call (plist-get info :context))
               ((gptel-runner-call-p call))
               ((eq fsm (gptel-runner-call-fsm call)))
-              ((memq (gptel-runner-call-state call)
-                     '(running waiting-tool waiting-confirmation)))
+              ((memq (gptel-runner-call-state call) gptel-runner--active-request-states))
               ((not (or (plist-get info :runner-retired)
                         (plist-get info :runner-failing)))))
     (plist-put info :runner-failing t)
@@ -2881,7 +2879,7 @@ already run.  Never replay such a turn as a transient provider failure."
     (and (eq fsm (gptel-runner-call-fsm call))
          (not (or (plist-get info :runner-retired)
                   (plist-get info :runner-finishing)))
-         (memq (gptel-runner-call-state call) '(running waiting-tool waiting-confirmation)))))
+         (memq (gptel-runner-call-state call) gptel-runner--active-request-states))))
 
 (defun gptel-runner-gptel--guard-request-step (original fsm &rest args)
   "Protect asynchronous runner setup and transitions through ORIGINAL.
@@ -2932,8 +2930,7 @@ Pass FSM and ARGS through untouched for ordinary gptel requests."
          (generation (and run (gptel-runner-call-generation call))))
     (when (or (not run)
               (and (eq fsm (gptel-runner-call-fsm call))
-                   (memq (gptel-runner-call-state call)
-                         '(running waiting-tool waiting-confirmation))
+                   (memq (gptel-runner-call-state call) gptel-runner--active-request-states)
                    (gptel-runner--check-duration run)))
       (cond
        ((and run (not (gptel-runner--consume-request run)))
@@ -3168,8 +3165,8 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
     (copy-tree (or (gptel-runner-agent-schema (gptel-runner-call-agent call))
                    gptel--schema) t)))
 
-(defun gptel-runner-gptel--request-turn (call fsm schema observe)
-  "Submit CALL's chat up to its prompt marker using FSM, SCHEMA and OBSERVE."
+(defun gptel-runner-gptel--request-turn (call fsm schema)
+  "Submit CALL's chat up to its prompt marker using FSM and SCHEMA."
   ;; A restored chat has no process-local delegation settings.
   (gptel-runner-gptel--inherit-subagent-preset call)
   (save-restriction
@@ -3186,7 +3183,11 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
           (when (and (= generation (gptel-runner-call-generation call))
                      (gptel-runner-gptel--request-live-p call fsm))
             (condition-case err
-                (gptel-runner-gptel--callback call observe response info raw)
+                ;; A retry reuses this FSM and callback, but has its own
+                ;; scheduler observer.  Capture it for this delivery only.
+                (gptel-runner-gptel--callback
+                 call (plist-get (gptel-runner-call-driver-data call) :observe)
+                 response info raw)
               ((error quit)
                (gptel-runner-gptel--fail-request fsm err)
                (signal (car err) (cdr err))))))))))
@@ -3245,7 +3246,7 @@ Human REVIEW turns for handoff nodes allow ordinary conversation."
             (setf (gptel-runner-call-driver-data call)
                   (plist-put (gptel-runner-call-driver-data call) :discussion-fsm fsm)))
           (gptel-runner-gptel--request-turn
-           call fsm (gptel-runner-gptel--request-schema call) observe))))))
+           call fsm (gptel-runner-gptel--request-schema call)))))))
 
 (cl-defmethod gptel-runner-driver-cancel
   ((_driver gptel-runner-gptel-driver) call)
@@ -3495,7 +3496,7 @@ At a human approval gate the new response awaits explicit acceptance using
             (when (funcall current-request-p)
               (gptel-runner-gptel--start-supervision call)
               (gptel-runner-gptel--request-turn
-               call fsm (gptel-runner-gptel--request-schema call t) observe))
+               call fsm (gptel-runner-gptel--request-schema call t)))
             (setq started t))
         ;; A hook may have completed, cancelled or replaced this turn.
         ;; Only the owner can roll back its prompt and release the slot.
@@ -3574,12 +3575,11 @@ BUFFER may be a buffer or its name."
 (defun gptel-runner-gptel--before-send (&optional arg)
   "Guard live node chats from duplicate sends, allowing menus and steering ARG."
   (unless (member arg '(0 (4)))
-    (gptel-runner-gptel--guard-indirect-chat (current-buffer)))
-  (when-let* (((not (member arg '(0 (4)))))
-              (call (gptel-runner--buffer-call))
-              ((memq (gptel-runner-call-state call)
-                     '(ready running retry-wait waiting-tool waiting-confirmation))))
-    (user-error "This node is running; pause it to send feedback")))
+    (gptel-runner-gptel--guard-indirect-chat (current-buffer))
+    (when-let* ((call (gptel-runner--buffer-call))
+                (state (gptel-runner-call-state call))
+                ((or (eq state 'ready) (memq state gptel-runner--interruptible-agent-states))))
+      (user-error "This node is running; pause it to send feedback"))))
 
 (defun gptel-runner-gptel--before-inline-send ()
   "Check the backing node before the inline prompt appends its reference."
@@ -3693,7 +3693,7 @@ BUFFER may be a buffer or its name."
   (let* ((target (or buffer (current-buffer)))
          (call (gptel-runner--buffer-call target))
          (managed (and call (memq (gptel-runner-call-state call)
-                                  '(running retry-wait waiting-tool waiting-confirmation)))))
+                                  gptel-runner--interruptible-agent-states))))
     (when managed (gptel-runner-abort-call call 'gptel-abort))
     ;; Never let the native buffer-wide abort pick up a sibling or a new
     ;; request that was started by a synchronous completion callback.

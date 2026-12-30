@@ -117,11 +117,12 @@ apps use the directory in effect when the actions were attached."
 
 (defun gptel-runner-canvas--controls (run)
   "List available run-level actions for RUN."
-  (pcase (plist-get run :state)
-    ('running (if (plist-get run :workflow) ["open" "pause"] ["open"]))
-    ('paused ["open" "resume"])
-    ((or 'failed 'blocked 'stalled 'cancelled) ["open" "retry"])
-    (_ ["open"])))
+  (let ((state (plist-get run :state)))
+    (cond
+     ((and (eq state 'running) (plist-get run :workflow)) ["open" "pause"])
+     ((eq state 'paused) ["open" "resume"])
+     ((memq state gptel-runner--unsuccessful-states) ["open" "retry"])
+     (t ["open"]))))
 
 (defun gptel-runner-canvas--summary (run)
   "Return JSON-ready metadata for RUN without prompt or output data."

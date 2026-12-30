@@ -361,8 +361,7 @@ An EXTERNAL value of `child' identifies a delegated discussion."
   (when-let* ((call (gptel-runner-store--chat-owner))
               (run (gptel-runner-call-run call))
               (id (gptel-runner-node-id (gptel-runner-call-node call))))
-    (when (memq (gptel-runner-call-state call)
-                '(running waiting-confirmation waiting-tool retry-wait))
+    (when (gptel-runner--pausable-call-p call)
       (gptel-runner-pause-call call 'chat-closed))
     (setf (gptel-runner-call-driver-data call)
           (plist-put (plist-put (gptel-runner-call-driver-data call) :submitted-end
@@ -1226,7 +1225,7 @@ Noninteractive shutdown relies on the best-effort `kill-emacs-hook' flush."
                (or (plist-get record :feedback-interrupted)
                    ;; Older snapshots only retain a completed proposal on
                    ;; an active call when a revision is in progress.
-                   (and (memq state '(running waiting-tool waiting-confirmation))
+                   (and (memq state gptel-runner--active-request-states)
                         (stringp (plist-get record :result)))))))
     (unless (and (stringp id) (string-match-p "\\`[[:alnum:]_-]+\\'" id)
                  (eq (gptel-runner-node-kind node) 'agent)
@@ -1357,7 +1356,7 @@ values explicit so a targeted retry can reject an ambiguous checkpoint."
                  (when (and (eq kind 'try) (eq child body))
                    (let* ((outcome (gptel-runner-node-outcome run body))
                           (status (plist-get outcome :state)))
-                     (when (memq status '(succeeded failed blocked stalled cancelled))
+                     (when (memq status gptel-runner--outcome-states)
                        (write node (plist-get props :error-as)
                               (cond ((eq status 'succeeded) nil)
                                     ((plist-member outcome :value) outcome)

@@ -1434,7 +1434,7 @@ the original checkpoint and the scheduled job definition untouched."
          (job (copy-tree (plist-get source :job) t))
          (arguments (plist-get job :arguments)))
     (unless (and job (eq (plist-get source :phase) 'closed)
-                 (memq (plist-get source :state) '(succeeded failed blocked stalled cancelled)))
+                 (memq (plist-get source :state) gptel-runner--outcome-states))
       (user-error "Select a finished background run"))
     (dolist (key '(:goal :context :max-requests :max-calls :max-duration))
       (when (plist-member source key)

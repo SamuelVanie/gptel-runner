@@ -82,12 +82,24 @@ An asynchronous step can capture this value and pass it to
              0 12)
   "Process identifier used to keep saved run and call IDs distinct.")
 
+(defconst gptel-runner--unsuccessful-states
+  '(failed blocked stalled cancelled)
+  "Unsuccessful outcomes from which a run can be retried.")
+
+(defconst gptel-runner--outcome-states
+  (cons 'succeeded gptel-runner--unsuccessful-states)
+  "Terminal states with an execution outcome, excluding skipped work.")
+
 (defconst gptel-runner-terminal-states
-  '(succeeded failed blocked stalled cancelled skipped)
+  (append gptel-runner--outcome-states '(skipped))
   "States after which an object cannot transition again.")
 
+(defconst gptel-runner--active-request-states
+  '(running waiting-tool waiting-confirmation)
+  "Agent states in which the current request can still deliver events.")
+
 (defconst gptel-runner--interruptible-agent-states
-  '(running waiting-tool waiting-confirmation retry-wait)
+  (cons 'retry-wait gptel-runner--active-request-states)
   "States in which a started agent can be paused or steered.")
 
 (defconst gptel-runner--retryable-statuses
@@ -290,7 +302,7 @@ stalled, and cancelled.  Successful, skipped, unfinished, and unavailable
 outcomes return DEFAULT.  Known nil error data returns nil.
 RUN may also be a background invocation record."
   (let ((outcome (gptel-runner-node-outcome run node)))
-    (if (and (memq (plist-get outcome :state) '(failed blocked stalled cancelled))
+    (if (and (memq (plist-get outcome :state) gptel-runner--unsuccessful-states)
              (plist-member outcome :value))
         (plist-get outcome :value)
       default)))
@@ -1284,7 +1296,9 @@ are never attributed to this function."
              (setq completed t)
              (funcall complete generation status value metadata)))
          (lambda (type &optional data)
-           (when (eq (gptel-runner-run-state run) 'running)
+           ;; A retry reuses this call's generation.  An old observer must
+           ;; not change retry-wait or the next attempt's tool state.
+           (when (and (not completed) (eq (gptel-runner-run-state run) 'running))
              (gptel-runner--call-observe call generation type data))))
       ((error quit)
        ;; An inline completion already owns the outcome.  Otherwise startup
@@ -1593,9 +1607,8 @@ Return the new generation so the caller can detect intervening cancellation."
   (unless (gptel-runner--call-terminal-p call)
     (gptel-runner--interrupt-call call)
     (when (and (not (gptel-runner--elisp-call-p call))
-               (memq (gptel-runner-call-state call)
-                     '(running retry-wait waiting-tool waiting-confirmation
-                       waiting-feedback)))
+               (or (memq (gptel-runner-call-state call) gptel-runner--interruptible-agent-states)
+                   (eq (gptel-runner-call-state call) 'waiting-feedback)))
       (gptel-runner--stop-driver call #'gptel-runner-driver-cancel))
     (gptel-runner--finish-call call 'cancelled (or reason 'user))))
 
