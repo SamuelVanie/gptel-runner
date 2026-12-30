@@ -111,6 +111,10 @@ An asynchronous step can capture this value and pass it to
 (defconst gptel-runner-continuations-key 'gptel-runner-continuations
   "Reserved blackboard key containing completed workflow-cycle history.")
 
+(defconst gptel-runner--history-keys
+  (list gptel-runner-decisions-key gptel-runner-continuations-key)
+  "Blackboard keys reserved for histories maintained across workflow cycles.")
+
 (cl-defstruct (gptel-runner-agent
                (:constructor gptel-runner-agent-create))
   "Configuration used to invoke an agent."
@@ -593,8 +597,15 @@ CLEARING describes the initial removal of a try's error key before its body."
               (setq record (plist-put record :own (cons entry own))))))
         (puthash id record table)))))
 
+(defun gptel-runner--validate-blackboard-key (key)
+  "Reject KEY if writing it would replace a run's history."
+  (when (memq key gptel-runner--history-keys)
+    (user-error "Blackboard key %S is reserved by gptel-runner" key)))
+
 (defun gptel-runner-put (run key value)
-  "Store VALUE at KEY on RUN's blackboard and return VALUE."
+  "Store VALUE at KEY on RUN's blackboard and return VALUE.
+The decision log and continuation history have reserved keys."
+  (gptel-runner--validate-blackboard-key key)
   (puthash key value (gptel-runner-run-blackboard run))
   (gptel-runner--checkpoint run)
   value)

@@ -466,6 +466,10 @@ or directories to remain available.  New execution checks its own inputs."
             (when (gethash id ids)
               (user-error "Duplicate workflow node ID: %S" id))
             (puthash id t ids)
+            (unless history-only
+              (gptel-runner--validate-blackboard-key (gptel-runner--node-save-key node))
+              (when (eq kind 'try)
+                (gptel-runner--validate-blackboard-key (plist-get props :error-as))))
             (when (plist-member props :context)
               (gptel-runner--validate-context
                (plist-get props :context) (format "node %S" id)))
@@ -1503,9 +1507,7 @@ INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
   (let ((table (make-hash-table :test #'equal)))
     (cl-labels
         ((add (key value)
-           (when (memq key (list gptel-runner-decisions-key
-                                gptel-runner-continuations-key))
-             (user-error "Input key %S is reserved by gptel-runner" key))
+           (gptel-runner--validate-blackboard-key key)
            (puthash (copy-tree key t) (copy-tree value t) table)))
       (cond
        ((hash-table-p inputs) (maphash #'add inputs))
@@ -1530,6 +1532,16 @@ INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
            (lambda (state value)
              (when (eq (gptel-runner-run-state run) 'running)
                (gptel-runner--finish-run run state value)))))))))
+
+(defun gptel-runner--workspace-directory (workspace base)
+  "Resolve WORKSPACE relative to BASE, inheriting BASE when nil."
+  (unless (or (null workspace) (and (stringp workspace) (not (string-empty-p workspace))))
+    (user-error ":workspace must be a non-empty directory name"))
+  (let ((directory (file-name-as-directory
+                    (file-truename (expand-file-name (or workspace base) base)))))
+    (unless (file-directory-p directory)
+      (user-error "Run workspace is not a directory: %s" directory))
+    directory))
 
 (cl-defun gptel-runner-start
     (workflow &rest arguments
@@ -1580,14 +1592,7 @@ CALLBACK runs exactly once with the terminal run."
          (root (gptel-runner-workflow-root definition))
          (selected-workspace
           (gptel-runner--option :workspace arguments defaults default-directory))
-         (directory
-          (progn
-            (unless (or (null selected-workspace)
-                        (and (stringp selected-workspace)
-                             (not (string-empty-p selected-workspace))))
-              (user-error ":workspace must be a non-empty directory name"))
-            (file-name-as-directory
-             (file-truename (or selected-workspace default-directory)))))
+         (directory (gptel-runner--workspace-directory selected-workspace default-directory))
          (blackboard (gptel-runner--input-blackboard inputs))
          (options
           (list :max-requests
@@ -1615,8 +1620,6 @@ CALLBACK runs exactly once with the terminal run."
                 :context context
                 :persist (gptel-runner--option
                           :persist arguments defaults persist))))
-    (unless (file-directory-p directory)
-      (user-error "Run workspace is not a directory: %s" directory))
     (gptel-runner--validate-run-options options)
     (when (and (plist-get options :persist)
                (null (gptel-runner-workflow-name definition)))
@@ -2209,8 +2212,7 @@ use it for the retried run's next terminal transition."
 (defun gptel-runner--clear-workflow-results (run root)
   "Clear values written below ROOT before RUN reruns those nodes."
   (dolist (key (delete-dups (gptel-runner--node-save-keys root)))
-    (unless (memq key (list gptel-runner-decisions-key
-                            gptel-runner-continuations-key))
+    (unless (memq key gptel-runner--history-keys)
       (remhash key (gptel-runner-run-blackboard run)))))
 
 (defun gptel-runner--clear-repeat-progress (run root &optional node-only)

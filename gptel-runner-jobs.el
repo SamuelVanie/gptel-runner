@@ -413,7 +413,7 @@ workspace default after loading the initialization file."
                            ((plist-get job :id) (gptel-runner-jobs--id))
                            (t id)))
          (init (plist-get job :init-file))
-         (arguments (copy-tree (plist-get job :arguments)))
+         (arguments (plist-get job :arguments))
          (base (file-name-as-directory
                 (file-truename (or (plist-get job :base-directory)
                                    (plist-get old :base-directory)
@@ -443,6 +443,8 @@ workspace default after loading the initialization file."
                                 :decision-memory :context :completion))
              do (error "Unsupported durable job start argument: %S" key))
     (gptel-runner--validate-run-options arguments)
+    (when-let* ((inputs (plist-get arguments :inputs)))
+      (gptel-runner--input-blackboard inputs))
     (gptel-runner-jobs--validate-emacs emacs)
     (gptel-runner-jobs--environment job)
     (when-let* ((schedule (plist-get job :schedule)))
@@ -450,11 +452,7 @@ workspace default after loading the initialization file."
     (unless (file-directory-p base)
       (error "Job base directory is not a directory: %s" base))
     (when (plist-member arguments :workspace)
-      (let ((workspace (file-name-as-directory
-                        (file-truename
-                         (expand-file-name (or (plist-get arguments :workspace) base) base)))))
-        (unless (file-directory-p workspace)
-          (error "Job workspace is not a directory: %s" workspace))
+      (let ((workspace (gptel-runner--workspace-directory (plist-get arguments :workspace) base)))
         (setq arguments (plist-put arguments :workspace workspace))))
     (setq job (gptel-runner-jobs--save-library-paths job old base)
           job (plist-put job :arguments arguments)

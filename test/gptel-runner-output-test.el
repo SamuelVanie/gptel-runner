@@ -80,6 +80,26 @@
       (delete-file file)
       (should-error (gptel-runner-read-artifact run artifact) :type 'user-error))))
 
+(ert-deftest gptel-runner-output-cannot-overwrite-run-history ()
+  (gptel-runner-output-test--isolated
+    (let ((run (gptel-runner-start (gptel-runner-sequence)))
+          (step (gptel-runner-elisp-step :function #'ignore :save-as 'value)))
+      (gptel-runner-record-decision run "Keep history")
+      (gptel-runner-continue run "Next")
+      (dolist (key (list gptel-runner-decisions-key gptel-runner-continuations-key))
+        (let ((before (copy-tree (gptel-runner-get run key))))
+          (should before)
+          (should-error (gptel-runner-put run key nil) :type 'user-error)
+          (should (equal (gptel-runner-get run key) before)))
+        (dolist (node (list (gptel-runner-elisp-step :function #'ignore :save-as key)
+                            (gptel-runner-try :body step :error-as key
+                                              :finally (gptel-runner-sequence))
+                            (gptel-runner-repeat-until :body step :max 1
+                                                       :collect-keys '(value)
+                                                       :save-history-as key)))
+          (should-error (gptel-runner-start node) :type 'user-error)))
+      (should (= (hash-table-count gptel-runner--runs) 1)))))
+
 (ert-deftest gptel-runner-output-failed-write-does-not-register-or-leak ()
   (gptel-runner-output-test--isolated
     (let ((run (gptel-runner-start (gptel-runner-sequence))))
