@@ -64,6 +64,24 @@
               (ert-info ((plist-get result :output)) (should (eq 0 (plist-get result :exit)))))
             (should (= (length (gptel-runner-invocation-list)) 1))))))))
 
+(ert-deftest gptel-runner-command-definition-save-retains-schedule-ownership ()
+  (gptel-runner-command-test--job
+    (cl-letf (((symbol-function 'gptel-runner-job-call-process)
+               (lambda (&rest args)
+                 (push args calls)
+                 '(:exit 0 :output ""))))
+      (let* ((installed (gptel-runner-job-schedule job))
+             (status (plist-get installed :scheduler))
+             (edit (list :id "custom" :name "Revised" :workflow 'custom-scheduled
+                         :init-file init :schedule '(:interval 120))))
+        ;; Replacing the definition does not uninstall the existing task.
+        (should (equal (plist-get (gptel-runner-job-save edit) :scheduler) status))
+        (let ((gptel-runner-job-scheduler-function nil)
+              (gptel-runner-job-scheduler-program nil))
+          (gptel-runner-job-unschedule "custom")
+          (should (equal (car calls) (plist-get status :remove-command)))
+          (should-not (plist-get (gptel-runner-job-save edit) :enabled)))))))
+
 (ert-deftest gptel-runner-command-scheduled-run-preserves-a-dash-job-id ()
   (gptel-runner-command-test--job
     (let* ((dash-job (gptel-runner-register-job

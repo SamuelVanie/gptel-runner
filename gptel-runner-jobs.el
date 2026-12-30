@@ -253,16 +253,24 @@ CODING defaults to UTF-8 with Unix line endings."
 
 (defun gptel-runner-job-get (id)
   "Read the saved job identified by ID."
-  (gptel-runner-jobs--record (gptel-runner-jobs--definition-file id) 'runner-job))
+  (let ((job (gptel-runner-jobs--record (gptel-runner-jobs--definition-file id) 'runner-job)))
+    (unless (and (equal (plist-get job :id) id)
+                 (stringp (plist-get job :name))
+                 (not (string-empty-p (plist-get job :name))))
+      (error "Invalid job identity or name in definition %s" id))
+    job))
 
 (defun gptel-runner-job-list ()
-  "Return saved job definitions, ordered by name."
-  (let ((directory (expand-file-name "definitions" (gptel-runner-jobs--root))))
+  "Return saved job definitions, ordered by name.
+Report unreadable definitions individually and keep other jobs visible."
+  (let ((directory (expand-file-name "definitions" (gptel-runner-jobs--root)))
+        jobs)
     (when (file-directory-p directory)
-      (sort (mapcar (lambda (file) (gptel-runner-jobs--record file 'runner-job))
-                    (directory-files directory t "\\.el\\'"))
-            (lambda (a b) (string-lessp (plist-get a :name)
-					(plist-get b :name)))))))
+      (dolist (file (directory-files directory nil "\\.el\\'"))
+        (condition-case err
+            (push (gptel-runner-job-get (file-name-base file)) jobs)
+          (error (message "Cannot read job %s: %s" file (error-message-string err))))))
+    (sort jobs (lambda (a b) (string-lessp (plist-get a :name) (plist-get b :name))))))
 
 (defun gptel-runner-jobs--validate-schedule (schedule)
   "Validate a recurring job SCHEDULE."
@@ -394,7 +402,8 @@ Required keys are :name, :workflow, and :init-file.  Optional keys are
 :id, :arguments (runner start arguments), :schedule, :environment,
 :emacs, :base-directory, :enabled, :load-path, and :preload-features.
 New jobs capture external library paths, package.el roots, and default
-preload features.  Updates preserve them unless explicitly replaced.
+preload features.  Updates preserve them, the enabled flag, and installed
+scheduler metadata unless explicitly replaced.
 Use the symbol `auto' for :load-path to recapture current settings.
 Saving captures the base directory.  The worker resolves the workflow's
 workspace default after loading the initialization file."
@@ -466,6 +475,11 @@ workspace default after loading the initialization file."
           job (plist-put job :revision (1+ (or (plist-get old :revision) 0)))
           job (plist-put job :format 'runner-job)
           job (plist-put job :version gptel-runner-jobs--version))
+    ;; Replacing the definition does not remove its installed task.  Keep
+    ;; the exact commands needed to inspect and remove it after an edit.
+    (dolist (key '(:scheduler :enabled))
+      (when (and (not (plist-member job key)) (plist-member old key))
+        (setq job (plist-put job key (plist-get old key)))))
     (unless (plist-member job :enabled) (setq job (plist-put job :enabled t)))
     (gptel-runner-jobs--write (gptel-runner-jobs--definition-file id) job)))
 
@@ -730,8 +744,6 @@ a subsequent trigger from reclaiming a dead launcher's reservation."
                  timeout))
         (accept-process-output nil 0.05)))
     adopted))
-
-(defalias 'gptel-runner-jobs--await-worker #'gptel-runner-job-await-worker)
 
 ;;;###autoload
 (defun gptel-runner-job-schedule (job &optional schedule)
@@ -1178,12 +1190,10 @@ contention signals a file error instead of silently abandoning the lock."
   "Start INVOCATION in a detached worker for the current operating system."
   (gptel-runner-jobs--scheduler-call 'start-worker invocation))
 
-(defalias 'gptel-runner-jobs--launch #'gptel-runner-job-launch-native-worker)
-
 (defun gptel-runner-jobs--launcher ()
   "Identify the configured launcher for later startup reconciliation."
   (pcase gptel-runner-job-launch-function
-    ((or 'gptel-runner-job-launch-native-worker 'gptel-runner-jobs--launch)
+    ('gptel-runner-job-launch-native-worker
      (or (gptel-runner-jobs--scheduler) 'custom))
     ('gptel-runner-launchd-start-worker 'launchd)
     ('gptel-runner-systemd-start-worker 'systemd)

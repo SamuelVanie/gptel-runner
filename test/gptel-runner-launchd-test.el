@@ -30,8 +30,10 @@
                    ((symbol-function 'gptel-runner-job-get) (lambda (_id) job))
                    ((symbol-function 'gptel-runner-invocation-list)
                     (lambda () invocations))
-                   ((symbol-function 'gptel-runner-launchd--await-worker)
-                    (lambda (invocation) invocation))
+                   ((symbol-function 'gptel-runner-job-await-worker)
+                    (lambda (invocation timeout)
+                      (should (= timeout gptel-runner-launchd-startup-timeout))
+                      invocation))
                    ((symbol-function 'gptel-runner-launchd--invoke)
                     (lambda (&rest args)
                       (push args commands)
@@ -72,7 +74,7 @@
          (gptel-runner-launchctl-arguments '("--name" "a\"b\nc"))
          (gptel-runner-launchd-startup-timeout 23)
          (job (list :emacs gptel-runner-job-emacs-program))
-         (command (append (gptel-runner-launchd--arguments job "trigger" "job") nil))
+         (command (append (gptel-runner-jobs--batch-arguments job "trigger" "job") nil))
          ;; Run the exact trigger bootstrap and inspect the settings at dispatch.
          (bootstrap (cl-subseq command 1 (cl-position "-f" command :test #'equal))))
     (with-temp-buffer
@@ -85,11 +87,11 @@
                            gptel-runner-launchd-startup-timeout))))
     (dolist (operation '("scheduled-run" "worker"))
       (should-not (seq-some (lambda (arg) (string-search "gptel-runner-launchctl-program" arg))
-                            (gptel-runner-launchd--arguments job operation))))))
+                            (gptel-runner-jobs--batch-arguments job operation))))))
 
 (ert-deftest gptel-runner-launchd-plist-preserves-arguments-and-escapes-values ()
   (gptel-runner-launchd-test--fixture
-    (let* ((args (gptel-runner-launchd--arguments job "worker" "/tmp/a & b/"))
+    (let* ((args (gptel-runner-jobs--batch-arguments job "worker" "/tmp/a & b/"))
            (xml (gptel-runner-launchd--plist
                  (gptel-runner-launchd--base job "label" args directory))))
       (should (equal (aref args (1- (length args))) "/tmp/a & b/"))
@@ -269,8 +271,8 @@
 
 (ert-deftest gptel-runner-launchd-startup-timeout-stops-exact-worker ()
   (gptel-runner-launchd-test--fixture
-    (cl-letf (((symbol-function 'gptel-runner-launchd--await-worker)
-               (lambda (_invocation) (error "Worker startup timed out"))))
+    (cl-letf (((symbol-function 'gptel-runner-job-await-worker)
+               (lambda (_invocation _timeout) (error "Worker startup timed out"))))
       (let* ((worker-directory (expand-file-name "invocation/" directory))
              (invocation (list :id "inv-test" :epoch 1 :job job
                                :directory worker-directory :root gptel-runner-job-directory)))
@@ -284,8 +286,8 @@
 (ert-deftest gptel-runner-launchd-failed-timeout-cleanup-is-distinct ()
   (gptel-runner-launchd-test--fixture
     (setq fail-command "bootout" loaded t)
-    (cl-letf (((symbol-function 'gptel-runner-launchd--await-worker)
-               (lambda (_invocation) (error "Worker startup timed out"))))
+    (cl-letf (((symbol-function 'gptel-runner-job-await-worker)
+               (lambda (_invocation _timeout) (error "Worker startup timed out"))))
       (let* ((worker-directory (expand-file-name "invocation/" directory))
              (invocation (list :id "inv-test" :epoch 1 :job job
                                :directory worker-directory :root gptel-runner-job-directory)))
@@ -295,8 +297,7 @@
                  (expand-file-name "worker-registration-1.el" worker-directory)))))))
 
 (ert-deftest gptel-runner-launchd-readiness-requires-ownership-handoff ()
-  (let ((gptel-runner-launchd-startup-timeout 0.5)
-        (invocation '(:id "inv-test" :epoch 1 :root "/tmp/"))
+  (let ((invocation '(:id "inv-test" :epoch 1 :root "/tmp/"))
         (reads 0) (waits 0))
     (cl-letf (((symbol-function 'gptel-runner-invocation-get)
                (lambda (_id)
@@ -304,7 +305,7 @@
                  (list :epoch 1 :phase (if (= reads 1) 'starting 'open))))
               ((symbol-function 'accept-process-output)
                (lambda (&rest _args) (cl-incf waits))))
-      (should (eq (plist-get (gptel-runner-launchd--await-worker invocation) :phase) 'open))
+      (should (eq (plist-get (gptel-runner-job-await-worker invocation 0.5) :phase) 'open))
       (should (= waits 1))
       (should (= reads 2)))))
 
@@ -312,11 +313,11 @@
   (let ((invocation '(:id "inv-test" :epoch 1 :root "/tmp/")))
     (cl-letf (((symbol-function 'gptel-runner-invocation-get)
                (lambda (_id) '(:epoch 1 :phase closed :state succeeded))))
-      (should (eq (plist-get (gptel-runner-launchd--await-worker invocation) :state)
+      (should (eq (plist-get (gptel-runner-job-await-worker invocation 0.5) :state)
                   'succeeded)))
     (cl-letf (((symbol-function 'gptel-runner-invocation-get)
                (lambda (_id) '(:epoch 1 :phase closed :state startup-error :error "Missing init"))))
-      (should-error (gptel-runner-launchd--await-worker invocation)))))
+      (should-error (gptel-runner-job-await-worker invocation 0.5)))))
 
 (ert-deftest gptel-runner-launchd-uncertain-reaping-requires-confirmed-absence ()
   (gptel-runner-launchd-test--fixture

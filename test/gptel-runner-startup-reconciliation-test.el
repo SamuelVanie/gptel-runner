@@ -16,7 +16,7 @@
   `(let* ((gptel-runner-job-directory (make-temp-file "runner-startup-" t))
           (gptel-runner-launchd-directory
            (expand-file-name "agents" gptel-runner-job-directory))
-          (gptel-runner-job-launch-function #'gptel-runner-jobs--launch)
+          (gptel-runner-job-launch-function #'gptel-runner-job-launch-native-worker)
           (system-type 'darwin)
           (job (list :id "startup-test" :workflow 'unused
                      :base-directory gptel-runner-job-directory))
@@ -223,7 +223,7 @@
         (gptel-runner-startup-test--save invocation)
         (pcase evidence
           ((or 'plist 'stale-plist)
-           (gptel-runner-launchd--write
+           (gptel-runner-jobs--write-scheduler-file
             (expand-file-name "worker.plist" directory)
             (gptel-runner-launchd--plist (list (cons "Label" label)))))
           ('registration

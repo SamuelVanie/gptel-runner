@@ -138,8 +138,6 @@ Alists represent dictionaries and vectors represent arrays."
           "<plist version=\"1.0\">\n"
           (gptel-runner-launchd--xml dictionary) "\n</plist>\n"))
 
-(defalias 'gptel-runner-launchd--write #'gptel-runner-jobs--write-scheduler-file)
-
 (defun gptel-runner-launchd--schedule (schedule)
   "Validate SCHEDULE and return its launchd dictionary entry."
   (gptel-runner-jobs--validate-schedule schedule)
@@ -154,8 +152,6 @@ Alists represent dictionaries and vectors represent arrays."
           (cl-loop for (key value) on rule by #'cddr
                    collect (cons (capitalize (substring (symbol-name key) 1)) value)))
         (cadr schedule)))))))
-
-(defalias 'gptel-runner-launchd--arguments #'gptel-runner-jobs--batch-arguments)
 
 (defun gptel-runner-launchd--base (job label arguments directory)
   "Build common JOB properties for LABEL, ARGUMENTS, and log DIRECTORY."
@@ -177,8 +173,6 @@ Alists represent dictionaries and vectors represent arrays."
    (concat (gptel-runner-launchd--schedule-label job) ".plist")
    gptel-runner-launchd-directory))
 
-(defalias 'gptel-runner-launchd--status #'gptel-runner-jobs--scheduler-status)
-
 (defun gptel-runner-launchd-install (job)
   "Install or update JOB's recurring schedule for the current user.
 This does not start the pipeline immediately.  Return the saved job record."
@@ -193,17 +187,17 @@ This does not start the pipeline immediately.  Return the saved job record."
              (dictionary
               (append
                (gptel-runner-launchd--base
-                job label (gptel-runner-launchd--arguments
+                job label (gptel-runner-jobs--batch-arguments
                            job "trigger" id "--root" (expand-file-name root)) logs)
                (list (gptel-runner-launchd--schedule (plist-get job :schedule))))))
         (gptel-runner-jobs--mkdir logs)
-        (gptel-runner-launchd--write file (gptel-runner-launchd--plist dictionary))
+        (gptel-runner-jobs--write-scheduler-file file (gptel-runner-launchd--plist dictionary))
         (gptel-runner-launchd--unload label)
         (gptel-runner-launchd--checked "enable" (gptel-runner-launchd--target label))
         (gptel-runner-launchd--checked "bootstrap" (gptel-runner-launchd--domain) file)
-        (gptel-runner-launchd--status (plist-put job :enabled t) 'installed 'install))
+        (gptel-runner-jobs--scheduler-status (plist-put job :enabled t) 'installed 'install))
     (error
-     (gptel-runner-launchd--status job 'error 'install (error-message-string err))
+     (gptel-runner-jobs--scheduler-status job 'error 'install (error-message-string err))
      (signal (car err) (cdr err)))))
 
 (defun gptel-runner-launchd-disable (job)
@@ -214,9 +208,9 @@ This does not start the pipeline immediately.  Return the saved job record."
       (let ((label (gptel-runner-launchd--schedule-label job)))
         (gptel-runner-launchd--checked "disable" (gptel-runner-launchd--target label))
         (gptel-runner-launchd--unload label)
-        (gptel-runner-launchd--status (plist-put job :enabled nil) 'disabled 'disable))
+        (gptel-runner-jobs--scheduler-status (plist-put job :enabled nil) 'disabled 'disable))
     (error
-     (gptel-runner-launchd--status job 'error 'disable (error-message-string err))
+     (gptel-runner-jobs--scheduler-status job 'error 'disable (error-message-string err))
      (signal (car err) (cdr err)))))
 
 (defun gptel-runner-launchd-remove (job)
@@ -224,7 +218,7 @@ This does not start the pipeline immediately.  Return the saved job record."
   (setq job (gptel-runner-launchd-disable job))
   (let ((file (gptel-runner-launchd--schedule-file job)))
     (when (file-exists-p file) (delete-file file)))
-  (gptel-runner-launchd--status job 'removed 'remove))
+  (gptel-runner-jobs--scheduler-status job 'removed 'remove))
 
 (defun gptel-runner-launchd-delete-schedule (job)
   "Unload and remove the recurring trigger for the JOB being deleted.
@@ -245,10 +239,6 @@ The raw launchctl display is intended for people, not parsed as an API."
                   "print" (gptel-runner-launchd--target label))))
     (append (list :label label :file (gptel-runner-launchd--schedule-file job)
                   :saved-status (plist-get job :scheduler)) result)))
-
-(defun gptel-runner-launchd--await-worker (invocation)
-  "Wait for INVOCATION to adopt its launch reservation."
-  (gptel-runner-jobs--await-worker invocation gptel-runner-launchd-startup-timeout))
 
 (defun gptel-runner-launchd--stop-unconfirmed (label original-error)
   "Stop exact worker LABEL after ORIGINAL-ERROR before releasing its claim.
@@ -282,17 +272,17 @@ The worker is independent of the editor or short-lived schedule trigger."
          (dictionary
           (append
            (gptel-runner-launchd--base
-            job label (gptel-runner-launchd--arguments
+            job label (gptel-runner-jobs--batch-arguments
                        job "worker" directory "--epoch"
                        (number-to-string (plist-get invocation :epoch))) directory)
            '(("RunAtLoad" . t)))))
-    (gptel-runner-launchd--write file (gptel-runner-launchd--plist dictionary))
+    (gptel-runner-jobs--write-scheduler-file file (gptel-runner-launchd--plist dictionary))
     (gptel-runner-launchd--checked "bootstrap" (gptel-runner-launchd--domain) file)
     (condition-case err
         (progn
           (gptel-runner-jobs--write
            registration (list :label label :file file :epoch (plist-get invocation :epoch)))
-          (gptel-runner-launchd--await-worker invocation))
+          (gptel-runner-job-await-worker invocation gptel-runner-launchd-startup-timeout))
       (error
        (gptel-runner-launchd--stop-unconfirmed label err)
        (when (file-exists-p registration) (delete-file registration))

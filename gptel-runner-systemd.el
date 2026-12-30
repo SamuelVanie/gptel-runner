@@ -229,7 +229,7 @@ Systemd collects exited transient units automatically, including failed ones."
            "systemd-run" "--collect" "--service-type=exec" "--property=UMask=0077"
            (concat "--unit=" unit) "--" command)
     (condition-case err
-        (gptel-runner-jobs--await-worker invocation gptel-runner-systemd-startup-timeout)
+        (gptel-runner-job-await-worker invocation gptel-runner-systemd-startup-timeout)
       (error
        (gptel-runner-systemd--stop-unconfirmed unit err)
        (signal (car err) (cdr err))))

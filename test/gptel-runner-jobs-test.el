@@ -93,6 +93,17 @@
     (should (eq (plist-get receipt :status) 'applied))
     receipt))
 
+(ert-deftest gptel-runner-jobs-list-isolates-corrupt-definitions ()
+  (gptel-runner-jobs-test--isolated
+    (let ((last (gptel-runner-jobs-test--job nil "Z"))
+          (first (gptel-runner-jobs-test--job nil "A")))
+      (dolist (broken '(invalid
+                        (:format runner-job :version 1 :id "bad" :name 42)
+                        (:format runner-job :version 1 :id "other" :name "Wrong job")))
+        (gptel-runner-jobs--write (gptel-runner-jobs--definition-file "bad") broken)
+        (should (equal (gptel-runner-job-list) (list first last)))
+        (should-error (gptel-runner-job-get "bad"))))))
+
 (ert-deftest gptel-runner-jobs-history-skips-invalid-timestamps ()
   (gptel-runner-jobs-test--isolated
     (let ((cache (make-hash-table :test #'equal)))
