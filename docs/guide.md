@@ -408,8 +408,10 @@ Runner records the producing call for publications made inside a synchronous
 Elisp step or its owning chat. In an asynchronous Elisp step, capture
 `gptel-runner-current-elisp-call` when the step starts and pass it as the
 fifth argument to `gptel-runner-write-artifact` or
-`gptel-runner-publish-artifact` in the callback. A manual publication made
-outside a call normally has no producer.
+`gptel-runner-publish-artifact` in the callback. Publish before resolving or
+rejecting the step. An attempt that has finished or been cancelled can no
+longer publish and signals `user-error`. A manual publication made outside a
+call normally has no producer.
 
 Local files live in a unique private directory under
 `gptel-runner-output-directory`; jobs retain them inside invocation history.

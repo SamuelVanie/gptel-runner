@@ -96,7 +96,10 @@ For binary files, use `gptel-runner-artifact-file' instead."
                  (eq (gptel-runner-call-run call) run))
       (user-error "Artifact source call does not belong to this run"))
     (when (plist-get (gptel-runner-call-driver-data call) :historical)
-      (user-error "A historical call cannot publish new artifacts")))
+      (user-error "A historical call cannot publish new artifacts"))
+    (when (and (gptel-runner--elisp-call-p call)
+               (not (gptel-runner--elisp-active-p call)))
+      (user-error "This Elisp attempt is no longer active")))
   call)
 
 (defun gptel-runner-output--publish (run name filename media-type writer call)
@@ -127,6 +130,8 @@ completed file has been atomically moved into place."
         (progn
           (funcall writer temporary)
           (set-file-modes temporary #o600)
+          ;; A file handler may yield to a cancellation or timeout.
+          (when producer (gptel-runner-output--producer run producer))
           (rename-file temporary target)
           (setq descriptor
                 (list :name name :file (file-relative-name target root)

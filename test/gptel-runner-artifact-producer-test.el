@@ -46,8 +46,32 @@
       (should-not (gptel-runner-artifacts other))
       (funcall publish)
       (should (eq (gptel-runner-run-state run) 'succeeded))
+      (should-error (funcall publish) :type 'user-error)
+      (should (length= (gptel-runner-artifacts run) 1))
       (should (equal (gptel-runner-call-id call)
                      (plist-get (car (gptel-runner-artifacts run)) :call-id))))))
+
+(ert-deftest gptel-runner-artifact-producer-rejects-retried-and-cancelled-calls ()
+  (gptel-runner-canvas-test--isolated
+    (let* (reject publish
+           (run (gptel-runner-start
+                 (gptel-runner-elisp-step
+                  :id 'capture :async t :retries 1
+                  :function
+                  (lambda (run _node _succeed fail)
+                    (let ((call gptel-runner-current-elisp-call))
+                      (setq reject fail
+                            publish (lambda ()
+                                      (gptel-runner-write-artifact run "out" "text" nil call))))
+                    nil))))
+           (first publish))
+      (funcall reject '(error "Retry"))
+      (should-not (eq first publish))
+      (should-error (funcall first) :type 'user-error)
+      (should (funcall publish))
+      (gptel-runner-abort-run run)
+      (should-error (funcall publish) :type 'user-error)
+      (should (length= (gptel-runner-artifacts run) 1)))))
 
 (provide 'gptel-runner-artifact-producer-test)
 ;;; gptel-runner-artifact-producer-test.el ends here

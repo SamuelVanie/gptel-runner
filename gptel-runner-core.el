@@ -1177,12 +1177,16 @@ Neither cleanup nor diagnostics may interrupt the remaining teardown."
           call 'failed (list :type (or status 'driver-error)
                              :value value :metadata metadata))))))
 
+(defun gptel-runner--elisp-active-p (call)
+  "Return non-nil while the Elisp attempt CALL can still publish results."
+  (and (eq (gptel-runner-call-state call) 'running)
+       (eq (gptel-runner-run-state (gptel-runner-call-run call)) 'running)
+       (not (gptel-runner-call-elisp-cleanup-reason call))))
+
 (defun gptel-runner--elisp-current-p (call generation)
   "Return non-nil if CALL can accept an Elisp result from GENERATION."
   (and (= generation (gptel-runner-call-generation call))
-       (eq (gptel-runner-call-state call) 'running)
-       (eq (gptel-runner-run-state (gptel-runner-call-run call)) 'running)
-       (not (gptel-runner-call-elisp-cleanup-reason call))))
+       (gptel-runner--elisp-active-p call)))
 
 (defun gptel-runner--cleanup-elisp (call reason)
   "Stop CALL's Elisp timer and invoke its cleanup once with REASON.
