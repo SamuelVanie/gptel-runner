@@ -1686,6 +1686,30 @@
                     (implementation . "old implementation")))))
         (should (= (gptel-runner-test--event-count run 'run-continued) 1))))))
 
+(ert-deftest gptel-runner-rerun-isolates-nested-mutable-inputs ()
+  (gptel-runner-test--isolated
+    (let ((seed (make-hash-table :test #'equal)))
+      (puthash "count" 0 seed)
+      (puthash "label" (copy-sequence "abc") seed)
+      (let* ((first (gptel-runner-start
+                     (gptel-runner-elisp-step
+                      :function
+                      (lambda (run _node)
+                        (let ((table (aref (gptel-runner-get run 'data) 0)))
+                          (cl-incf (gethash "count" table))
+                          (cl-incf (aref (gethash "label" table) 0)))))
+                     :inputs (list (cons 'data (vector seed seed)))))
+             (second (gptel-runner-rerun first)))
+        (should (= (gethash "count" seed) 0))
+        (should (equal (gethash "label" seed) "abc"))
+        (dolist (run (list first second))
+          (should (eq (gptel-runner-run-state run) 'succeeded))
+          (let* ((data (gptel-runner-get run 'data))
+                 (table (aref data 0)))
+            (should (eq table (aref data 1)))
+            (should (= (gethash "count" table) 1))
+            (should (equal (gethash "label" table) "bbc"))))))))
+
 (ert-deftest gptel-runner-rerun-dashboard-keeps-original-snapshot-and-inputs ()
   (gptel-runner-test--isolated
     (let ((gptel-runner-snapshot-directory (make-temp-file "rerun-" t))

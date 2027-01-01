@@ -1495,6 +1495,44 @@ Return the new history entry, or nil when NODE does not collect history."
         ((plist-member defaults key) (plist-get defaults key))
         (t fallback)))
 
+(defun gptel-runner--copy-inputs (inputs)
+  "Copy mutable Lisp data in INPUTS, preserving shared values within the copy."
+  (let ((seen (make-hash-table :test #'eq)))
+    (cl-labels
+        ((duplicate (value)
+           (or (gethash value seen)
+               (cond
+                ((consp value)
+                 ;; Walk long lists without consuming one stack frame per cell.
+                 (let* ((head (cons nil nil)) (last head) (tail value))
+                   (while (and (consp tail) (not (gethash tail seen)))
+                     (setcdr last (puthash tail (cons nil nil) seen))
+                     (setq last (cdr last))
+                     (setcar last (duplicate (car tail)))
+                     (setq tail (cdr tail)))
+                   (setcdr last (duplicate tail))
+                   (cdr head)))
+                ((hash-table-p value)
+                 (let ((table (copy-hash-table value)))
+                   (puthash value table seen)
+                   (clrhash table)
+                   (maphash (lambda (key item)
+                              ;; Preserve identity-based lookup in eq/eql tables.
+                              (puthash (if (eq (hash-table-test value) 'equal)
+                                           (duplicate key) key)
+                                       (duplicate item) table))
+                            value)
+                   table))
+                ((vectorp value)
+                 (let ((vector (puthash value (copy-sequence value) seen)))
+                   (dotimes (i (length vector))
+                     (aset vector i (duplicate (aref value i))))
+                   vector))
+                ((or (stringp value) (bool-vector-p value))
+                 (puthash value (copy-sequence value) seen))
+                (t value)))))
+      (duplicate inputs))))
+
 (defun gptel-runner--input-blackboard (inputs)
   "Validate INPUTS and return a fresh blackboard containing their values.
 INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
@@ -1502,13 +1540,13 @@ INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
     (cl-labels
         ((add (key value)
            (gptel-runner--validate-blackboard-key key)
-           (puthash (copy-tree key t) (copy-tree value t) table)))
+           (puthash key value table)))
       (cond
        ((hash-table-p inputs) (maphash #'add inputs))
        ((and (proper-list-p inputs) (cl-every #'consp inputs))
         (dolist (entry inputs) (add (car entry) (cdr entry))))
        (t (user-error ":inputs must be an alist or hash table"))))
-    table))
+    (gptel-runner--copy-inputs table)))
 
 (defun gptel-runner--start-execution (run)
   "Start RUN's active clock and enter its workflow or pending finalizer."
@@ -1610,7 +1648,7 @@ CALLBACK runs exactly once with the terminal run."
                 :inputs (let (entries)
                           (maphash (lambda (key value) (push (cons key value) entries))
                                    blackboard)
-                          (copy-tree (nreverse entries) t))
+                          (gptel-runner--copy-inputs (nreverse entries)))
                 :context context
                 :persist (gptel-runner--option
                           :persist arguments defaults persist))))
@@ -2264,7 +2302,10 @@ receives the terminal run."
       (gptel-runner--start-cycle run nil reset-budget callback)
     (unless reset-budget
       (user-error "Keeping consumed counters requires :in-place t"))
-    (let ((options (copy-tree (gptel-runner-run-options run) t)))
+    (let ((options (copy-sequence (gptel-runner-run-options run))))
+      ;; Start copies :inputs into both the new board and its launch record.
+      (when-let* ((context (plist-get options :context)))
+        (setq options (plist-put options :context (copy-tree context t))))
       (unless (plist-member options :inputs)
         (setq options (plist-put options :inputs (gptel-runner--legacy-inputs run))))
       (apply #'gptel-runner-start (gptel-runner-run-workflow run)
