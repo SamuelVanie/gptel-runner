@@ -46,15 +46,30 @@
                   (stringp value)))))
         '(:file :line :suggested_fix))))
 
+(defun gptel-runner--review-issues-error (issues null-value)
+  "Describe the first invalid entry in ISSUES, allowing NULL-VALUE."
+  (when-let* ((index (cl-position-if-not
+                      (lambda (issue) (gptel-runner--valid-issue-p issue null-value))
+                      issues)))
+    (format (concat "Review issues[%d] requires string severity and message. "
+                    "Optional file and suggested_fix must be strings or null, "
+                    "and line must be a positive integer or null.")
+            index)))
+
+(defun gptel-runner--review-error (review)
+  "Describe the first error in REVIEW without echoing the submitted text."
+  (cond
+   ((not (plistp review)) "Review must be a property list")
+   ((not (memq (plist-get review :verdict) '(pass revise blocked)))
+    "Review verdict must be pass, revise or blocked")
+   ((not (stringp (plist-get review :summary))) "Review summary must be a string")
+   ((not (and (plist-member review :issues) (proper-list-p (plist-get review :issues))))
+    "Review requires an issues list")
+   (t (gptel-runner--review-issues-error (plist-get review :issues) nil))))
+
 (defun gptel-runner-valid-review-p (review)
   "Return non-nil when REVIEW is a safe, semantically valid review plist."
-  (and (plistp review)
-       (memq (plist-get review :verdict) '(pass revise blocked))
-       (stringp (plist-get review :summary))
-       (plist-member review :issues)
-       (proper-list-p (plist-get review :issues))
-       (cl-every (lambda (issue) (gptel-runner--valid-issue-p issue nil))
-                 (plist-get review :issues))))
+  (not (gptel-runner--review-error review)))
 
 (defun gptel-runner--review-json-value (value)
   "Convert arrays and nulls in decoded JSON VALUE to the public Lisp form."
@@ -71,8 +86,8 @@
     (unless (vectorp issues)
       (error "Review JSON requires an issues array"))
     ;; JSON {} decodes to nil, distinct from null until normalization.
-    (unless (cl-every (lambda (issue) (gptel-runner--valid-issue-p issue 'null)) issues)
-      (error "Invalid review issue"))
+    (when-let* ((problem (gptel-runner--review-issues-error issues 'null)))
+      (error "%s" problem))
     (gptel-runner--review-json-value object)))
 
 (defun gptel-runner-parse-review (value)
@@ -88,8 +103,8 @@ Signal an error for malformed data or an unknown verdict."
          (verdict (plist-get review :verdict)))
     (when (stringp verdict)
       (setq review (plist-put review :verdict (intern-soft (downcase verdict)))))
-    (unless (gptel-runner-valid-review-p review)
-      (error "Invalid review result: %S" review))
+    (when-let* ((problem (gptel-runner--review-error review)))
+      (error "%s" problem))
     review))
 
 (defun gptel-runner-normalize-review (review)

@@ -814,15 +814,41 @@ if CALL's phase expired or changed while processing the response."
                 (t (cons t parsed))))
            (error (cons nil (list :type 'invalid-output :error err)))))))))
 
+(defun gptel-runner--repair-diagnostic (value error-data)
+  "Describe ERROR-DATA without repeating a long VALUE echoed by a parser."
+  (if-let* ((err (plist-get error-data :error)))
+      (let ((text (error-message-string err)))
+        ;; Custom parsers sometimes print the entire input via %s or %S.
+        ;; Leave short tokens alone: they can be part of the explanation.
+        (if (and (stringp value) (length> value 32) (>= (length text) (length value)))
+            (string-replace value "[invalid output]"
+                            (string-replace (prin1-to-string value) "[invalid output]" text))
+          text))
+    (if (eq (plist-get error-data :reason) 'empty-parse)
+        "The parser found no structured result."
+      "The result failed validation.")))
+
 (defun gptel-runner--repair-prompt (run node value error-data)
-  "Build an output repair prompt for RUN, NODE, VALUE, ERROR-DATA."
-  (format
-   (concat "Return only a corrected structured result for the previous call.\n"
-           "Original goal: %s\nWorkspace: %s\nNode: %S\n"
-           "Invalid output:\n%s\nValidation error: %S\n"
-           "Do not perform the task again; repair only the output format.")
-   (gptel-runner-run-goal run) (gptel-runner-node-workspace run node)
-   (gptel-runner-node-id node) value error-data))
+  "Build a self-contained output repair prompt for RUN, NODE, VALUE, ERROR-DATA."
+  (let* ((instructions
+          (format
+           (concat "Repair only the format of your previous result. "
+                   "Preserve its substance and do not repeat the task.\n"
+                   "Original goal: %s\nWorkspace: %s\nNode: %S\n"
+                   "Validation error: %s\n"
+                   (if (gptel-runner-handoff-p run node)
+                       "Submit only the corrected structured result as the message in RunnerHandoff."
+                     "Return only the corrected structured result."))
+           (gptel-runner-run-goal run) (gptel-runner-node-workspace run node)
+           (gptel-runner-node-id node) (gptel-runner--repair-diagnostic value error-data)))
+         (prompt (concat instructions "\nInvalid output:\n" (format "%s" value))))
+    ;; Preserve the fallback unless a driver can verify the exact output
+    ;; in its final history.  Headings may also appear inside the output.
+    (when (stringp value)
+      (put-text-property 0 1 'gptel-runner-repair-offsets
+                         (cons (length instructions) (- (length prompt) (length value)))
+                         prompt))
+    prompt))
 
 (defun gptel-runner--empty-output-repair-prompt (run node original-prompt)
   "Build a one-shot repair prompt for an empty result from NODE in RUN.
