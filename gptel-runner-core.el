@@ -825,11 +825,9 @@ HANDOFF is the raw message accepted for this execution of an agent node."
   "Persist RUN at a safe checkpoint when persistence is enabled.
 When IMMEDIATE is non-nil, bypass the automatic checkpoint debounce."
   (when (and (gptel-runner--persistent-p run)
-             (fboundp 'gptel-runner-save-run))
+             (fboundp 'gptel-runner-schedule-save))
     (condition-case err
-        (if (fboundp 'gptel-runner-schedule-save)
-            (gptel-runner-schedule-save run immediate)
-          (gptel-runner-save-run run))
+        (gptel-runner-schedule-save run immediate)
       (error
        (gptel-runner--emit run 'snapshot-error nil nil err)
        nil))))

@@ -947,6 +947,18 @@ Keep the transcript and any unsent draft intact for the next turn."
   (when (eq (bound-and-true-p gptel-agent-session--excluded) 'gptel-runner)
     (kill-local-variable 'gptel-agent-session--excluded)))
 
+(defun gptel-runner-gptel-detach-clone ()
+  "Detach the current clone after the store has copied its local hooks.
+Leave the source chat's request and markers intact."
+  (gptel-runner-gptel-release-chat-ownership)
+  (dolist (variable '(gptel-runner-gptel--submitted-end
+                      gptel-runner-gptel--rendered-end
+                      gptel-runner-gptel--manual-requests
+                      gptel--fsm-last gptel-agent--child-chat-p))
+    (when (local-variable-p variable)
+      (set variable nil)))
+  (remove-hook 'kill-buffer-hook #'gptel-runner-gptel--wake-chat-queue t))
+
 (defun gptel-runner-gptel--discard-chat (buffer)
   "Discard incomplete BUFFER without prompting or saving an Agent session."
   (when (buffer-live-p buffer)

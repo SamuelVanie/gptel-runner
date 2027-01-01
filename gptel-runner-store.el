@@ -28,7 +28,7 @@
 (autoload 'gptel-runner-gptel-supervised-tool-p "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel--resolve-chat-tool "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-require-policy "gptel-runner-gptel")
-(autoload 'gptel-runner-gptel-release-chat-ownership "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-detach-clone "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-submitted-end "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-rendered-end "gptel-runner-gptel")
 (declare-function gptel-runner-gptel-restore-submitted-end "gptel-runner-gptel")
@@ -132,14 +132,8 @@ If another write is in progress, the next one waits for it to finish."
             (memq #'gptel-runner-store--indirect-chat-changed after-change-functions))
     ;; Never cancel requests or move shared markers: they still belong to
     ;; the source buffer.  Permanent locals also need explicit detachment.
-    (gptel-runner-gptel-release-chat-ownership)
     (dolist (variable '(gptel-runner--call
-                        gptel-runner-store--child-run gptel-runner-store--child-id
-                        gptel-runner-gptel--submitted-end
-                        gptel-runner-gptel--rendered-end
-                        gptel-runner-gptel--manual-requests
-                        gptel--fsm-last
-                        gptel-agent--child-chat-p))
+                        gptel-runner-store--child-run gptel-runner-store--child-id))
       (when (local-variable-p variable)
         (set variable nil)))
     ;; clone-buffer copies local values shallowly, including hook lists.
@@ -150,11 +144,12 @@ If another write is in progress, the next one waits for it to finish."
                                                   gptel-runner-store--install-indirect-hooks)
                     (kill-buffer-query-functions gptel-runner-store--allow-chat-kill-p)
                     (kill-buffer-hook gptel-runner-store--close-chat
-                     gptel-runner-store--close-child gptel-runner-gptel--wake-chat-queue)))
+                     gptel-runner-store--close-child)))
       (when (local-variable-p (car entry))
         (set (car entry) (copy-sequence (symbol-value (car entry))))
         (dolist (function (cdr entry))
           (remove-hook (car entry) function t))))
+    (gptel-runner-gptel-detach-clone)
     (when (buffer-base-buffer)
       ;; A shared transcript has one runtime owner.  Allow deliberate edits
       ;; after unlocking the view, while keeping persistence with that owner.
@@ -529,9 +524,9 @@ and for nodes that execute without a gptel conversation."
           (`(transcript . ,text) (gptel-runner-store--text-buffer text (plist-get record :name)))
           (_ (user-error "Unknown child transcript format"))))))))
 
-(defun gptel-runner-store--alist-hash (alist &optional test)
-  "Return a hash table populated from ALIST using TEST."
-  (let ((table (make-hash-table :test (or test #'equal))))
+(defun gptel-runner-store--alist-hash (alist)
+  "Return an equal hash table populated from ALIST."
+  (let ((table (make-hash-table :test #'equal)))
     (dolist (entry alist table)
       (puthash (car entry) (cdr entry) table))))
 

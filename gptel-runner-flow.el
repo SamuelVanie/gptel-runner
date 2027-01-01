@@ -788,15 +788,6 @@ paused run accepting a manual response has no active duration clock."
                   (format "%s" feedback)))
       resolved)))
 
-(defun gptel-runner--subtree-state-p (run node state)
-  "Return non-nil when NODE or a descendant has STATE in RUN."
-  (or (eq (gethash (gptel-runner-node-id node)
-                   (gptel-runner-run-node-states run) 'pending)
-          state)
-      (cl-some (lambda (child)
-                 (gptel-runner--subtree-state-p run child state))
-               (gptel-runner-node-children node))))
-
 (defun gptel-runner--parse-agent-result (call value)
   "Parse and validate VALUE for CALL.
 Return (t . VALUE) on success, (nil . ERROR) on invalid output, or nil

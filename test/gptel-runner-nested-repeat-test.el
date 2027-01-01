@@ -175,9 +175,7 @@ optionally tracks inner progress.  Both loops collect the worker's result."
            '(:manual t :value "two") '(:value "three") '(:value "four"))
           (let ((run (gptel-runner-start 'nested-repeat-recovery :driver driver)))
             (should (= (gptel-runner-iteration run 'inner) 1))
-            (should-not (gptel-runner--subtree-state-p
-                         run (gptel-runner-workflow-root
-                              (gptel-runner-run-workflow run)) 'succeeded))
+            (should-not (memq 'succeeded (hash-table-values (gptel-runner-run-node-states run))))
             (pcase recovery
               ('resume
                (gptel-runner-pause-run run)
