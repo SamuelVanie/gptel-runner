@@ -177,7 +177,9 @@ Alists represent dictionaries and vectors represent arrays."
   "Install or update JOB's recurring schedule for the current user.
 This does not start the pipeline immediately.  Return the saved job record."
   (gptel-runner-launchd--require-macos)
-  (setq job (gptel-runner-launchd--job job))
+  ;; Validate and record the pending install before touching a live trigger.
+  (setq job (gptel-runner-jobs--scheduler-status
+             (gptel-runner-launchd--job job) 'installing 'install))
   (condition-case err
       (let* ((id (gptel-runner-jobs--valid-id (plist-get job :id)))
              (root (or (plist-get job :root) gptel-runner-job-directory))

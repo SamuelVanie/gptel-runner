@@ -135,6 +135,7 @@ string is one literal argument, passed before the worker service options."
   ;; A Linux host without a user manager can still run and delete CLI jobs.
   ;; Check the manager before creating unit files or changing the definition.
   (gptel-runner-systemd--checked "systemctl" "show" "--property=Version" "--value")
+  (setq job (gptel-runner-jobs--scheduler-status job 'installing 'install))
   (let* ((name (gptel-runner-systemd--schedule-name job))
          (timer (concat name ".timer")))
     (condition-case err

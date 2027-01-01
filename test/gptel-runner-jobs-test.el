@@ -220,6 +220,29 @@
         (should (equal (plist-get (gptel-runner-job-get id) :schedule) rule))
         (should (equal (gptel-runner-invocation-list) (list invocation)))))))
 
+(ert-deftest gptel-runner-jobs-missing-init-preserves-live-launch-agent ()
+  (gptel-runner-jobs-test--isolated
+    (let* ((system-type 'darwin)
+           (gptel-runner-launchd-directory (expand-file-name "agents" gptel-runner-job-directory))
+           (init (make-temp-file (expand-file-name "init-" gptel-runner-job-directory)))
+           (job (gptel-runner-register-job "checks" :workflow 'checks :init-file init
+                                           :schedule '(:interval 60)))
+           (file (gptel-runner-launchd--schedule-file job))
+           commands)
+      (cl-letf (((symbol-function 'gptel-runner-launchd--invoke)
+                 (lambda (&rest args) (push args commands) '(:exit 0 :output ""))))
+        (setq job (gptel-runner-job-schedule job)
+              commands nil)
+        (delete-file init)
+        (should-error (gptel-runner-job-schedule job '(:interval 30)))
+        (should-not commands)
+        (should (equal job (gptel-runner-job-get "checks")))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (should (search-forward "<integer>60</integer>" nil t)))
+        (gptel-runner-job-unschedule job)
+        (should-not (file-exists-p file))))))
+
 (ert-deftest gptel-runner-jobs-delete-without-an-installed-trigger ()
   (gptel-runner-jobs-test--isolated
     (let* ((system-type 'darwin)

@@ -98,6 +98,17 @@
     (should-not calls)
     (should-not (gptel-runner-job-list))))
 
+(ert-deftest gptel-runner-systemd-missing-init-leaves-no-units ()
+  (gptel-runner-systemd-test--isolated
+    (let ((init (make-temp-file (expand-file-name "init-" directory))))
+      (setq job (gptel-runner-register-job "checks" :init-file init))
+      (delete-file init)
+      (should-error (gptel-runner-job-schedule job))
+      (should (equal calls '(("systemctl" "show" "--property=Version" "--value"))))
+      (should-not (file-exists-p timer-file))
+      (should-not (file-exists-p service-file))
+      (should (equal job (gptel-runner-job-get "checks"))))))
+
 (ert-deftest gptel-runner-systemd-partial-install-can-be-removed ()
   (gptel-runner-systemd-test--isolated
     (setq fail-command "restart")

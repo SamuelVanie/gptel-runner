@@ -710,9 +710,10 @@ DETAILS can supply a plist of backend-specific metadata."
                        (append (list :state state :operation operation
                                      :updated-at (float-time) :error error-data)
                                (or details (list :backend (gptel-runner-jobs--scheduler))))))
-  (if (and (memq operation '(remove disable)) (eq (plist-get job :format) 'runner-job))
-      ;; Cleanup is permitted after the original workspace or init file is
-      ;; gone.  Change only scheduling metadata in the saved definition.
+  (if (and (not (eq state 'installing)) (eq (plist-get job :format) 'runner-job))
+      ;; Installation validates and saves the rule before changing the
+      ;; scheduler.  Its result and any later cleanup must still be recorded
+      ;; if the original workspace or init file has since disappeared.
       (let* ((id (plist-get job :id))
              (saved (gptel-runner-job-get id)))
         (setq saved (plist-put saved :scheduler (plist-get job :scheduler))
