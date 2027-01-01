@@ -98,12 +98,10 @@
            "needed for the next implementation turn.  Use STATUS: PASS when no "
            "work remains, STATUS: REVISE when corrections remain, or "
            "STATUS: BLOCKED when external input is required.\n\n"
-           "Call RunnerHandoff with the exact text you wrote to the handoff file.\n\n"
-           "Implementer report (informational only):\n%s")
+           "Call RunnerHandoff with the exact text you wrote to the handoff file.")
    (gptel-runner-run-goal run)
    (gptel-runner-run-workspace run)
-   (example/natural-review-state-path run)
-   (or (gptel-runner-get run 'latest-implementation-report) "No report")))
+   (example/natural-review-state-path run)))
 
 (gptel-runner-defworkflow natural-language-review-loop
     (:max-requests 24 :max-calls 12 :max-concurrency 1 :max-duration 3600)

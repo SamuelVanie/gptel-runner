@@ -372,17 +372,23 @@ With RUN-ONLY, include just run-wide context for a resumed discussion."
   "Prepend resolved context ENTRIES to PROMPT."
   (if (null entries)
       prompt
-    (concat
-     "Starting context\n================\n\n"
-     (mapconcat
-      (lambda (entry)
-        (format "%s context\n%s\n%s"
-                (car entry)
-                (make-string (+ (length (car entry)) 8) ?-)
-                (cdr entry)))
-      entries "\n\n")
-     "\n\nTask\n====\n\n"
-     prompt)))
+    (let ((text
+           (concat
+            "Starting context\n================\n\n"
+            (mapconcat
+             (lambda (entry)
+               (format "%s context\n%s\n%s"
+                       (car entry)
+                       (make-string (+ (length (car entry)) 8) ?-)
+                       (cdr entry)))
+             entries "\n\n")
+            "\n\nTask\n====\n\n"
+            prompt)))
+      ;; Record the boundary before adding handoffs or feedback.  Neither
+      ;; context nor task text is constrained to avoid our headings.
+      (put-text-property 0 1 'gptel-runner-context-length
+                         (- (length text) (length prompt)) text)
+      text)))
 
 (defun gptel-runner--node-save-key (node)
   "Return NODE's own blackboard destination key, if any."

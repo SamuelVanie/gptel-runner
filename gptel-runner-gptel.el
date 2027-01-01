@@ -57,6 +57,7 @@
 (declare-function gptel--fsm-transition "gptel-request")
 (declare-function gptel--inject-prompt "gptel-request")
 (declare-function gptel--parse-list "gptel-request")
+(declare-function gptel--trim-prefixes "gptel-request")
 (declare-function gptel--handle-post "gptel-request")
 (declare-function gptel--apply-preset "gptel")
 (declare-function gptel--insert-response "gptel")
@@ -117,6 +118,10 @@
   "Ordinary gptel sends still using this node chat.")
 (defvar-local gptel-runner-gptel--warned-context nil
   "Whether this chat has warned about context lost across checkpoints.")
+(defvar-local gptel-runner-gptel--workflow-turns nil
+  "Newest first (MARKER PROMPT BOUNDS) for generated turns in this chat.
+BOUNDS is a context prefix length, a pair of repair offsets or `plain'
+for an intervening task without starting context.")
 ;; These belong to the conversation and its in-flight requests.  Preserve the
 ;; marker objects shared with the renderer, including their insertion behavior.
 (dolist (symbol '(gptel-runner-gptel--submitted-end
@@ -918,8 +923,9 @@ Keep the transcript and any unsent draft intact for the next turn."
   ;; draft so even a draft starting with a word never enters this request.
   (unless (eobp) (save-excursion (insert "\n"))))
 
-(defun gptel-runner-gptel--insert-turn (text)
-  "Insert workflow prompt TEXT before any unsent draft and mark its end."
+(defun gptel-runner-gptel--insert-turn (text &optional kind)
+  "Insert TEXT before any unsent draft and mark its end.
+Track a generated KIND of `task' or `repair', never manual feedback."
   (save-restriction
     (widen)
     (goto-char (gptel-runner-gptel--history-end))
@@ -931,6 +937,13 @@ Keep the transcript and any unsent draft intact for the next turn."
       (if (looking-at (regexp-quote prefix))
           (goto-char (match-end 0))
         (insert prefix))
+      (if-let* (((length> text 0))
+                (bounds (pcase kind
+                          ('task (or (get-text-property 0 'gptel-runner-context-length text)
+                                     (and gptel-runner-gptel--workflow-turns 'plain)))
+                          ('repair (get-text-property 0 'gptel-runner-repair-offsets text)))))
+          (push (list (point-marker) text bounds) gptel-runner-gptel--workflow-turns)
+        (setq gptel-runner-gptel--workflow-turns nil))
       (insert (substring-no-properties (or text "")))
       (gptel-runner-gptel--mark-submitted))))
 
@@ -1060,7 +1073,8 @@ A transport retry already includes the corrective prompt."
                   (plist-put (gptel-runner-call-driver-data call) :synthesis-source source)
                   (gptel-runner-call-prompt call) gptel-runner-gptel--synthesis-prompt))
           (gptel-runner-store-track-chat call buffer)
-          (gptel-runner-gptel--insert-turn (gptel-runner-call-prompt call))
+          (gptel-runner-gptel--insert-turn
+           (gptel-runner-call-prompt call) (if (gptel-runner-call-repair-p call) 'repair 'task))
           (setf (gptel-runner-call-driver-data call)
                 (plist-put (gptel-runner-call-driver-data call) :turn-started t)))
         buffer)))
@@ -2164,6 +2178,141 @@ Return CALL.  Reject stale edits, including edits to an earlier replacement."
           (funcall (plist-get info :callback) '(reasoning . t) info))
         (funcall (plist-get info :callback) (concat "\n" text "\n") info 'raw)))))
 
+(defun gptel-runner-gptel--message-text (message)
+  "Return the text of a single plain text MESSAGE, or nil for other shapes."
+  (when (and (plistp message)
+             (not (and (plist-get message :content) (plist-get message :parts))))
+    (let ((content (or (plist-get message :content) (plist-get message :parts))))
+      (cond
+       ((stringp content) content)
+       ((and (vectorp content) (= (length content) 1))
+        (let ((part (aref content 0)))
+          (when (and (plistp part)
+                     (or (member (plist-get part :type) '("text" "input_text" "output_text"))
+                         (and (eq (car part) :text) (null (cddr part))))
+                     (stringp (plist-get part :text)))
+            (plist-get part :text))))))))
+
+(defun gptel-runner-gptel--message-with-text (message text)
+  "Return a copy of MESSAGE with its single plain text field replaced by TEXT.
+Only use after checking `gptel-runner-gptel--message-text'."
+  (let* ((copy (copy-tree message t))
+         (key (if (plist-get copy :content) :content :parts))
+         (content (plist-get copy key)))
+    (if (stringp content)
+        (plist-put copy key text)
+      (plist-put (aref content 0) :text text))
+    copy))
+
+(defun gptel-runner-gptel--tool-results-p (message)
+  "Whether user MESSAGE consists entirely of provider tool results."
+  ;; Anthropic, Bedrock and Gemini encode tool results with role user.
+  (let ((parts (or (plist-get message :content) (plist-get message :parts))))
+    (and (vectorp parts) (length> parts 0)
+         (cl-every (lambda (part)
+                     (and (plistp part)
+                          (or (equal (plist-get part :type) "tool_result")
+                              (plist-get part :toolResult)
+                              (plist-get part :functionResponse))))
+                   parts))))
+
+(defun gptel-runner-gptel--previous-user-turn ()
+  "Move backward over native responses and tools to the previous user text.
+Return its trimmed text, or nil at the start of the chat."
+  (let (text)
+    (while (and (not text) (not (bobp)))
+      (let ((end (point)))
+        (goto-char (previous-single-property-change (point) 'gptel nil (point-min)))
+        (unless (get-char-property (point) 'gptel)
+          (setq text (gptel--trim-prefixes
+                      (buffer-substring-no-properties (point) end))))))
+    text))
+
+(defun gptel-runner-gptel--matching-bounds (turn text)
+  "Match TURN against outgoing TEXT and the previous user text in this chat.
+Return its bounds only if all three agree at the original marker."
+  (let ((position (car turn))
+        (prompt (cadr turn))
+        (bounds (nth 2 turn))
+        (end (point)))
+    (and text (equal text (if (consp bounds) prompt (string-trim-right prompt)))
+         (equal text (gptel-runner-gptel--previous-user-turn))
+         (eq (marker-buffer position) (current-buffer))
+         (<= (point) position (- end (length text)))
+         bounds)))
+
+(defun gptel-runner-gptel--previous-output (history index)
+  "Return the answer immediately before user turn INDEX in HISTORY.
+Recognize plain responses and paired OpenAI Chat or Responses handoffs.
+Unknown, missing or malformed messages leave the full repair intact."
+  (let* ((prior (and (> index 0) (aref history (1- index))))
+         (proposal (and (> index 1) (aref history (- index 2))))
+         (calls (plist-get proposal :tool_calls)))
+    (if (member (plist-get prior :role) '("assistant" "model"))
+        (gptel-runner-gptel--message-text prior)
+      (when-let* ((tool
+                   (cond
+                    ((and (equal (plist-get prior :type) "function_call_output")
+                          (equal (plist-get proposal :type) "function_call")
+                          (stringp (plist-get proposal :call_id))
+                          (equal (plist-get proposal :call_id) (plist-get prior :call_id)))
+                     proposal)
+                    ((and (equal (plist-get prior :role) "tool")
+                          (equal (plist-get proposal :role) "assistant")
+                          (vectorp calls) (length= calls 1)
+                          (stringp (plist-get prior :tool_call_id))
+                          (equal (plist-get prior :tool_call_id) (plist-get (aref calls 0) :id)))
+                     (plist-get (aref calls 0) :function))))
+                  ((equal (plist-get tool :name) "RunnerHandoff"))
+                  (arguments (plist-get tool :arguments))
+                  ((stringp arguments)))
+        (ignore-errors
+          (plist-get (json-parse-string arguments :object-type 'plist) :message))))))
+
+(defun gptel-runner-gptel--deduplicate-history (history)
+  "Return HISTORY with verified context and repair duplicates omitted.
+Match whole user turns backward from the submitted prompt.  Stop at any
+unknown, edited or transformed turn.  Recheck each repair as well as each
+context prefix, since gptel rebuilds history from the complete transcript."
+  (let ((turns gptel-runner-gptel--workflow-turns) newer prefix result)
+    (cl-flet ((replace-text (index text)
+                ;; A backend or prompt transform can share messages.  Copy
+                ;; only the vector and the entries that actually change.
+                (unless result (setq result (copy-sequence history)))
+                (aset result index
+                      (gptel-runner-gptel--message-with-text (aref history index) text))))
+      (when (and (or (cdr turns) (consp (nth 2 (car turns))))
+                 (markerp gptel-runner-gptel--submitted-end)
+                 (eq (marker-buffer gptel-runner-gptel--submitted-end) (current-buffer))
+                 (fboundp 'gptel--trim-prefixes))
+        (save-excursion
+          (save-restriction
+            (widen)
+            (goto-char gptel-runner-gptel--submitted-end)
+            (cl-loop
+             for i downfrom (1- (length history)) to 0
+             for message = (aref history i) while turns
+             when (and (consp message) (equal (plist-get message :role) "user")
+                       (not (gptel-runner-gptel--tool-results-p message)))
+             do (let* ((text (gptel-runner-gptel--message-text message))
+                       (bounds (gptel-runner-gptel--matching-bounds (pop turns) text)))
+                  (cond
+                   ((eq bounds 'plain) (setq newer nil prefix nil))
+                   ((and (natnump bounds) (< bounds (length text)))
+                    (let ((context (substring text 0 bounds)))
+                      (when (equal context prefix)
+                        (replace-text newer
+                                      (substring (gptel-runner-gptel--message-text
+                                                  (aref history newer)) bounds)))
+                      (setq newer i prefix context)))
+                   ((and (consp bounds) (natnump (car bounds)) (natnump (cdr bounds))
+                         (<= (car bounds) (cdr bounds) (length text))
+                         (equal (gptel-runner-gptel--previous-output history i)
+                                (substring text (cdr bounds))))
+                    (replace-text i (substring text 0 (car bounds))))
+                   (t (cl-return)))))))))
+    (or result history)))
+
 (defun gptel-runner-gptel--checkpoint-send (fsm)
   "Keep the outgoing history for FSM after per-send prompt transforms.
 Provider parsers can append tool proposals before completion is validated."
@@ -2175,6 +2324,12 @@ Provider parsers can append tool proposals before completion is validated."
              (key (cl-find-if (lambda (k) (vectorp (plist-get data k)))
                               '(:input :messages :contents)))
              (history (plist-get data key)))
+        (when (and key (eq (car (plist-get info :history)) 'INIT)
+                   (not (plist-get info :runner-synthesis))
+                   (buffer-live-p (plist-get info :buffer)))
+          (with-current-buffer (plist-get info :buffer)
+            (setq history (gptel-runner-gptel--deduplicate-history history))
+            (plist-put data key history)))
         (plist-put info :runner-reply
                    (list :kind (gptel-runner-gptel--response-kind (plist-get info :backend) key)))
         ;; Responses and chat-completions append by replacing the vector.

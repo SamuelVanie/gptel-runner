@@ -847,6 +847,16 @@ through the agent step.  The step's ordinary `:prompt` follows all starting
 context.  Context on a sequence, repeat, parallel, or branch is inherited only
 by agent steps in that subtree.
 
+When a node repeats in the same live chat, the gptel driver sends an unchanged
+starting context once across consecutive workflow turns. It keeps the first
+copy still in the outgoing history, even when gptel limits earlier messages.
+Each task, handoff and feedback message stays intact. A changed context, a
+reopened chat or an uncertain match keeps the full context on the new turn.
+For format repairs, the driver omits the copy of the invalid output only
+when the preceding response or handoff still contains that exact output.
+It checks again on later turns as messages fall out of history.
+The chat transcript and saved call prompts always include the original text.
+
 Relative file names at every context scope are resolved from the receiving
 agent node's effective workspace.  Use absolute paths for files shared across
 different workspaces.  Files and context
