@@ -1748,11 +1748,7 @@ Opaque runtime objects and circular references are represented by type."
              (relative (format "%s/%d-%s.chat" (if child "child-chats" "chats") epoch
                                (secure-hash 'sha256 (prin1-to-string key))))
              (file (expand-file-name relative (plist-get gptel-runner-jobs--invocation :directory)))
-             (stamp (if (buffer-live-p chat)
-                        (with-current-buffer chat
-                          (list chat (buffer-modified-tick) (point-min) (point-max)
-                                (point) (buffer-name)))
-                      chat))
+             (stamp (gptel-runner-store--chat-stamp chat child))
              (cached (gethash relative gptel-runner-jobs--exports)))
         (unless (equal stamp (car cached))
           (gptel-runner-jobs--mkdir (file-name-directory file))

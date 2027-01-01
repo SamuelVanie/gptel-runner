@@ -1204,6 +1204,29 @@ DEPTH limits recursion in malformed data."
             (setcdr (cdr range) (list nil))))))
     bounds))
 
+(defun gptel-runner-gptel--chat-tool-names ()
+  "Return the current tool selection without retaining its functions."
+  (mapcar (lambda (tool)
+            (list (or (gptel-tool-category tool) "misc") (gptel-tool-name tool)))
+          gptel-tools))
+
+(defun gptel-runner-gptel-chat-state (extra-settings)
+  "Return export state for the current chat, including EXTRA-SETTINGS.
+The caller snapshots this data for comparison.  Do not scan the transcript
+or invoke function-valued prompts on every worker heartbeat."
+  (let* ((buffer (current-buffer))
+         (fsm (gptel-runner-gptel-protected-request buffer)))
+    (list (if gptel-backend (gptel-backend-name gptel-backend) gptel--backend-name)
+          (gptel-runner-gptel--chat-tool-names)
+          gptel--schema
+          (gptel-runner-gptel-submitted-end buffer)
+          (gptel-runner-gptel-rendered-end buffer)
+          (and fsm (gptel-agent-policy-request-ceiling fsm))
+          (cl-loop for key in (append gptel-runner-gptel--chat-settings extra-settings)
+                   when (boundp key)
+                   collect (let ((value (symbol-value key)))
+                             (cons key (if (markerp value) (marker-position value) value)))))))
+
 (defun gptel-runner-gptel--chat-metadata ()
   "Capture the current conversation's settings, view and role boundaries."
   (let ((settings
@@ -1227,9 +1250,7 @@ DEPTH limits recursion in malformed data."
            :point (point) :narrow (and (buffer-narrowed-p) (cons (point-min) (point-max)))
            :directory default-directory :bounds (gptel-runner-gptel--chat-bounds)
            :backend (if gptel-backend (gptel-backend-name gptel-backend) gptel--backend-name)
-           :tools (mapcar (lambda (tool)
-                            (list (or (gptel-tool-category tool) "misc") (gptel-tool-name tool)))
-                          gptel-tools)
+           :tools (gptel-runner-gptel--chat-tool-names)
            :settings settings))))
 
 (defun gptel-runner-gptel-chat-text (buffer)

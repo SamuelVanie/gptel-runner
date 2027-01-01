@@ -984,6 +984,38 @@
         (should (equal (gptel-runner-get gptel-runner-jobs--run 'answer)
                        (or override expected)))))))
 
+(ert-deftest gptel-runner-session-background-refreshes-settings-without-text-edits ()
+  (gptel-runner-session-test--with-run
+    (let* ((run (gptel-runner-start
+                 (gptel-runner-agent-step :id 'check :agent 'reader :prompt "Inspect"
+                                          :completion 'response)))
+           (call (car (gptel-runner-run-calls run)))
+           (chat (gptel-runner-node-buffer run 'check))
+           (gptel-runner-jobs--invocation (list :directory gptel-runner-snapshot-directory))
+           (gptel-runner-jobs--exports (make-hash-table :test #'equal)))
+      (gptel-runner-gptel-test--reply (pop requests) "Done" "stop")
+      (with-current-buffer chat
+        (setq-local gptel-confirm-tool-calls nil
+                    gptel--schema (list :type "string")))
+      (gptel-runner-jobs--export-chat call 1)
+      (cl-letf (((symbol-function 'gptel-runner-store-export-chat)
+                 (lambda (&rest _) (ert-fail "Unchanged chat was rewritten"))))
+        (gptel-runner-jobs--export-chat call 1))
+      (dolist (setting '(confirm schema))
+        (with-current-buffer chat
+          (if (eq setting 'confirm)
+              (setq-local gptel-confirm-tool-calls t)
+            (setf (plist-get gptel--schema :type) "integer")))
+        (let* ((export (gptel-runner-jobs--export-chat call 1))
+               (file (expand-file-name (plist-get export :chat) gptel-runner-snapshot-directory))
+               (opened (gptel-runner-store-open-chat file (plist-get export :chat-format))))
+          (unwind-protect
+              (with-current-buffer opened
+                (should (eq gptel-confirm-tool-calls t))
+                (should (equal (plist-get gptel--schema :type)
+                               (if (eq setting 'confirm) "string" "integer"))))
+            (kill-buffer opened)))))))
+
 (ert-deftest gptel-runner-session-background-publishes-editable-chat ()
   (gptel-runner-session-test--with-run
     (let* ((gptel-runner-jobs--run
@@ -1065,9 +1097,13 @@
                     (list :id "copy-session" :epoch 1
                           :directory gptel-runner-snapshot-directory))
                    (gptel-runner-jobs--exports (make-hash-table :test #'equal)))
-              (when (eq format 'gptel-agent)
-                (with-current-buffer source (setq-local gptel-agent--enabled-agents 'none)))
               (gptel-runner-gptel-test--reply (pop requests) "Checked" "stop")
+              (when (eq format 'gptel-agent)
+                ;; A settings-only change can also switch the archive format.
+                (gptel-runner-jobs--publish)
+                (should (eq 'gptel (plist-get (car (plist-get gptel-runner-jobs--invocation :calls))
+                                              :chat-format)))
+                (with-current-buffer source (setq-local gptel-agent--enabled-agents 'none)))
               (gptel-runner-jobs--publish)
               (save-window-excursion
                 (let* ((call (car (plist-get gptel-runner-jobs--invocation :calls)))

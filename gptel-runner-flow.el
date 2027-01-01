@@ -1495,8 +1495,8 @@ Return the new history entry, or nil when NODE does not collect history."
         ((plist-member defaults key) (plist-get defaults key))
         (t fallback)))
 
-(defun gptel-runner--copy-inputs (inputs)
-  "Copy mutable Lisp data in INPUTS, preserving shared values within the copy."
+(defun gptel-runner--copy-data (data)
+  "Copy mutable Lisp DATA, preserving shared values within the copy."
   (let ((seen (make-hash-table :test #'eq)))
     (cl-labels
         ((duplicate (value)
@@ -1531,7 +1531,7 @@ Return the new history entry, or nil when NODE does not collect history."
                 ((or (stringp value) (bool-vector-p value))
                  (puthash value (copy-sequence value) seen))
                 (t value)))))
-      (duplicate inputs))))
+      (duplicate data))))
 
 (defun gptel-runner--input-blackboard (inputs)
   "Validate INPUTS and return a fresh blackboard containing their values.
@@ -1546,7 +1546,7 @@ INPUTS is an alist or hash table.  Runner-owned history keys are reserved."
        ((and (proper-list-p inputs) (cl-every #'consp inputs))
         (dolist (entry inputs) (add (car entry) (cdr entry))))
        (t (user-error ":inputs must be an alist or hash table"))))
-    (gptel-runner--copy-inputs table)))
+    (gptel-runner--copy-data table)))
 
 (defun gptel-runner--start-execution (run)
   "Start RUN's active clock and enter its workflow or pending finalizer."
@@ -1648,7 +1648,7 @@ CALLBACK runs exactly once with the terminal run."
                 :inputs (let (entries)
                           (maphash (lambda (key value) (push (cons key value) entries))
                                    blackboard)
-                          (gptel-runner--copy-inputs (nreverse entries)))
+                          (gptel-runner--copy-data (nreverse entries)))
                 :context context
                 :persist (gptel-runner--option
                           :persist arguments defaults persist))))

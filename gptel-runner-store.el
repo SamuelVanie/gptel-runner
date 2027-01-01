@@ -18,6 +18,7 @@
 (require 'gptel-runner-flow)
 
 (autoload 'gptel-runner-gptel-chat-text "gptel-runner-gptel")
+(autoload 'gptel-runner-gptel-chat-state "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-chat-from-text "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-chat-from-record "gptel-runner-gptel")
 (autoload 'gptel-runner-gptel-record-schema "gptel-runner-gptel")
@@ -202,6 +203,26 @@ If another write is in progress, the next one waits for it to finish."
         (cl-some (lambda (key) (alist-get key settings)) gptel-runner-store--agent-settings)
         (and (alist-get 'gptel-use-tools settings t)
              (cl-some #'gptel-runner-gptel-supervised-tool-p (plist-get record :tools))))))
+
+(defconst gptel-runner-store--agent-export-settings
+  (append gptel-runner-store--agent-settings
+          '(gptel-agent-tool-policy gptel-agent-policy--inherited
+            gptel-agent--family-id gptel-agent--dedicated-chat-p
+            gptel-agent-session--title gptel-agent-session--sent-end
+            gptel-agent-discussion--draft-start))
+  "Agent settings and markers that can change without a transcript edit.")
+
+(defun gptel-runner-store--chat-stamp (chat child)
+  "Return a comparable snapshot of CHAT's export inputs for a node or CHILD."
+  (if (not (buffer-live-p chat)) chat
+    (with-current-buffer chat
+      (list chat (buffer-modified-tick)
+            ;; Non-discussion children export only their widened text.
+            (when (or (null child) (eq (plist-get child :kind) 'discussion))
+              (gptel-runner--copy-data
+               (list (point-min) (point-max) (point) (buffer-name) major-mode default-directory
+                     (gptel-runner-gptel-chat-state
+                      gptel-runner-store--agent-export-settings))))))))
 
 (defun gptel-runner-store--archive (buffer)
   "Capture BUFFER with gptel alone unless it needs agent session state."

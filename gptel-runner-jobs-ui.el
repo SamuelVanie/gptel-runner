@@ -251,8 +251,9 @@ at point."
     (unless call (user-error "Select a background call"))
     (if-let* ((chat (plist-get call :chat)))
         (let* ((path (gptel-runner-jobs--artifact-path run chat))
-               (revision (list target path
-                               (file-attribute-modification-time (file-attributes path))))
+               (attributes (file-attributes path))
+               (revision (list target path (file-attribute-modification-time attributes)
+                               (file-attribute-inode-number attributes)))
                (existing (cl-find revision (buffer-list) :test #'equal
                                   :key (lambda (buffer)
                                          (buffer-local-value
