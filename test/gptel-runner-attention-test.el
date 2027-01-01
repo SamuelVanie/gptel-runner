@@ -57,6 +57,21 @@
             (should-error (funcall (plist-get (pop items) :visit)) :type 'user-error)))
         (should (eq (gptel-runner-run-state run) 'succeeded))))))
 
+(ert-deftest gptel-runner-attention-local-feedback-survives-unreadable-history ()
+  (gptel-runner-canvas-test--isolated
+    (let ((gptel-runner--agents (make-hash-table :test #'eq)))
+      (gptel-runner-register-agent 'reviewer)
+      (let* ((driver (gptel-runner-fake-queue
+                      (gptel-runner-fake-driver-create) 'reviewer '(:value "Draft")))
+             (run (gptel-runner-start
+                   (gptel-runner-agent-step :id 'a :agent 'reviewer :prompt "A" :pause-after t)
+                   :driver driver)))
+        (cl-letf (((symbol-function 'gptel-runner-invocation-list)
+                   (lambda (&rest _) (signal 'file-error '("Unreadable job history")))))
+          (should (eq (plist-get (car (gptel-runner-attention-items)) :kind) 'feedback))
+          (gptel-runner-complete-call-from-buffer "Accepted" (car (gptel-runner-run-calls run)))
+          (should-error (gptel-runner-attention-items) :type 'file-error))))))
+
 (ert-deftest gptel-runner-attention-worker-current-requests-only ()
   (let* ((run '(:id "job" :state running :epoch 2
                 :calls ((:id "earlier" :node old :epoch 1 :state waiting-feedback)

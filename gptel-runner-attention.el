@@ -240,17 +240,25 @@ original :request, if any.  Earlier attempts cannot own a decision."
           :visit (apply-partially #'gptel-runner-attention--visit
                                   (unless local (gptel-runner-jobs--root)) run-id id))))
 
-(defun gptel-runner-attention-items ()
-  "List pending feedback, tool approvals and question batches across runs.
-Each item has :id, :kind, :label, :project, :time, :buffer and a no-argument
-:visit function.  Reading the list never opens a chat or restores a worker."
-  (cl-loop for run in (append (gptel-runner-list-runs)
-                              (when (fboundp 'gptel-runner-invocation-list)
-                                (gptel-runner-invocation-list
-                                 gptel-runner-attention--history-cache)))
+(defun gptel-runner-attention--items (runs)
+  "Collect pending items for RUNS in order."
+  (cl-loop for run in runs
            append (mapcar (lambda (decision)
                             (gptel-runner-attention--item run decision))
                           (gptel-runner-attention-decisions run))))
+
+(defun gptel-runner-attention-items ()
+  "List pending feedback, tool approvals and question batches across runs.
+Each item has :id, :kind, :label, :project, :time, :buffer and a no-argument
+:visit function.  Reading the list never opens a chat or restores a worker.
+If worker history is unreadable, return any local items or signal the error."
+  (let ((local (gptel-runner-attention--items (gptel-runner-list-runs))))
+    (append local
+            (when (fboundp 'gptel-runner-invocation-list)
+              (gptel-runner-attention--items
+               (condition-case err
+                   (gptel-runner-invocation-list gptel-runner-attention--history-cache)
+                 (file-error (unless local (signal (car err) (cdr err))))))))))
 
 (provide 'gptel-runner-attention)
 ;;; gptel-runner-attention.el ends here
